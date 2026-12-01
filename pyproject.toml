@@ -26,7 +26,7 @@ classifiers = [
 # Pin the matching unreleased specification and public runner API. Direct
 # requirements keep wheel installs and DataLad reruns on the same contract.
 dependencies = [
-    "astra-tools @ git+https://github.com/astra-project/astra-tools@89c3d6d189353052e10f53def36d883f79936161",
+    "astra-tools @ git+https://github.com/astra-project/astra-tools@2dc5d4a862ed2e09c213f7a74c630b37ba6fcb06",
     "astra-spec @ git+https://github.com/astra-project/astra-spec@7caf872912ad00bc1726eb3b15cae554c947cce3",
     "click>=8.0",
     "rich>=13.0",

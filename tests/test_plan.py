@@ -324,7 +324,7 @@ def test_a_result_from_a_commit_is_no_task_and_is_read_in_that_commits_tree(
 
     assert set(graph.tasks) == {"result"}
     task = graph.tasks["result"]
-    (commit,) = {at[0] for path in task.inputs.values() if (at := plan.at_commit(root, path))}
+    (commit,) = {s.commit.id for s in task.result.inputs if s.commit is not None}
     tree = root / plan.COMMITS / commit / "stage" / "results"
     assert task.inputs == {
         "stage.stage.out#v1": tree / "v1" / "out.json",
@@ -333,8 +333,6 @@ def test_a_result_from_a_commit_is_no_task_and_is_read_in_that_commits_tree(
     assert task.command.startswith(
         f"python make.py {plan.COMMITS}/{commit}/stage/results/v1/out.json "
     )
-    assert plan.at_commit(root, tree / "once.json") == (commit, "stage/results/once.json")
-    assert plan.at_commit(root, root / "data" / "catalog.fits") is None
     # A task is only what reads it: narrowing keeps no result from a commit.
     assert set(graph.closure(["result"]).tasks) == {"result"}
 

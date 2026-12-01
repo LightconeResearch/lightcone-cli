@@ -560,7 +560,6 @@ def materialize(
     # left alone when that comes out as recorded, and its readers then
     # read its bytes.
     read, wanted, trees = _to_fetch(
-        root,
         graph,
         running,
         {found.task.id for found in classified if found.certain()},
@@ -864,7 +863,7 @@ _FETCHED_BY = {"Git LFS": "git lfs pull", "DVC": "dvc pull"}
 
 
 def _to_fetch(
-    root: Path, graph: Graph, running: Sequence[Task], certain: set[ResultId]
+    graph: Graph, running: Sequence[Task], certain: set[ResultId]
 ) -> tuple[list[str], list[str], dict[str, list[str]]]:
     """What a run has to give its recipes before they read it.
 
@@ -879,7 +878,6 @@ def _to_fetch(
     would read a few lines of text for its data.
 
     Args:
-        root: The project root.
         graph: The run's graph, with the checker's report.
         running: The tasks that may run.
         certain: The ids of those certain to be remade.
@@ -911,20 +909,18 @@ def _to_fetch(
                 if source.result is not None
                 else graph.checked.inputs.get(source.input or "")
             )
-            path = task.inputs[source.entry]
-            at = plan.at_commit(root, path)
             # The tool whose stand-in is there, for bytes this clone lacks.
             keeper = held.kept_by if held is not None and held.state == "absent" else None
             if keeper and keeper != "git-annex":
-                command = _FETCHED_BY.get(keeper) if at is None else None
+                command = _FETCHED_BY.get(keeper) if source.commit is None else None
                 how = f"; `{command}` fetches it" if command else ""
-                elsewhere.add(f"{plan.declared_path(root, path)} — kept by {keeper}{how}")
-            elif at is not None:
-                trees.setdefault(at[0], set()).add(at[1])
+                elsewhere.add(f"{source.staged_path or source.path} — kept by {keeper}{how}")
+            elif source.commit is not None:
+                trees.setdefault(source.commit.id, set()).add(source.path)
             else:
-                read.add(plan.declared_path(root, path))
+                read.add(source.path)
                 if keeper:
-                    wanted.add(plan.declared_path(root, path))
+                    wanted.add(source.path)
     if elsewhere:
         raise ProjectError(
             "this clone holds only a stand-in for what this run's recipes read, and lc "
@@ -1128,9 +1124,7 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
         # What datalad fetches before it reruns: the files of the dataset.
         # One at another commit is the worker's to give, as a run gives it.
         "inputs": sorted(
-            plan.declared_path(root, path)
-            for path in task.inputs.values()
-            if plan.at_commit(root, path) is None
+            source.path for source in task.result.inputs if source.commit is None
         ),
         "outputs": [
             plan.declared_path(root, path) for path in (task.path, task.record_path)

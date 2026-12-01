@@ -8,9 +8,9 @@ how each result's record stands. Each names the commit it was read at,
 and the two must agree. None of that is re-derived here, and every path
 is already measured from the project root.
 
-A task is ASTRA's account of one result, with the few facts a run needs
-looked up once: the folder its recipe runs in, the file each entry reads
-and what its recipe asks for. The checker's report is kept beside the
+A task adds its recipe's working directory and resource request to ASTRA's
+result. Each input names its source tree, its path there and, for a staged
+file, where the recipe reads it. The checker's report is kept beside the
 tasks, and :func:`classify` is what a run makes of each status in it.
 
 Every result of the working tree is a task, whichever analysis it belongs
@@ -34,6 +34,7 @@ import posixpath
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -42,7 +43,7 @@ from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
 if TYPE_CHECKING:
-    from astra.api import Commit, Result, Source, Status, StatusReport
+    from astra.api import Result, Status, StatusReport
 
 #: A result's id, as ASTRA gives it — ``fit#baseline``, or ``fit`` for an
 #: output built once; ``stage:fit#u1`` for a sub-analysis's result — which
@@ -65,10 +66,6 @@ class Task:
     result: Result
     #: The folder its recipe runs in: its output's analysis's.
     workdir: Path
-    #: Each entry of the output's ``inputs``, as written → the file it
-    #: reads: an input's own, or the file of the result it reads, in the
-    #: working tree or in a commit's tree under :data:`COMMITS`.
-    inputs: dict[str, Path]
     #: ASTRA's declaration; executor support is checked only when executing.
     resources: dict[str, Any] = field(default_factory=dict)
 
@@ -81,11 +78,12 @@ class Task:
         Returns:
             This task with its filesystem lookups rooted there.
         """
-        return replace(
-            self, root=root, workdir=root / self.workdir.relative_to(self.root),
-            inputs={entry: root / path.relative_to(self.root)
-                    for entry, path in self.inputs.items()},
-        )
+        return replace(self, root=root, workdir=root / self.workdir.relative_to(self.root))
+
+    @cached_property
+    def inputs(self) -> dict[str, Path]:
+        """The file each entry reads in this checkout, at the path ASTRA rendered."""
+        return {s.entry: self.root / (s.staged_path or s.path) for s in self.result.inputs}
 
     @property
     def id(self) -> ResultId:
@@ -263,40 +261,20 @@ def build(root: Path) -> Graph:
             f"the analysis `{elsewhere[0]}` is declared from another repository, and lc "
             "reads other commits from the project's own history only."
         )
-    # A reference in ASTRA's model is an id: what it names is looked up.
-    of_output = {output.ref: each for each in analysis.analyses for output in each.outputs}
-    of_input = {
-        input_.ref: (each, input_.path) for each in analysis.analyses for input_ in each.inputs
+    outputs = {
+        output.ref: (each.folder, output) for each in analysis.analyses for output in each.outputs
     }
-    results = {result.id: result for result in analysis.results}
-
-    def read(source: Source) -> tuple[str, Commit | None]:
-        """The file an entry reads, and the commit it is read at, if any."""
-        if source.input is not None:
-            owner, path = of_input[source.input]
-            return path, owner.commit
-        upstream = results[source.result or ""]
-        return upstream.place.file_path, upstream.commit
-
     tasks: dict[ResultId, Task] = {}
     for result in analysis.results:
         if result.commit is not None:
             # A result from a commit is never built: what reads it reads it
             # as its record at that commit gives it (REBUILT_FROM_COMMIT).
             continue
-        owner = of_output[result.output]
-        inputs = {}
-        for source in result.inputs:
-            path, commit = read(source)
-            if commit is not None:
-                path = f"{COMMITS}/{commit.id}/{path}"
-            inputs[source.entry] = root / path
-        output = next(each for each in owner.outputs if each.ref == result.output)
+        folder, output = outputs[result.output]
         tasks[result.id] = Task(
             root=root,
             result=result,
-            workdir=root / owner.folder,
-            inputs=inputs,
+            workdir=root / folder,
             resources=(
                 {k: v for k, v in asdict(output.resources).items() if v is not None}
                 if output.resources
@@ -313,30 +291,13 @@ def build(root: Path) -> Graph:
         ),
         inputs={
             # A ref is its analysis's key, its collection and its id.
-            ".".join(filter(None, (each.key, ref.rpartition(".")[2]))): (ref, path)
-            for ref, (each, path) in of_input.items()
-            if each.commit is None
+            ".".join(filter(None, (each.key, item.ref.rpartition(".")[2]))): (item.ref, item.path)
+            for each in analysis.analyses if each.commit is None
+            for item in each.inputs
         },
         notes=tuple(note.message for note in analysis.notes
                     if note.code == "CODE_OUTSIDE_ANALYSIS"),
     )
-
-
-def at_commit(root: Path, path: Path) -> tuple[str, str] | None:
-    """Name the commit a file a recipe reads is at, and its path there.
-
-    Args:
-        root: The project root.
-        path: A file a task reads.
-
-    Returns:
-        The commit's id and the file's path in its tree, or None for a file
-        of the working tree.
-    """
-    if not path.is_relative_to(root / COMMITS):
-        return None
-    commit, _, inside = path.relative_to(root / COMMITS).as_posix().partition("/")
-    return commit, inside
 
 
 @contextmanager
