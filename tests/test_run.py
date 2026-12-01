@@ -6,6 +6,7 @@ forwarding. Sandbox enforcement is tested in `test_sandbox_*`.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -70,6 +71,29 @@ def test_a_subdirectory_is_not_the_project(project: Path) -> None:
     nested.mkdir(parents=True)
     with pytest.raises(ProjectError, match="is not a Lightcone project"):
         current_project(nested)
+
+
+def test_a_project_inside_another_repository_is_refused(project: Path) -> None:
+    """lc runs only at the top of a repository."""
+    nested = project / "sub"
+    nested.mkdir()
+    for name in ("pyproject.toml", "uv.lock"):
+        (nested / name).write_text((project / name).read_text())
+    (nested / ".venv").mkdir()
+    with pytest.raises(ProjectError, match=f"inside the git repository at {project}"):
+        current_project(nested)
+
+
+def test_a_repository_with_submodules_is_refused(project: Path) -> None:
+    (project / ".gitmodules").write_text('[submodule "m"]\n\tpath = m\n')
+    with pytest.raises(ProjectError, match="has submodules"):
+        declared_project(project)
+
+
+def test_a_project_with_no_repository_is_told_to_build_it(project: Path) -> None:
+    shutil.rmtree(project / ".git")
+    with pytest.raises(ProjectError, match="missing .git"):
+        declared_project(project)
 
 
 def test_an_unbuilt_project_is_told_to_build_it(project: Path) -> None:

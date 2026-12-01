@@ -62,15 +62,15 @@ def test_missing_worker_gpu_mask_preserves_existing_result_and_record(
     root, task, context = project
     task.path.parent.mkdir(parents=True, exist_ok=True)
     task.path.write_text("previous output")
-    task.record_paths[0].parent.mkdir(parents=True, exist_ok=True)
-    task.record_paths[0].write_text("previous record")
+    task.record_path.parent.mkdir(parents=True, exist_ok=True)
+    task.record_path.write_text("previous record")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     if mask is not None:
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
     with pytest.raises(ProjectError, match="nonempty CUDA_VISIBLE_DEVICES"):
         worker.execute(root, replace(task, resources={"gpus": 1}), {}, context)
     assert task.path.read_text() == "previous output"
-    assert task.record_paths[0].read_text() == "previous record"
+    assert task.record_path.read_text() == "previous record"
 
 
 @pytest.mark.parametrize("runtime", ["docker", "podman"])
@@ -81,8 +81,8 @@ def test_unsupported_gpu_container_preserves_existing_result_and_record(
     root, task, context = project
     task.path.parent.mkdir(parents=True, exist_ok=True)
     task.path.write_text("previous output")
-    task.record_paths[0].parent.mkdir(parents=True, exist_ok=True)
-    task.record_paths[0].write_text("previous record")
+    task.record_path.parent.mkdir(parents=True, exist_ok=True)
+    task.record_path.write_text("previous record")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,0")
     context = replace(context, runtime=replace(
         context.runtime, mode="containerized", runtime=runtime,
@@ -90,7 +90,7 @@ def test_unsupported_gpu_container_preserves_existing_result_and_record(
     with pytest.raises(ProjectError, match="GPU containers require podman-hpc"):
         worker.execute(root, replace(task, resources={"gpus": 1}), {}, context)
     assert task.path.read_text() == "previous output"
-    assert task.record_paths[0].read_text() == "previous record"
+    assert task.record_path.read_text() == "previous record"
 
 
 @pytest.mark.parametrize("use_gpus", [False, True])

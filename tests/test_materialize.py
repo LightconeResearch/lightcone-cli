@@ -65,7 +65,7 @@ def root(analysis: Callable[..., Path]) -> Path:
     return analysis(_SPEC)
 
 
-_FIRST_RECORD = ".astra/records/baseline/first.json"
+_FIRST_RECORD = ".astra/records/baseline/first.txt.json"
 
 
 def _switch_method(root: Path) -> None:
@@ -113,7 +113,7 @@ def test_a_result_and_its_record_land_in_one_commit(root: Path, inline: None) ->
         ["show", "--name-only", "--format=", "HEAD"], cwd=root
     ).split()
     assert sorted(committed) == [
-        ".astra/records/baseline/first.json",
+        ".astra/records/baseline/first.txt.json",
         "results/baseline/first.txt",
     ]
 
@@ -127,7 +127,7 @@ def test_the_bytes_go_to_the_annex_and_the_record_to_git(root: Path, inline: Non
         return dataset._git(["cat-file", "-p", f"HEAD:{rel}"], cwd=root)
 
     assert blob("results/baseline/first.txt").startswith("/annex/objects/")
-    assert blob(".astra/records/baseline/first.json").startswith("{")
+    assert blob(".astra/records/baseline/first.txt.json").startswith("{")
 
 
 def test_a_second_run_does_nothing_and_commits_nothing(root: Path, inline: None) -> None:
@@ -192,7 +192,7 @@ def test_refresh_remakes_what_is_behind_and_commits_it(root: Path, inline: None)
     assert set(report.made) == {"first#baseline", "second#baseline"}
     assert report.behind == {}
     assert _commits(root) == before + 2
-    record = json.loads((root / ".astra/records/baseline/first.json").read_text())
+    record = json.loads((root / ".astra/records/baseline/first.txt.json").read_text())
     assert record["generated_by"]["environment"]["iri"] == identity.environment(root)
 
 
@@ -706,7 +706,7 @@ def test_an_input_more_than_one_task_reads_is_hashed_once(
     assert len(first.made) == 2
     assert sum(path.name == "catalog.fits" for path in hashed) == 1
     for name in ("first", "second"):
-        made = json.loads((root / f".astra/records/baseline/{name}.json").read_text())
+        made = json.loads((root / f".astra/records/baseline/{name}.txt.json").read_text())
         [catalog] = [i for i in made["generated_by"]["inputs"] if i["entry"] == "catalog"]
         assert (catalog["content_hash"], catalog["size"]) == real(root / "data/catalog.fits")
     second = engine.materialize(root, [], cluster_id=CLUSTER_ID)
@@ -997,7 +997,7 @@ def test_a_record_a_line_would_annex_is_refused(root: Path, inline: None) -> Non
 
     with pytest.raises(ProjectError, match="a record has to stay in git") as raised:
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    assert ".astra/records/baseline/first.json would be annexed" in str(raised.value)
+    assert ".astra/records/baseline/first.txt.json would be annexed" in str(raised.value)
 
 
 def test_a_record_another_filter_takes_is_refused(root: Path, inline: None) -> None:
@@ -1005,7 +1005,7 @@ def test_a_record_another_filter_takes_is_refused(root: Path, inline: None) -> N
 
     with pytest.raises(ProjectError, match="a record has to stay in git") as raised:
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    assert ".astra/records/baseline/first.json would be stored by `filter=lfs`" in str(
+    assert ".astra/records/baseline/first.txt.json would be stored by `filter=lfs`" in str(
         raised.value
     )
 
@@ -1027,7 +1027,7 @@ def test_a_record_an_expression_annexes_is_refused_and_the_tree_left_as_it_was(
     with pytest.raises(ProjectError, match="staged in the annex") as raised:
         engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
 
-    assert ".astra/records/baseline/first.json" in str(raised.value)
+    assert ".astra/records/baseline/first.txt.json" in str(raised.value)
     assert dataset.head(root) == head
     assert (root / _FIRST_RECORD).read_text() == record
     assert (root / "results/baseline/first.txt").read_text() == "alpha\n"
@@ -1144,7 +1144,7 @@ def test_a_file_a_recipe_writes_beside_its_result_is_not_the_results(
 
     assert report.made == ["fit"], (report.failed, report.warnings)
     committed = dataset._git(["show", "--name-only", "--format=", "HEAD"], cwd=root).split()
-    assert sorted(committed) == [".astra/records/fit.json", "results/fit.txt"]
+    assert sorted(committed) == [".astra/records/fit.txt.json", "results/fit.txt"]
     assert not (root / "results/fit.txt.idx").exists()
     assert any(
         "results/fit.txt.idx" in w and "discarded undeclared" in w for w in report.warnings
@@ -1181,7 +1181,7 @@ def test_the_run_record_is_what_datalad_reads(
     assert info["inputs"] == ["results/baseline/first.txt"]
     assert info["outputs"] == [
         "results/baseline/second.txt",
-        ".astra/records/baseline/second.json",
+        ".astra/records/baseline/second.txt.json",
     ]
     assert info["dsid"] == "4b7b5c1e-0000-4000-8000-000000000000"
     assert info["chain"] == [] and info["pwd"] == "."
@@ -1248,7 +1248,7 @@ def test_every_record_of_one_run_names_the_commit_it_started_from(
     engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     commits = {
-        json.loads((root / f".astra/records/baseline/{name}.json").read_text())[
+        json.loads((root / f".astra/records/baseline/{name}.txt.json").read_text())[
             "generated_by"
         ]["commit"]
         for name in ("first", "second")
@@ -1386,7 +1386,7 @@ def test_a_result_that_reads_as_a_stand_in_is_not_recorded(
 
     assert report.failed == ["pointer"]
     assert any("Git LFS stand-in" in w for w in report.warnings), report.warnings
-    assert not (root / ".astra/records/pointer.json").exists()
+    assert not (root / ".astra/records/pointer.txt.json").exists()
     assert not dataset.status(root)
 
 
@@ -1867,7 +1867,7 @@ def test_a_drifted_environment_is_made_to_match_before_anything_runs(
 def test_the_recorded_command_reproduces_the_result(
     root: Path,
     inline: None,
-    engine_dist: tuple[str, Path],
+    engine_dist: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The claim the record makes, run literally. `datalad rerun` removes
@@ -1875,11 +1875,12 @@ def test_the_recorded_command_reproduces_the_result(
     back — so the record is written again inside the same commit, by the
     pinned engine resolved into an ephemeral environment."""
     pytest.importorskip("datalad")
-    version, dist = engine_dist
     # The requirement seam, not `lc_version`: a git pin can only ever
     # build committed code, so the suite pins the wheel built from the
     # working tree — the code actually under test.
-    monkeypatch.setattr(engine, "_engine_requirement", lambda: f"lightcone-cli=={version}")
+    monkeypatch.setattr(
+        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+    )
     engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
     original = json.loads((root / _FIRST_RECORD).read_text())
     made_at = dataset.head(root)
@@ -1889,7 +1890,7 @@ def test_the_recorded_command_reproduces_the_result(
         cwd=root,
         capture_output=True,
         text=True,
-        env={**child_env(), "UV_FIND_LINKS": str(dist)},
+        env=child_env(),
     )
 
     assert proc.returncode == 0, proc.stderr
@@ -1923,7 +1924,7 @@ def test_the_recorded_command_holds_on_a_fresh_clone(
     analysis: Callable[..., Path],
     inline: None,
     tmp_path: Path,
-    engine_dist: tuple[str, Path],
+    engine_dist: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A clone checks out the lock but never `.venv`, and `uv run --no-sync`
@@ -1933,11 +1934,12 @@ def test_the_recorded_command_holds_on_a_fresh_clone(
     sync; this is the test that does. The recipe imports what the lock
     pins and writes its version, which no empty environment holds."""
     pytest.importorskip("datalad")
-    version, dist = engine_dist
-    monkeypatch.setattr(engine, "_engine_requirement", lambda: f"lightcone-cli=={version}")
+    monkeypatch.setattr(
+        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+    )
     root = with_idna(analysis(_IMPORTS))
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    original = json.loads((root / ".astra/records/version.json").read_text())
+    original = json.loads((root / ".astra/records/version.txt.json").read_text())
 
     clone = clone_of(root, tmp_path)
     assert not (clone / ".venv").exists()
@@ -1947,11 +1949,11 @@ def test_the_recorded_command_holds_on_a_fresh_clone(
         cwd=clone,
         capture_output=True,
         text=True,
-        env={**child_env(), "UV_FIND_LINKS": str(dist)},
+        env=child_env(),
     )
 
     assert proc.returncode == 0, proc.stderr
-    rerun = json.loads((clone / ".astra/records/version.json").read_text())
+    rerun = json.loads((clone / ".astra/records/version.txt.json").read_text())
     assert rerun["content_hash"] == original["content_hash"]
     made = (clone / "results/version.txt").read_text().strip()
     assert made == locked_version(clone, "idna")

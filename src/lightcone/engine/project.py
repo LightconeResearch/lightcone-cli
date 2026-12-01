@@ -199,6 +199,10 @@ def converge(directory: Path, *, write: bool = True) -> ConvergenceReport:
     c = _Converger(write=write)
     if warning := uv_scrub_warning():
         c.warn(warning)
+    if refusal := _misplaced(directory):
+        # Nothing is written, so nothing lands in another repository.
+        c.blocked(".git", refusal)
+        return c.report
 
     if write:
         directory.mkdir(parents=True, exist_ok=True)
@@ -327,7 +331,7 @@ def uv_prefix(directory: Path) -> list[str]:
     return ["uv", "run", "--locked", "--no-sync", "--project", str(directory), "--"]
 
 
-def sync(directory: Path, env: dict[str, str] | None = None) -> list[str]:
+def sync(directory: Path, env: dict[str, str]) -> list[str]:
     """Make the host environment match ``uv.lock``. Direct mode's converge.
 
     Both entry points that execute recipes converge before they start,
@@ -341,9 +345,8 @@ def sync(directory: Path, env: dict[str, str] | None = None) -> list[str]:
 
     Args:
         directory: The project root.
-        env: The environment to run uv in, :func:`child_env` unless given;
-            its ``UV_PROJECT_ENVIRONMENT`` names the environment synced,
-            ``.venv`` without one.
+        env: The environment to run uv in; its ``UV_PROJECT_ENVIRONMENT``
+            names the environment synced.
 
     Returns:
         Whatever uv warned about.
@@ -389,12 +392,9 @@ def _converge_tracked_dir(
 def _converge_dataset(c: _Converger, directory: Path) -> None:
     """The repository: git for the pointers, git-annex for the bytes.
 
-    Whether the directory *itself* holds a ``.git`` is the wrong question
-    for the repository: ``lc init subdir/`` inside an existing one must not
-    create a nested repository, so the check walks up. (``.git`` can be a
-    file — a linked worktree or submodule — hence ``exists`` rather than
-    ``is_dir``.) The annex is asked about the same way git-annex asks
-    itself, so an enclosing repository that already has one is adopted.
+    The project is the top of its repository (:func:`_misplaced`), so the
+    repository is the directory's own ``.git``: a folder, or a file in a
+    linked worktree, hence ``exists`` rather than ``is_dir``.
 
     Then the two files that make the storage policy: ``.gitattributes``
     routes results and inputs into the annex and keeps records in git,
@@ -404,7 +404,7 @@ def _converge_dataset(c: _Converger, directory: Path) -> None:
     once and never regenerated, because ``file`` writes only what is
     missing; the run record reads it back through ``dataset.dataset_id``.
     """
-    c.item(".git", _in_repository(directory), lambda: dataset.init_git(directory))
+    c.item(".git", (directory / ".git").exists(), lambda: dataset.init_git(directory))
     # After the item above, so a fresh project has a repository to annex.
     # `annexed` is read *before* the item applies: in write mode the init
     # runs inline, and the filter item below must still know whether this
@@ -496,27 +496,31 @@ def _converge_committable(c: _Converger, directory: Path) -> None:
             )
 
 
-def _in_repository(directory: Path) -> bool:
-    """Whether *directory* is inside a git work tree, its own or an ancestor's.
+def _misplaced(directory: Path) -> str | None:
+    """Why *directory* cannot hold a project, or None where it can.
 
-    A pure filesystem question, so it answers for a directory that does not
-    exist yet — which is the whole point in check mode: ``lc init --check``
-    on a new subdirectory of a repository must report that the repository
-    is already there, not that one would be created.
+    lc runs at the top of a git repository that has no submodules: every
+    path a record names, the dirty-tree check and the checkout a run takes
+    are the repository's, from its top. A folder in no repository is not
+    misplaced, since ``lc init`` makes it one. A pure filesystem question,
+    so check mode answers it for a directory that does not exist yet.
     """
-    return any((p / ".git").exists() for p in [directory, *directory.parents])
+    if (directory / ".gitmodules").exists():
+        return f"{directory} has submodules, and lc runs only on a repository without them."
+    if not (directory / ".git").exists() and (
+        enclosing := next((p for p in directory.parents if (p / ".git").exists()), None)
+    ):
+        return (
+            f"{directory} is inside the git repository at {enclosing}, and lc runs only at "
+            "the top of a repository."
+        )
+    return None
 
 
 def _can_ask_git(directory: Path) -> bool:
-    """Whether git can be *run* here — a stricter question than the above.
-
-    Every git invocation needs an existing working directory, and check
-    mode does not create one. Inside an enclosing repository the walk-up
-    says "in a repository" for a directory that is not there yet, and
-    running git in it raises ``FileNotFoundError`` out of ``Popen`` rather
-    than answering anything.
-    """
-    return directory.is_dir() and _in_repository(directory)
+    """Whether git can be *run* here: check mode creates no directory, and
+    a directory with no ``.git`` has no repository yet."""
+    return directory.is_dir() and (directory / ".git").exists()
 
 
 def mode(directory: Path) -> Literal["direct", "containerized"]:
@@ -581,10 +585,10 @@ def project_name(directory: Path) -> str:
     return name or "analysis"
 
 
-#: What the repository itself carries of the environment. ``astra.yaml``
+#: The repository, and what it carries of the environment. ``astra.yaml``
 #: is deliberately not among them — a command can be probed in any uv
 #: project, spec or no spec.
-_DECLARED_FILES = ("pyproject.toml", "uv.lock")
+_DECLARED_FILES = (".git", "pyproject.toml", "uv.lock")
 
 #: …plus the built environment. ``.venv`` is the one piece that is local
 #: state rather than repository content, which is the whole difference
@@ -644,27 +648,28 @@ def _project_root(directory: Path | None, required: Sequence[str]) -> Path:
     used, or it is an error.
 
     Raises:
-        ProjectError: If anything in *required* is absent. The two ways
-            that fails get different advice — a directory with no project
-            markers is the wrong *place*, while one that declares a
-            project but lacks a piece of the environment is the right
-            place, not yet converged.
+        ProjectError: If anything in *required* is absent, or the directory
+            is not the top of a repository without submodules
+            (:func:`_misplaced`). A directory with no project markers is
+            the wrong *place*, while one that declares a project but lacks
+            a piece of the environment is the right place, not yet
+            converged.
     """
     directory = (directory or Path.cwd()).resolve()
-    missing = [name for name in required if not (directory / name).exists()]
-    if not missing:
-        return directory
-    declared = (directory / "pyproject.toml").exists() or (directory / SPEC_FILENAME).exists()
-    if not declared:
+    if not ((directory / "pyproject.toml").exists() or (directory / SPEC_FILENAME).exists()):
         raise ProjectError(
             f"{directory} is not a Lightcone project — `lc run` uses the "
             "directory it is invoked from, and there is no project here. "
             "cd to the root of one and try again."
         )
-    raise ProjectError(
-        f"{directory} is a Lightcone project that has not been built yet "
-        f"— missing {', '.join(missing)}. Run `lc init` here first."
-    )
+    if refusal := _misplaced(directory):
+        raise ProjectError(refusal)
+    if missing := [name for name in required if not (directory / name).exists()]:
+        raise ProjectError(
+            f"{directory} is a Lightcone project that has not been built yet "
+            f"— missing {', '.join(missing)}. Run `lc init` here first."
+        )
+    return directory
 
 
 # =============================================================================
@@ -808,7 +813,7 @@ def _check_call(
     broken lock, or a ``git init`` that didn't happen, would surface later
     as something far more confusing. Returns the tool's own warnings.
     """
-    proc = _run(argv, cwd=cwd) if env is None else _run(argv, cwd=cwd, env=env)
+    proc = _run(argv, cwd=cwd, env=env)
     if proc.returncode != 0:
         raise ProjectError(f"`{' '.join(argv)}` failed:\n{proc.stderr.strip()}")
     return tool_warnings(proc.stderr)

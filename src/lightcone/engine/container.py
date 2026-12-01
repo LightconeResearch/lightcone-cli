@@ -528,7 +528,7 @@ def policy_for(
         require_gpu_runtime(runtime.runtime)
     return sandbox.exec_policy(
         runtime.root,
-        read_paths=[*read_paths, runtime.env_dir],
+        read_paths=read_paths,
         env_dir=runtime.env_dir,
         containerized=runtime.mode == "containerized",
         write_dir=write_dir,

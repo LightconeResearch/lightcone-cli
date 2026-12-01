@@ -486,8 +486,7 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
         elif held.kept_by != "git-annex":
             report.failed[key] = f"its bytes are kept by {held.kept_by}, not git-annex"
         else:
-            for path in found.task.paths:
-                wanted[plan.declared_path(root, path)] = key
+            wanted[plan.declared_path(root, found.task.path)] = key
     if wanted and not dataset.is_annexed(root):
         # Asked to fetch, git-annex would set itself up, without the rest
         # of what `lc init` converges.
@@ -560,7 +559,7 @@ def materialize(
     # fetch: one that may run only because something it reads may is
     # left alone when that comes out as recorded, and its readers then
     # read its bytes.
-    wanted, trees = _to_fetch(
+    read, wanted, trees = _to_fetch(
         root,
         graph,
         running,
@@ -581,29 +580,15 @@ def materialize(
         allowed = {runtime.archive, ".datalad/config"} if runtime.mode == "containerized" else set()
         if set(changed) - allowed or dataset.status(root):
             raise ProjectError("the project changed while the run was preparing; run again")
-        stage = staging.take(root, commit)
-        cleanup = True
-        try:
+        with staging.take(root, commit) as stage:
             prepared = replace(graph, tasks={key: task.at(stage.root)
                                              for key, task in graph.tasks.items()})
-            certain = {path for found in classified if found.certain()
-                       for path in found.task.paths}
-            paths = sorted({plan.declared_path(root, path) for task in running
-                            for path in task.inputs.values()
-                            if path not in certain and plan.at_commit(root, path) is None})
-            report.warnings.extend(staging.fill(root, stage.top, stage.root, commit, paths,
-                                                fetch=True))
+            report.warnings.extend(staging.fill(stage, read))
             unreadable = _not_as_recorded(stage.root, prepared, wanted)
-            ungiven: dict[str, str] = {}
             for pinned, paths in trees.items():
-                try:
-                    stage.give(pinned, graph.commits[pinned], paths)
-                except ProjectError as exc:
-                    ungiven[pinned] = str(exc)
-                    report.warnings.append(f"{pinned}: {exc}")
+                report.warnings.extend(staging.give(stage, pinned, paths))
             runtime, warnings = environments.prepare(root, runtime.at(stage.root), environment)
             report.warnings.extend(f"uv: {w}" for w in warnings)
-            running = [task.at(stage.root) for task in running]
             # A declared input more than one task reads is hashed here, once:
             # each task would otherwise read all of it to name it in its
             # record, and a multiverse reads one catalog in every universe.
@@ -611,7 +596,7 @@ def materialize(
             # report.
             readers = Counter(
                 path
-                for task in running
+                for task in (prepared.tasks[each.id] for each in running)
                 for path in {
                     path for entry, path in task.inputs.items() if entry not in task.produced_by
                 }
@@ -646,15 +631,6 @@ def materialize(
                 if not found.may_run():
                     pending[task.id] = _left_alone(replace(found, task=task), report)
                     continue
-                at = {plan.at_commit(stage.root, path) for path in task.inputs.values()}
-                if missing := sorted({each[0] for each in at if each} & ungiven.keys()):
-                    # Its dependents see an outcome that did not finish, and
-                    # are blocked in turn.
-                    pending[task.id] = worker.TaskOutcome(
-                        task.id, "blocked", reason=f"the tree of {missing[0]} could not be given"
-                    )
-                    report.blocked.append(task.id)
-                    continue
                 # A result from a commit is a value too, read once for every
                 # task of the run that reads it.
                 for entry, dep in task.produced_by.items():
@@ -668,7 +644,7 @@ def materialize(
                 # remake, whether the result still stands is known only once
                 # its upstreams are made, and the task answers that from these
                 # findings and the bytes they gave, without git.
-                cleanup = False
+                stage.busy = True
                 pending[task.id] = scheduler.submit(
                     worker.materialize,
                     stage.root,
@@ -684,32 +660,29 @@ def materialize(
                 handles.append(pending[task.id])
             outcomes = {outcome.id: outcome for outcome in scheduler.completed(handles)}
             if any(not (attempt / "outcome.json").is_file()
-                   for attempt in (stage.root / ".lightcone/tasks").glob("*")):
+                   for attempt in (stage.root / staging.TASKS).glob("*")):
                 # A resubmission can report failure while its original worker
                 # still writes. Its claim, unlike that reply, proves no completion.
                 raise ProjectError("a task attempt may still be running; no results were collected")
-            cleanup = True
             # Dask's delivery order need not be dependency order. All readers have
             # finished, so collection follows ASTRA's order, including partial success.
             made = [graph.tasks[key] for key, outcome in outcomes.items()
                     if outcome.status == "made"]
-            destinations = [path for task in made for path in (*task.paths, *task.record_paths)]
-            cleanup = False
+            destinations = [path for task in made for path in (task.path, task.record_path)]
+            # Until collection ends, the run tree holds results nowhere else has.
+            stage.busy = True
             with staging.collecting(stage, destinations):
                 for key, original in graph.tasks.items():
                     if (outcome := outcomes.get(key)) is None:
                         continue
-                    task = prepared.tasks[key]
                     if outcome.status == "made":
-                        if any(content.digest_file(path) != outcome.digest for path in task.paths):
-                            raise ProjectError(f"{key}: completed bytes changed before collection")
-                        with staging.collect(task, original):
+                        with staging.collect(prepared.tasks[key], original):
                             _consume(root, original, outcome, dsid, runtime, report)
                     else:
                         _consume(root, original, outcome, dsid, runtime, report)
-            cleanup = True
+            stage.busy = False
             # Extra files remain private to this run and are discarded with it.
-            owned = {path for task in prepared.tasks.values() for path in task.paths}
+            owned = {task.path for task in prepared.tasks.values()}
             extras = [str(path.relative_to(stage.root))
                       for folder in {task.path.parent for task in prepared.tasks.values()}
                       for path in folder.rglob("*")
@@ -719,16 +692,6 @@ def materialize(
                     "discarded undeclared files from the run: " + ", ".join(extras)
                 )
             return report
-        except BaseException as exc:
-            if not cleanup and isinstance(exc, Exception):
-                raise ProjectError(
-                    f"{exc}. Run files retained at {stage.root}; "
-                    "remove only after its tasks stop."
-                ) from exc
-            raise
-        finally:
-            if cleanup:
-                stage.close()
 
 
 def _left_alone(found: _Classified, report: MaterializeReport) -> worker.TaskOutcome:
@@ -768,9 +731,9 @@ def _consume(
 
     if outcome.status == "made":
         dataset.save(
-            root, _owned(root, task), run_record(root, task, dsid, runtime),
-            annexed=task.paths, in_git=task.record_paths,
-            named=dict.fromkeys(task.paths, outcome.digest),
+            root, task.pathspecs, run_record(root, task, dsid, runtime),
+            annexed=[task.path], in_git=[task.record_path],
+            named={task.path: outcome.digest},
         )
         report.made.append(name)
         return
@@ -902,15 +865,15 @@ _FETCHED_BY = {"Git LFS": "git lfs pull", "DVC": "dvc pull"}
 
 def _to_fetch(
     root: Path, graph: Graph, running: Sequence[Task], certain: set[ResultId]
-) -> tuple[list[str], dict[str, list[str]]]:
+) -> tuple[list[str], list[str], dict[str, list[str]]]:
     """What a run has to give its recipes before they read it.
 
     Every file a task that may run reads, bar a result certain to be
     remade: its declared inputs, and each result it reads that may be
     left alone, whose bytes are then what the recipe reads. A file of the
     working tree is fetched where git-annex keeps it and this clone lacks
-    it; a file at another commit is given in that commit's tree
-    (:mod:`commits`), whether git or git-annex keeps it. Which tool keeps
+    it; a file at another commit is placed where ASTRA names it
+    (:func:`staging.give`), whether git or git-annex keeps it. Which tool keeps
     each is ASTRA's checker's answer, and what another tool keeps is
     refused, before anything runs, since a recipe handed its stand-in
     would read a few lines of text for its data.
@@ -922,14 +885,15 @@ def _to_fetch(
         certain: The ids of those certain to be remade.
 
     Returns:
-        The files for git-annex to fetch, from the project root, and the
-        files to give at each other commit, by commit, from the top of its
-        tree.
+        The files of the working tree read, from the project root; those of
+        them git-annex has to fetch; and the files to give at each other
+        commit, by commit, from the top of its tree.
 
     Raises:
         ProjectError: Naming each file another tool keeps, and the
             command that fetches it.
     """
+    read: set[str] = set()
     wanted: set[str] = set()
     trees: dict[str, set[str]] = {}
     elsewhere: set[str] = set()
@@ -957,14 +921,18 @@ def _to_fetch(
                 elsewhere.add(f"{plan.declared_path(root, path)} — kept by {keeper}{how}")
             elif at is not None:
                 trees.setdefault(at[0], set()).add(at[1])
-            elif keeper:
-                wanted.add(plan.declared_path(root, path))
+            else:
+                read.add(plan.declared_path(root, path))
+                if keeper:
+                    wanted.add(plan.declared_path(root, path))
     if elsewhere:
         raise ProjectError(
             "this clone holds only a stand-in for what this run's recipes read, and lc "
             "fetches only what git-annex keeps:\n  " + "\n  ".join(sorted(elsewhere))
         )
-    return sorted(wanted), {commit: sorted(paths) for commit, paths in trees.items()}
+    return (
+        sorted(read), sorted(wanted), {commit: sorted(paths) for commit, paths in trees.items()}
+    )
 
 
 def _not_as_recorded(root: Path, graph: Graph, fetched: Sequence[str]) -> dict[ResultId, str]:
@@ -1032,12 +1000,8 @@ def _require_storable(root: Path, graph: Graph) -> None:
             "git-annex is not set up in this clone, so git would commit every result "
             "to git itself — `lc init` sets it up."
         )
-    files = [plan.declared_path(root, path) for task in graph.tasks.values() for path in task.paths]
-    records = [
-        plan.declared_path(root, record)
-        for task in graph.tasks.values()
-        for record in task.record_paths
-    ]
+    files = [plan.declared_path(root, task.path) for task in graph.tasks.values()]
+    records = [plan.declared_path(root, task.record_path) for task in graph.tasks.values()]
     # NUL-separated both ways, and on stdin: git otherwise quotes a path
     # holding an accent, a space would end one, and a command line holds
     # only so many. `check-ignore` takes `-z` no other way.
@@ -1091,15 +1055,13 @@ def _require_storable(root: Path, graph: Graph) -> None:
             "so, and a record has to stay in git, where a clone with no content can read it"
         )
     if refusals:
-        # Lightcone's lines annex the project's own `results/`; a result of
-        # an analysis in a folder of the project is in that folder's, which
-        # its record's place names (`<folder>/.astra/records/…`).
+        # Each sub-analysis keeps results in its own folder, which needs
+        # an annex rule just as the project's results do.
         elsewhere = sorted(
             {
-                place.record_path.partition("/.astra/records/")[0]
+                plan.declared_path(root, task.workdir)
                 for task in graph.tasks.values()
-                for place in task.result.places
-                if place.file_path in unannexed and "/.astra/records/" in place.record_path
+                if task.result.place.file_path in unannexed and task.workdir != root
             }
         )
         raise ProjectError(
@@ -1171,7 +1133,7 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
             if plan.at_commit(root, path) is None
         ),
         "outputs": [
-            plan.declared_path(root, path) for path in (*task.paths, *task.record_paths)
+            plan.declared_path(root, path) for path in (task.path, task.record_path)
         ],
         "pwd": ".",
     }
@@ -1278,19 +1240,6 @@ def _graph(
     if targets:
         graph = graph.closure(graph.resolve(list(targets)))
     return graph, environment
-
-
-def _owned(root: Path, task: Task) -> list[str]:
-    """Every path one result owns, as git pathspecs taken to the letter:
-    its file and its records (`Task.owns`).
-
-    Never the parent directory: siblings share it, and under Dask they are
-    in flight — ``git clean`` on it would delete a running task's bytes.
-    """
-    return [
-        f":(literal){plan.declared_path(root, path)}"
-        for path in (*task.paths, *task.record_paths)
-    ]
 
 
 def _dirty(root: Path, changes: Sequence[tuple[str, str]]) -> str:

@@ -14,34 +14,33 @@ from __future__ import annotations
 
 import os
 import shutil
-import tomllib
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from lightcone.engine import container
+from lightcone.engine import container, identity
 
 
 def prepare(
-    project: Path, runtime: container.Runtime, identity: str,
+    project: Path, runtime: container.Runtime, environment: str,
 ) -> tuple[container.Runtime, list[str]]:
     """Prepare the run's environment without mutating one another run uses.
 
     Args:
         project: The researcher's project, which owns the cache.
         runtime: The runtime rooted in the run's checkout.
-        identity: The existing environment IRI recorded with results.
+        environment: The existing environment IRI recorded with results.
 
     Returns:
         The runtime with its complete environment, and uv's warnings.
     """
-    declared = tomllib.loads((runtime.root / "pyproject.toml").read_text())
+    declared = identity._pyproject(runtime.root)
     package = declared.get("tool", {}).get("uv", {}).get("package", "build-system" in declared)
     if package:
         return runtime, container.converge(runtime)
     envs = project / ".lightcone/envs"
     envs.mkdir(parents=True, exist_ok=True)
-    name = identity.rsplit(":", 1)[-1]
+    name = environment.rsplit(":", 1)[-1]
     published = envs / name
     warnings: list[str] = []
     if published.is_symlink() and (found := published.resolve()).is_dir():

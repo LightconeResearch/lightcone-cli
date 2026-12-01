@@ -444,33 +444,6 @@ def test_status_honours_gitignore(repo: Path) -> None:
     assert not dataset.status(repo)
 
 
-def test_status_is_scoped_to_the_project_inside_a_larger_repository(
-    tmp_path: Path, real_tools: None
-) -> None:
-    """`lc init subdir/` adopts an enclosing work tree rather than nesting a
-    new one, so a project can sit inside a bigger repository. Unscoped,
-    porcelain covers that whole tree — an unrelated edit anywhere in it
-    would refuse every run in the project."""
-    outer = tmp_path / "outer"
-    project_root = outer / "project"
-    (project_root / "results").mkdir(parents=True)
-    (project_root / "src.py").write_text("print('hi')\n")
-    (outer / "unrelated.txt").write_text("someone else's work\n")
-    dataset.init_git(outer)
-    for key, value in (("user.email", "t@example.com"), ("user.name", "Test")):
-        dataset._git(["config", key, value], cwd=outer)
-    dataset._git(["add", "-A", "."], cwd=outer)
-    dataset._git(["commit", "-q", "-m", "outer"], cwd=outer)
-
-    (outer / "unrelated.txt").write_text("edited while the project is clean\n")
-    assert not dataset.status(project_root)
-
-    (project_root / "results" / "fit.csv").write_text("1\n")
-    # Relative to the project, not to the repository — a caller sorting by
-    # path class cannot recognise `project/results/`.
-    assert dataset.status(project_root) == [("??", "results/")]
-
-
 def test_status_names_each_path_as_it_is_on_disk(repo: Path) -> None:
     """git quotes a name holding a space or an accent unless asked for
     NUL-separated output, and no comparison with a real path then holds."""
@@ -496,48 +469,6 @@ def test_a_rename_is_a_deletion_and_an_addition(repo: Path) -> None:
     assert sorted(dataset.status(repo)) == [("A ", "new.txt"), ("D ", "old.txt")]
 
 
-@pytest.fixture
-def with_submodule(repo: Path, tmp_path: Path) -> Path:
-    """*repo* with a committed submodule at `sub`, whose `.gitmodules`
-    asks git to ignore it entirely."""
-    upstream = tmp_path / "upstream"
-    upstream.mkdir()
-    dataset.init_git(upstream)
-    for key, value in (("user.email", "t@example.com"), ("user.name", "Test")):
-        dataset._git(["config", key, value], cwd=upstream)
-    (upstream / "code.py").write_text("print('hi')\n")
-    dataset._git(["add", "code.py"], cwd=upstream)
-    dataset._git(["commit", "-q", "-m", "code"], cwd=upstream)
-    dataset._git(
-        ["-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub"],
-        cwd=repo,
-    )
-    dataset._git(["config", "-f", ".gitmodules", "submodule.sub.ignore", "all"], cwd=repo)
-    dataset._git(["add", ".gitmodules", "sub"], cwd=repo)
-    dataset._git(["commit", "-q", "-m", "a submodule"], cwd=repo)
-    assert not dataset.status(repo)
-    return repo
-
-
-def test_a_submodule_with_an_untracked_file_is_a_change(with_submodule: Path) -> None:
-    """A recipe that reads from it would run on bytes the commit does not
-    name — whatever `.gitmodules` asks git to ignore."""
-    (with_submodule / "sub" / "stray.py").write_text("print('stray')\n")
-
-    assert dataset.status(with_submodule) == [(" M", "sub")]
-
-
-def test_a_submodule_at_another_commit_is_a_change(with_submodule: Path) -> None:
-    sub = with_submodule / "sub"
-    (sub / "code.py").write_text("print('moved')\n")
-    dataset._git(
-        ["-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "-qam", "move"],
-        cwd=sub,
-    )
-
-    assert dataset.status(with_submodule) == [(" M", "sub")]
-
-
 def test_untracked_files_count_whatever_the_repository_config_says(repo: Path) -> None:
     """`status.showUntrackedFiles=no` would hide a file a recipe reads but
     no commit holds."""
@@ -548,17 +479,14 @@ def test_untracked_files_count_whatever_the_repository_config_says(repo: Path) -
 
 
 def test_untracked_files_count_whatever_the_users_config_says(
-    with_submodule: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Set in the user's own config, the setting reaches the `git status`
-    git runs inside a submodule, where no flag of the outer command does."""
     config = tmp_path / "gitconfig"
     config.write_text("[status]\n\tshowUntrackedFiles = no\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-    (with_submodule / "fit.py").write_text("print('hi')\n")
-    (with_submodule / "sub" / "stray.py").write_text("print('stray')\n")
+    (repo / "fit.py").write_text("print('hi')\n")
 
-    assert sorted(dataset.status(with_submodule)) == [(" M", "sub"), ("??", "fit.py")]
+    assert dataset.status(repo) == [("??", "fit.py")]
 
 
 # ---- another git holding the index ----------------------------------------
@@ -600,19 +528,6 @@ def test_an_index_lock_that_stays_is_named(
 
     with pytest.raises(project.ProjectError, match=re.escape(str(repo / ".git" / "index.lock"))):
         dataset.require_free_index(repo)
-
-
-def test_a_project_that_has_never_been_committed_reads_as_itself(
-    tmp_path: Path, real_tools: None
-) -> None:
-    """git collapses a wholly untracked directory to its own name, which
-    the prefix strip then empties. `.` is what the refusal has to say."""
-    outer = tmp_path / "outer"
-    (outer / "project").mkdir(parents=True)
-    (outer / "project" / "astra.yaml").write_text("name: demo\n")
-    dataset.init_git(outer)
-
-    assert dataset.status(outer / "project") == [("??", ".")]
 
 
 def test_a_repository_that_cannot_commit_is_refused_before_anything_runs(

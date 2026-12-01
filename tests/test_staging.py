@@ -47,12 +47,12 @@ def test_pinned_annex_key_is_a_symlink_even_after_the_working_file_changes(root:
         source.unlink()
         source.write_text("new commit\n")
         dataset.save(root, [source], "replace catalog")
-        staging.fill(root, tree.top, tree.root, commit, ["data/catalog.txt"], fetch=True)
+        staging.fill(tree, ["data/catalog.txt"])
         linked = tree.root / "data/catalog.txt"
         assert linked.is_symlink() and linked.read_text() == "original\n"
         key = dataset.keys(root, [f"{commit}:data/catalog.txt"])[f"{commit}:data/catalog.txt"]
         assert linked.resolve() == dataset.locations(root, [key])[key]
-        assert (tree.top / ".git").is_file()
+        assert (tree.root / ".git").is_file()
     finally:
         tree.close()
 
@@ -74,14 +74,12 @@ def test_probe_never_fetches_but_recipe_fetches_one_exact_key(
         staging.probe_files(tree)
         assert not (tree.root / "data/catalog.txt").exists()
         assert not any("get" in argv for argv, _ in calls)
-        warnings = staging.fill(clone, tree.top, tree.root, tree.commit,
-                                ["data/catalog.txt", "data/catalog.txt"], fetch=True)
+        warnings = staging.fill(tree, ["data/catalog.txt", "data/catalog.txt"])
         assert not warnings
         linked = tree.root / "data/catalog.txt"
         assert linked.is_symlink() and linked.read_text() == "original\n"
         requests = [stdin for argv, stdin in calls if "get" in argv]
         assert len(requests) == 1 and len(requests[0].splitlines()) == 1
-        assert any("whereis" in argv and "--batch-keys" in argv for argv, _ in calls)
         assert any("contentlocation" in argv for argv, _ in calls)
     finally:
         tree.close()
@@ -137,12 +135,12 @@ def test_readers_finish_before_collection_and_use_one_shared_tree(
             tree, task = args[:2]
             stages.add(tree)
             assert not (root / "results/first.txt").exists()
-            assert not (root / ".astra/records/first.json").exists()
+            assert not (root / ".astra/records/first.txt.json").exists()
             assert dataset.head(root) == original
             if task.id == "second":
                 upstream = tree / "results/first.txt"
                 assert upstream.is_symlink()
-                assert upstream.resolve().is_relative_to(tree / ".lightcone/payloads")
+                assert upstream.resolve().is_relative_to(tree / staging.TASKS)
             outcome = super().submit(fn, *args, key=key, resources=resources)
             inodes[task.path.relative_to(tree)] = task.path.stat().st_ino
             return outcome
@@ -163,7 +161,7 @@ def test_readers_finish_before_collection_and_use_one_shared_tree(
     assert (root / "results/second.txt").read_text() == "original\n"
     assert not dataset.status(root)
     for name in report.made:
-        record = json.loads((root / f".astra/records/{name}.json").read_text())
+        record = json.loads((root / f".astra/records/{name}.txt.json").read_text())
         assert record["generated_by"]["commit"] == original
 
 
@@ -253,7 +251,7 @@ def test_concurrent_collectors_preserve_disjoint_results_and_refuse_overlaps(
 def test_oci_mounts_the_exact_link_target_and_shared_environment_only(root: Path) -> None:
     tree = staging.take(root, dataset.head(root))
     try:
-        staging.fill(root, tree.top, tree.root, tree.commit, ["data/catalog.txt"], fetch=True)
+        staging.fill(tree, ["data/catalog.txt"])
         path = tree.root / "data/catalog.txt"
         env = root / ".lightcone/envs/complete"
         env.mkdir(parents=True)
@@ -337,16 +335,13 @@ def test_a_resubmitted_task_reuses_its_completed_attempt(
 
 
 def test_a_second_attempt_never_races_an_attempt_without_a_report(root: Path) -> None:
-    import hashlib
-
     from lightcone.engine import worker
 
     graph = plan.build(root)
     tree = staging.take(root, dataset.head(root))
     try:
         task = graph.tasks["first"].at(tree.root)
-        claim = tree.root / ".lightcone/tasks" / hashlib.sha256(task.id.encode()).hexdigest()
-        claim.mkdir(parents=True)
+        staging.folder(task).mkdir(parents=True)
         runtime = container.runtime_for_run(root, build=False).at(tree.root)
         result = worker.materialize(
             tree.root, task, graph.checked.statuses[task.id], None,
@@ -361,14 +356,11 @@ def test_a_second_attempt_never_races_an_attempt_without_a_report(root: Path) ->
 def test_a_rejected_resubmission_cannot_clean_up_a_possibly_live_worker(
     root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import hashlib
-
     class Resubmit(_Inline):
         def submit(self, fn: Any, *args: Any, key: str, resources: dict[str, float]) -> Any:
-            tree, task = args[:2]
+            task = args[1]
             if key == "first":
-                claim = tree / ".lightcone/tasks" / hashlib.sha256(task.id.encode()).hexdigest()
-                claim.mkdir(parents=True)
+                staging.folder(task).mkdir(parents=True)
             return super().submit(fn, *args, key=key, resources=resources)
 
     @contextmanager
@@ -379,7 +371,7 @@ def test_a_rejected_resubmission_cannot_clean_up_a_possibly_live_worker(
     with pytest.raises(project.ProjectError, match="may still be running.*Run files retained"):
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
     (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
-    assert (retained / ".lightcone/tasks").is_dir()
+    assert (retained / staging.TASKS).is_dir()
     assert not dataset.status(root)
 
 
@@ -399,7 +391,7 @@ def test_a_failed_landing_keeps_user_edits_and_the_uncollected_payload(
     with pytest.raises(project.ProjectError, match="Run files retained"):
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
     assert (root / "results/first.txt").read_text() == "user result\n"
-    assert not (root / ".astra/records/first.json").exists()
+    assert not (root / ".astra/records/first.txt.json").exists()
     (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
     assert (retained / "results/first.txt").read_text() == "original\n"
 
@@ -416,4 +408,4 @@ def test_a_failed_save_returns_the_completed_bytes_to_the_run(
     assert not dataset.status(root)
     (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
     assert (retained / "results/first.txt").read_text() == "original\n"
-    assert (retained / ".astra/records/first.json").is_file()
+    assert (retained / ".astra/records/first.txt.json").is_file()

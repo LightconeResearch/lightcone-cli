@@ -70,7 +70,9 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
     loaded: set[str] = set()
 
-    def run(argv: list[str], *, cwd: Path, stdin: str | None = None) -> MagicMock:
+    def run(
+        argv: list[str], *, cwd: Path, stdin: str | None = None, **options: object
+    ) -> MagicMock:
         calls.append(list(argv))
         if argv[0] in ("podman", "docker", "podman-hpc"):
             if argv[1] == "image":  # the loaded probe, both spellings
@@ -153,7 +155,7 @@ def test_docker_without_its_daemon_is_a_refusal(
         shutil, "which", lambda name, path=None: f"/usr/bin/{name}" if name == "docker" else None
     )
     monkeypatch.setattr(
-        project, "_run", lambda argv, *, cwd: MagicMock(returncode=1, stdout="", stderr="")
+        project, "_run", lambda argv, *, cwd, **_: MagicMock(returncode=1, stdout="", stderr="")
     )
     with pytest.raises(ProjectError, match="daemon"):
         container.runtime_name(root)
@@ -244,10 +246,12 @@ def test_unfetched_archive_content_is_fetched_by_lc_itself(
     archive.write_bytes(b"/annex/objects/SHA256E-s323--abc\n")  # unfetched again
     inner = project._run
 
-    def failing(argv: list[str], *, cwd: Path, stdin: str | None = None) -> MagicMock:
+    def failing(
+        argv: list[str], *, cwd: Path, stdin: str | None = None, **options: object
+    ) -> MagicMock:
         if argv[-4:-2] == ["annex", "get"]:
             return MagicMock(returncode=1, stdout="", stderr="no reachable copy")
-        return inner(argv, cwd=cwd, stdin=stdin)
+        return inner(argv, cwd=cwd, stdin=stdin, **options)
 
     monkeypatch.setattr(project, "_run", failing)
     with pytest.raises(ProjectError, match="fetching it failed"):
@@ -282,9 +286,9 @@ def containerd(
     tags: dict[str, str] = {}
     inner = project._run
 
-    def run(argv: list[str], *, cwd: Path) -> MagicMock:
+    def run(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
         if argv[0] != "docker" or argv[1] not in ("image", "load"):
-            return inner(argv, cwd=cwd)
+            return inner(argv, cwd=cwd, **options)
         calls.append(list(argv))
         if argv[1] == "load":
             _, _, manifests, carried = container.archive_identity(Path(argv[3]))
@@ -388,12 +392,12 @@ def test_an_unrouted_archive_refuses_before_building(
     fixture's routed answer is what every other build test passes with."""
     original = project._run
 
-    def unrouted(argv: list[str], *, cwd: Path) -> MagicMock:
+    def unrouted(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
         if argv[:2] == ["git", "check-attr"]:
             return MagicMock(
                 returncode=0, stdout=f"{argv[-1]}: annex.largefiles: unspecified\n", stderr=""
             )
-        return original(argv, cwd=cwd)
+        return original(argv, cwd=cwd, **options)
 
     monkeypatch.setattr(project, "_run", unrouted)
     with pytest.raises(ProjectError, match="annex.largefiles=anything"):
@@ -416,10 +420,10 @@ def _failing_build(stderr: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
     inner = project_module._run
 
-    def failing(argv: list[str], *, cwd: Path) -> MagicMock:
+    def failing(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
         if argv[:2] == ["podman", "build"]:
             return MagicMock(returncode=1, stdout="", stderr=stderr)
-        return inner(argv, cwd=cwd)
+        return inner(argv, cwd=cwd, **options)
 
     monkeypatch.setattr(project_module, "_run", failing)
 
@@ -471,7 +475,7 @@ def test_lc_build_refuses_a_dirty_tree(
     """The archive commit takes the whole index with it, and the tag
     derives from pyproject.toml — the declaration commits first."""
 
-    def dirty(argv: list[str], *, cwd: Path) -> MagicMock:
+    def dirty(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
         if argv[:2] == ["git", "status"]:
             return MagicMock(returncode=0, stdout=" M pyproject.toml\n", stderr="")
         return MagicMock(returncode=0, stdout="", stderr="")
@@ -547,7 +551,7 @@ def test_no_podman_machine_is_a_refusal_naming_the_setup(
 ) -> None:
     _darwin(monkeypatch)
     monkeypatch.setattr(
-        project, "_run", lambda argv, *, cwd: MagicMock(returncode=1, stdout="", stderr="")
+        project, "_run", lambda argv, *, cwd, **_: MagicMock(returncode=1, stdout="", stderr="")
     )
     with pytest.raises(ProjectError, match="podman machine init"):
         container.runtime_name(root)
@@ -569,7 +573,7 @@ def test_a_project_outside_the_machine_shares_is_a_refusal(
         monkeypatch.setattr(
             project,
             "_run",
-            lambda argv, *, cwd: MagicMock(returncode=0, stdout=inspect, stderr=""),
+            lambda argv, *, cwd, **_: MagicMock(returncode=0, stdout=inspect, stderr=""),
         )
 
     machine(["/Users"])
@@ -596,7 +600,7 @@ def test_a_stopped_machine_is_a_refusal_naming_start(
     monkeypatch.setattr(
         project,
         "_run",
-        lambda argv, *, cwd: MagicMock(returncode=0, stdout=inspect, stderr=""),
+        lambda argv, *, cwd, **_: MagicMock(returncode=0, stdout=inspect, stderr=""),
     )
     with pytest.raises(ProjectError, match="podman machine start"):
         container.runtime_name(root)

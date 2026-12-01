@@ -48,9 +48,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
             worker_capacities(client.scheduler_info()["workers"]), whole_worker=True,
         )
         runtime = container.runtime_for_run(project, build=False)
-        stage = staging.take(project, dataset.head(project))
-        cleanup = True
-        try:
+        with staging.take(project, dataset.head(project)) as stage:
             paths = staging.probe_files(stage)
             before = {path: content.stamp(path) for path in (stage.root / "results").rglob("*")
                       if path.is_file() and not path.is_symlink()}
@@ -66,7 +64,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                 )
             invocation = uuid4().hex
             with forwarding(client) as output:
-                cleanup = False
+                stage.busy = True
                 future = client.submit(
                     call, _probe, output.topic, "probe", runtime, paths, tuple(command),
                     use_gpus,
@@ -74,37 +72,26 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                 )
                 try:
                     outcome: sandbox.Outcome = future.result()
-                    cleanup = True
                 except ProjectError:
                     raise
                 except Exception as exc:
                     raise ProjectError(
                         f"cluster execution failed: {exc}. {compute.UNSTOPPED}"
                     ) from exc
+                stage.busy = False
                 if not output.wait("probe"):
                     notes.append("remote output forwarding did not finish before its deadline")
             # Existing local files are symlinks; only files the probe made are regular.
-            made = [path for path in (stage.root / "results").rglob("*")
+            made = {path: project / path.relative_to(stage.root)
+                    for path in (stage.root / "results").rglob("*")
                     if path.is_file() and not path.is_symlink()
-                    and before.get(path) != content.stamp(path)]
-            cleanup = False
-            destinations = [project / path.relative_to(stage.root) for path in made]
-            with staging.collecting(stage, destinations):
-                for path in made:
-                    target = project / path.relative_to(stage.root)
+                    and before.get(path) != content.stamp(path)}
+            stage.busy = True
+            with staging.collecting(stage, list(made.values())):
+                for path, target in made.items():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     path.replace(target)
-            cleanup = True
-        except BaseException as exc:
-            if not cleanup and isinstance(exc, Exception):
-                raise ProjectError(
-                    f"{exc}. Run files retained at {stage.root}; "
-                    "remove only after its tasks stop."
-                ) from exc
-            raise
-        finally:
-            if cleanup:
-                stage.close()
+            stage.busy = False
     if warning := uv_scrub_warning():
         notes.append(warning)
     return replace(outcome, notes=(*notes, *outcome.notes))

@@ -243,7 +243,7 @@ def test_materialize_end_to_end_in_the_image(runtime: str, cproject: Path, clust
 
     archive = image.archive_path(cproject, image.tag(cproject))
     assert archive.is_file()
-    made = json.loads((cproject / ".astra/records/sums.json").read_text())
+    made = json.loads((cproject / ".astra/records/sums.txt.json").read_text())
     assert made["generated_by"]["environment"]["iri"] == identity.environment(cproject)
 
     # The record lists the archive, so a rerun's `datalad get` fetches
@@ -258,7 +258,7 @@ def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(
     runtime: str,
     cproject: Path,
     tmp_path: Path,
-    engine_dist: tuple[str, Path],
+    engine_dist: Path,
     cluster_id: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -272,12 +272,13 @@ def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(
         # runtime for itself — a monkeypatch cannot reach it, so running
         # this under any other parameter would silently retest the first.
         pytest.skip("the rerun subprocess always uses the host's preferred runtime")
-    version, dist = engine_dist
-    monkeypatch.setattr(engine, "_engine_requirement", lambda: f"lightcone-cli=={version}")
+    monkeypatch.setattr(
+        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+    )
     report = engine.materialize(cproject, [], cluster_id=cluster_id)
     assert report.ok, report.warnings
     archive = image.archive_path(cproject, image.tag(cproject)).relative_to(cproject)
-    made = json.loads((cproject / ".astra/records/sums.json").read_text())
+    made = json.loads((cproject / ".astra/records/sums.txt.json").read_text())
 
     clone = tmp_path / "clone"
     dataset._git(["clone", "-q", str(cproject), str(clone)], cwd=tmp_path)
@@ -293,11 +294,11 @@ def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(
         cwd=clone,
         capture_output=True,
         text=True,
-        env={**child_env(), "UV_FIND_LINKS": str(dist)},
+        env=child_env(),
     )
 
     assert proc.returncode == 0, proc.stderr
-    rerun = json.loads((clone / ".astra/records/sums.json").read_text())
+    rerun = json.loads((clone / ".astra/records/sums.txt.json").read_text())
     assert rerun["content_hash"] == made["content_hash"]
     assert not dataset.status(clone)
 

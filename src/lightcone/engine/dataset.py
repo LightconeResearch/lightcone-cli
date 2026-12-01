@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import os
-import posixpath
 import re
 import subprocess
 import time
@@ -165,54 +164,30 @@ def status(directory: Path, *, untracked_files: bool = False) -> list[tuple[str,
     Untracked files count whatever ``status.showUntrackedFiles`` says:
     set to ``no``, in the repository or in the user's own config, it
     would hide a file a recipe reads but no commit holds. The setting is
-    passed on the command line, which is also what reaches the ``git
-    status`` git runs inside each submodule.
-
-    A submodule counts as changed whenever its commit, its files or its
-    untracked files differ, whatever ``.gitmodules`` asks git to ignore:
-    a recipe that reads from it would otherwise run on bytes the commit
-    does not name.
-
-    Scoped to *directory* and reported relative to it, both deliberately.
-    A project can sit inside a larger repository — ``lc init subdir/``
-    adopts an enclosing work tree rather than nesting a new one — and
-    porcelain otherwise covers that whole tree and names paths from *its*
-    root: an edit somewhere else in the repository would refuse every run,
-    and lc's own writes would arrive as ``subdir/results/…``, which no
-    caller sorting by path class can recognise.
+    passed on the command line.
 
     Read NUL-separated and with renames off, so each entry is one path as
     it is on disk: git otherwise quotes a name holding a space or an
     accent, and pairs a renamed file with where it came from.
 
     Args:
-        directory: The project to inspect.
+        directory: The project, the top of its repository.
         untracked_files: List each untracked file, where git otherwise
             names only the outermost untracked folder — for a caller that
             sorts changes by whose files they are.
 
     Returns:
-        ``(status code, path)`` for each change, paths relative to
-        *directory*, empty when clean. An untracked folder is one entry
-        ending in ``/``, and a wholly untracked project collapses to
-        ``.``, which is git's own summary of it and what the caller would
-        tell the user to add.
+        ``(status code, path)`` for each change, from the project root,
+        empty when clean. An untracked folder is one entry ending in ``/``.
     """
-    prefix = _git(["rev-parse", "--show-prefix"], cwd=directory).strip()
     listed = _git(
         [
             "-c", f"status.showUntrackedFiles={'all' if untracked_files else 'normal'}",
-            "status", "--porcelain", "-z", "--no-renames", "--ignore-submodules=none",
-            "--", ".",
+            "status", "--porcelain", "-z", "--no-renames",
         ],
         cwd=directory,
     )  # fmt: skip
-    changes = []
-    for entry in filter(None, listed.split("\0")):
-        path = posixpath.relpath(entry[3:], prefix or ".")
-        # An untracked folder keeps the slash that says it is one.
-        changes.append((entry[:2], f"{path}/" if entry.endswith("/") and path != "." else path))
-    return changes
+    return [(entry[:2], entry[3:]) for entry in filter(None, listed.split("\0"))]
 
 
 def require_committer(directory: Path) -> None:

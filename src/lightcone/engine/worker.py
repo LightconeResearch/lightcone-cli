@@ -28,9 +28,7 @@ owning the loop.
 from __future__ import annotations
 
 import functools
-import hashlib
 import json
-import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -216,9 +214,8 @@ def materialize(
         if context.runtime.staged:
             # Dask may resubmit after losing a worker's reply. A completed
             # attempt is reused; a possibly live attempt must never be raced.
-            attempts = root / ".lightcone/tasks"
-            attempts.mkdir(parents=True, exist_ok=True)
-            claim = attempts / hashlib.sha256(task.id.encode()).hexdigest()
+            claim = staging.folder(task)
+            claim.parent.mkdir(parents=True, exist_ok=True)
             try:
                 claim.mkdir()
             except FileExistsError:
@@ -377,11 +374,11 @@ def execute(
     )
     with sandbox.scope(policy):
         # Validate device visibility and container support before removing what it owns.
-        for owned in (*task.paths, *task.record_paths):
+        for owned in (task.path, task.record_path):
             if owned.is_file() or owned.is_symlink():
                 owned.unlink()
         started = datetime.now(UTC)
-        # In its own analysis's folder, even where the project drives it
+        # In its own analysis's folder
         # (WRONG_WORKING_DIRECTORY).
         outcome = sandbox.run(
             container.backend(context.runtime, workdir=task.workdir),
@@ -455,14 +452,9 @@ def execute(
         )
 
     try:
-        # A result with two names is one file: the recipe writes the first
-        # place, and the others are given its bytes.
-        for other in (() if context.runtime.staged else task.paths[1:]):
-            other.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(made, other)
         stamp = content.stamp(made)
         content_hash, size = content.digest_file(made)
-        # ASTRA's record, at each place the result has: what a checker
+        # ASTRA's record, at the result's place: what a checker
         # compares with the analysis as it then is.
         api.write_records(
             root,
@@ -594,9 +586,7 @@ def main(argv: list[str]) -> int:
         runtime = container.runtime_for_run(
             root, build=False, use_gpus=TaskResources.parse(task.resources).gpus > 0,
         )
-        stage = staging.take(root, dataset.head(root))
-        cleanup = True
-        try:
+        with staging.take(root, dataset.head(root)) as stage:
             task = task.at(stage.root)
             trees: dict[str, list[str]] = {}
             paths = []
@@ -605,36 +595,23 @@ def main(argv: list[str]) -> int:
                     trees.setdefault(at[0], []).append(at[1])
                 else:
                     paths.append(plan.declared_path(root, path))
-            staging.fill(root, stage.top, stage.root, stage.commit, paths, fetch=True)
+            staging.fill(stage, paths)
             for commit, paths in trees.items():
-                stage.give(commit, graph.commits[commit], paths)
-            runtime, _ = environments.prepare(
-                root, runtime.at(stage.root), identity.environment(stage.root),
-            )
+                staging.give(stage, commit, paths)
+            environment = identity.environment(stage.root)
+            runtime, _ = environments.prepare(root, runtime.at(stage.root), environment)
             # This entry point is a one-task driver; DataLad owns the final commit.
-            cleanup = False
+            stage.busy = True
             made = execute(
                 stage.root, task, _from_disk(stage.root, graph, task),
-                RunContext(identity.environment(stage.root), stage.commit, runtime),
+                RunContext(environment, stage.commit, runtime),
             )
-            cleanup = True
             if made.status == "made":
                 # DataLad removed/unlocked this task's destinations before calling us.
                 # Its earlier dirty-tree check deliberately allowed exactly those paths.
-                cleanup = False
                 with staging.collect(task, original):
                     pass
-                cleanup = True
-        except BaseException as exc:
-            if not cleanup and isinstance(exc, Exception):
-                raise ProjectError(
-                    f"{exc}. Run files retained at {stage.root}; "
-                    "remove only after its tasks stop."
-                ) from exc
-            raise
-        finally:
-            if cleanup:
-                stage.close()
+            stage.busy = False
     except ProjectError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

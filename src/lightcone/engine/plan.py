@@ -14,17 +14,14 @@ and what its recipe asks for. The checker's report is kept beside the
 tasks, and :func:`classify` is what a run makes of each status in it.
 
 Every result of the working tree is a task, whichever analysis it belongs
-to: the project's, one it declares by path, or one it drives. Each such
+to: the project's or a sub-analysis it declares by path. Each such
 analysis is inside the project's folder, so whatever a run reads or
 writes of the working tree is there, and nowhere else. A result from a
 commit is no task: it is read, never built, as its record at that commit
-gives it. Whatever a recipe reads at another commit, a run gives it in
-that commit's tree, a detached checkout of its repository inside the run tree
-under :data:`COMMITS`, and ASTRA's command names it
-there, wherever that analysis is. Refused: an analysis read from the
-working tree outside the project's folder, one in a repository of its
-own, where lc could commit nothing, and a recipe that would run on a
-commit's files.
+gives it. Whatever a recipe reads at another commit of the project's own
+history, a run places under :data:`COMMITS`, and ASTRA's command names it
+there. ASTRA enforces the repository boundary and read-only commits; lc
+refuses remote repositories, whose storage is outside this project.
 
 Nothing here schedules anything. ASTRA lists each result after every
 result it reads, and the graph keeps that order, which is all ``--check``
@@ -48,22 +45,14 @@ if TYPE_CHECKING:
     from astra.api import Commit, Result, Source, Status, StatusReport
 
 #: A result's id, as ASTRA gives it — ``fit#baseline``, or ``fit`` for an
-#: output built once; ``stage.fit#u1`` for one of an analysis the project
-#: drives, ``stage:fit#v1`` for one of an analysis it declares — which is
-#: also its task's.
+#: output built once; ``stage:fit#u1`` for a sub-analysis's result — which
+#: is also its task's.
 ResultId = str
 
-#: Where a run gives the tree of each other commit a recipe reads a file
-#: at, from the run's project root: ``<COMMITS>/<commit id>/`` is a detached
-#: checkout of the repository that holds the commit, and ASTRA names
-#: each such file at its path in that tree.
+#: Where a run places each file a recipe reads at another commit, from the
+#: run's project root: ASTRA names it at ``<COMMITS>/<commit id>/<path>``,
+#: its path in that commit.
 COMMITS = ".lightcone/commits"
-
-#: Of what ASTRA notes for an author, the two a run would silently live
-#: with: an output nothing plans, and a command that runs code from
-#: outside its analysis.
-_NOTED = ("UNPLANNED_OUTPUT", "CODE_OUTSIDE_ANALYSIS")
-
 
 @dataclass(frozen=True)
 class Task:
@@ -71,11 +60,10 @@ class Task:
 
     #: The project root, which every place ASTRA gives is measured from.
     root: Path
-    #: ASTRA's account of the result: its id, its places, what each entry
+    #: ASTRA's account of the result: its id, its place, what each entry
     #: of its output's ``inputs`` reads, and its command.
     result: Result
-    #: The folder its recipe runs in: its output's analysis's, even when
-    #: the project drives that analysis.
+    #: The folder its recipe runs in: its output's analysis's.
     workdir: Path
     #: Each entry of the output's ``inputs``, as written → the file it
     #: reads: an input's own, or the file of the result it reads, in the
@@ -106,32 +94,25 @@ class Task:
 
     @property
     def path(self) -> Path:
-        """The single file this result is, at its first place: the one its
-        recipe writes, and what reads it reads."""
-        return self.root / self.result.places[0].file_path
+        """The result's file, at the place ASTRA gives it."""
+        return self.root / self.result.place.file_path
 
     @property
-    def paths(self) -> tuple[Path, ...]:
-        """Its file at each place it has: a result with two names is one
-        file, at two places."""
-        return tuple(self.root / place.file_path for place in self.result.places)
-
-    @property
-    def record_paths(self) -> tuple[Path, ...]:
-        """Where ASTRA's record of the result goes: one per place it has."""
-        return tuple(self.root / place.record_path for place in self.result.places)
+    def record_path(self) -> Path:
+        """Where ASTRA's record of the result goes."""
+        return self.root / self.result.place.record_path
 
     @property
     def name(self) -> str:
         """Its id without the universe, which a target may give instead:
-        ``fit``, ``stage.fit`` or ``stage:fit``."""
+        ``fit`` or ``stage:fit``."""
         return self.id.partition("#")[0]
 
     @property
     def command(self) -> str:
         """Its recipe's command as it runs: a shell command, run in
         :attr:`workdir`, which its paths are measured from."""
-        assert self.result.command is not None  # `build` refuses a result with none
+        assert self.result.command is not None  # ASTRA gives every working-tree result a command
         return self.result.command
 
     @property
@@ -146,7 +127,7 @@ class Task:
 
     def owns(self, path: Path) -> bool:
         """Whether *path* is one of this result's own files: its file, or
-        its record, at a place it has.
+        its record.
 
         Nothing else a recipe writes beside its result is the result's:
         no output declares it, and no record names it.
@@ -157,7 +138,21 @@ class Task:
         Returns:
             True for a file this result's run writes or replaces.
         """
-        return path in self.paths or path in self.record_paths
+        return path in (self.path, self.record_path)
+
+    @property
+    def pathspecs(self) -> list[str]:
+        """Every file this result owns (:meth:`owns`), as git pathspecs
+        taken to the letter.
+
+        Never the parent directory: siblings share it, and under Dask they
+        are in flight — ``git clean`` on it would delete a running task's
+        bytes.
+        """
+        return [
+            f":(literal){declared_path(self.root, path)}"
+            for path in (self.path, self.record_path)
+        ]
 
 
 @dataclass(frozen=True)
@@ -169,10 +164,6 @@ class Graph:
     #: stands and where its bytes are, and where each input's are. The
     #: state a run starts from.
     checked: StatusReport
-    #: Each other commit a task reads a file at → the repository that holds
-    #: it: the URL its analysis is declared with, or None for the project's
-    #: own.
-    commits: dict[str, str | None] = field(default_factory=dict)
     #: The file of each analysis read from the working tree, from the
     #: project root: what the commit a record names has to hold.
     specs: tuple[str, ...] = (SPEC_FILENAME,)
@@ -247,15 +238,12 @@ def build(root: Path) -> Graph:
 
     Returns:
         One task per result of the working tree, each after the tasks it
-        reads, with ASTRA's checker's report, the other commits the tasks
-        read files at, and the notes a run reports.
+        reads, with ASTRA's checker's report and the notes a run reports.
 
     Raises:
         ProjectError: If there is no analysis, ASTRA finds it invalid, an
-            analysis read from the working tree is outside the project's
-            folder or in a repository of its own, a recipe would run on a
-            commit's files, or the repository moved between ASTRA's two
-            answers.
+            analysis is declared from another repository, or the repository
+            moved between ASTRA's two answers.
     """
     from astra import api
 
@@ -268,15 +256,12 @@ def build(root: Path) -> Graph:
             f"The repository moved from {analysis.head} to {report.head} while lc was "
             "reading the analysis. Run again."
         )
-    if outside := sorted(
-        each.folder
-        for each in analysis.analyses
-        if each.commit is None and (each.folder == ".." or each.folder.startswith("../"))
+    if elsewhere := sorted(
+        each.key for each in analysis.analyses if each.commit and each.commit.repository
     ):
         raise ProjectError(
-            f"the analysis in {outside[0]} is outside the project's folder, and lc builds "
-            "and reads from the working tree only what is inside it. Declare it with a "
-            "`commit` to read its results there, or move it into the project."
+            f"the analysis `{elsewhere[0]}` is declared from another repository, and lc "
+            "reads other commits from the project's own history only."
         )
     # A reference in ASTRA's model is an id: what it names is looked up.
     of_output = {output.ref: each for each in analysis.analyses for output in each.outputs}
@@ -291,31 +276,19 @@ def build(root: Path) -> Graph:
             owner, path = of_input[source.input]
             return path, owner.commit
         upstream = results[source.result or ""]
-        return upstream.places[0].file_path, upstream.commit
+        return upstream.place.file_path, upstream.commit
 
     tasks: dict[ResultId, Task] = {}
-    commits: dict[str, str | None] = {}
     for result in analysis.results:
         if result.commit is not None:
             # A result from a commit is never built: what reads it reads it
             # as its record at that commit gives it (REBUILT_FROM_COMMIT).
             continue
         owner = of_output[result.output]
-        if result.command is None:
-            # Told where a run gives another commit's files, ASTRA gives
-            # every result a command but one whose recipe runs on them.
-            assert owner.commit is not None
-            raise ProjectError(
-                f"`{result.id}` would be made by the recipe of `{owner.key}` at "
-                f"{owner.commit.id}, on that commit's files: lc builds nothing from an "
-                "analysis declared with a `commit` (NOT_AT_COMMIT). Declare it by `path` "
-                "alone to build it from the working tree, or read its results instead."
-            )
         inputs = {}
         for source in result.inputs:
             path, commit = read(source)
             if commit is not None:
-                commits[commit.id] = commit.repository
                 path = f"{COMMITS}/{commit.id}/{path}"
             inputs[source.entry] = root / path
         output = next(each for each in owner.outputs if each.ref == result.output)
@@ -330,18 +303,9 @@ def build(root: Path) -> Graph:
                 else {}
             ),
         )
-    folders = {of_output[task.result.output].folder for task in tasks.values()} - {"."}
-    top = dataset.toplevel(root)
-    if apart := sorted(folder for folder in folders if dataset.toplevel(root / folder) != top):
-        raise ProjectError(
-            f"the analysis in {apart[0]} is a repository of its own, and lc commits "
-            "results in the project's repository only. Declare it with a `commit` to read "
-            "its results, or run lc in it."
-        )
     return Graph(
         tasks=tasks,
         checked=report,
-        commits=commits,
         specs=tuple(
             posixpath.normpath(posixpath.join(each.folder, SPEC_FILENAME))
             for each in analysis.analyses
@@ -353,7 +317,8 @@ def build(root: Path) -> Graph:
             for ref, (each, path) in of_input.items()
             if each.commit is None
         },
-        notes=tuple(note.message for note in analysis.notes if note.code in _NOTED),
+        notes=tuple(note.message for note in analysis.notes
+                    if note.code == "CODE_OUTSIDE_ANALYSIS"),
     )
 
 
@@ -518,7 +483,7 @@ def classify(
     broken = [diagnostic.message for diagnostic in found.why if diagnostic.level == "error"]
     absent = [diagnostic.message for diagnostic in found.why if diagnostic.code == "ABSENT_RESULT"]
     if found.state == "missing":
-        return Verdict("missing", "; ".join(dict.fromkeys(broken)))
+        return Verdict("missing", "; ".join(broken))
     record = found.record
     assert record is not None  # the checker gives one wherever a result is not missing
     if remotes is not None and not remotes:
@@ -537,7 +502,7 @@ def classify(
     if broken or reads or absent:
         return Verdict(
             "stale",
-            "; ".join(dict.fromkeys(broken + reads + absent)),
+            "; ".join(broken + reads + absent),
             through_reads=not (broken or absent),
         )
     if record.generated_by.environment.iri != environment:

@@ -103,17 +103,16 @@ def test_every_universe_gets_its_own_task(tmp_path: Path) -> None:
 def test_a_result_is_at_the_place_astra_gives_it(tmp_path: Path) -> None:
     task = _build(_project(tmp_path)).tasks["fit#baseline"]
     assert task.path == tmp_path / "results" / "baseline" / "fit.json"
-    assert task.record_paths == (tmp_path / ".astra" / "records" / "baseline" / "fit.json",)
+    assert task.record_path == tmp_path / ".astra" / "records" / "baseline" / "fit.json.json"
     assert "results/baseline/fit.json" in task.command
 
 
 def test_a_result_built_once_has_no_universe_folder(tmp_path: Path) -> None:
-    """And a format holding a dot still leaves the record named after the
-    result alone."""
+    """The record includes the complete format, including its dots."""
     task = _build(_project(tmp_path)).tasks["summary"]
     assert task.name == "summary"
     assert task.path == tmp_path / "results" / "summary.tar.gz"
-    assert task.record_paths == (tmp_path / ".astra" / "records" / "summary.json",)
+    assert task.record_path == tmp_path / ".astra" / "records" / "summary.tar.gz.json"
 
 
 def test_recipe_resources_survive_graph_resolution(tmp_path: Path) -> None:
@@ -230,8 +229,7 @@ def test_no_spec_is_a_clean_error(tmp_path: Path) -> None:
         _build(tmp_path)
 
 
-#: An analysis another declares: one decision, a universe of its own, an
-#: output it builds per universe and one it builds once.
+#: A sub-analysis with an output per universe and one built once.
 _STAGE = """
 spec_version: "0.1.0"
 decisions:
@@ -249,14 +247,9 @@ outputs:
     format: json
     recipe:
       command: python make.py {output}
-universes:
-  v1:
-    decisions: {d: b}
 """
 
-#: A project that declares `stage` and reads what of it `%s` lists. It
-#: drives `stage` only where a universe of its own selects `stage.d`
-#: (:data:`_DRIVES`).
+#: A project that declares `stage` and reads what of it `%s` lists.
 _DECLARES = """
 spec_version: "0.1.0"
 analyses:
@@ -273,6 +266,8 @@ outputs:
 _DRIVES = """universes:
   u1:
     decisions: {stage.d: a}
+  v1:
+    decisions: {stage.d: b}
 """
 
 
@@ -281,7 +276,7 @@ def _declaring(root: Path, declaration: str, reads: str) -> Path:
     first so that a declaration can name that commit (`COMMIT`)."""
     (root / "stage").mkdir(parents=True)
     (root / "stage" / "astra.yaml").write_text(textwrap.dedent(_STAGE))
-    _project(root, _DECLARES % ("{path: stage}", "stage.once"))
+    _project(root, (_DECLARES % ("{path: stage}", "stage.once")) + _DRIVES)
     # An identity of its own: CI has none to commit with.
     subprocess.run(
         ["git", "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-qm", "stage"],
@@ -293,28 +288,28 @@ def _declaring(root: Path, declaration: str, reads: str) -> Path:
         ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
     ).stdout.strip()
     spec = _DECLARES % (declaration.replace("COMMIT", commit), reads)
-    driven = "stage.out" in [read.strip() for read in reads.split(",")]
-    (root / "astra.yaml").write_text(textwrap.dedent(spec) + (_DRIVES if driven else ""))
+    universes = "" if "commit:" in declaration else _DRIVES
+    (root / "astra.yaml").write_text(textwrap.dedent(spec) + universes)
     return root
 
 
 def test_the_results_of_a_declared_analysis_are_tasks_run_in_its_folder(tmp_path: Path) -> None:
-    """Whether the project drives it or reads its own universe's, a result
-    of `stage` is a task, and its recipe runs in `stage`'s folder
-    (`WRONG_WORKING_DIRECTORY`). A target may name it by id or by name."""
+    """Sub-analysis recipes run in their own folder. Multiple readers of
+    the same result share one task, selectable by id or output name."""
     root = _declaring(tmp_path, "{path: stage}", "stage.out, stage.out#v1, stage.once")
 
     graph = _build(root)
 
     assert {key: task.workdir for key, task in graph.tasks.items()} == {
-        "stage.out#u1": root / "stage",
+        "stage:out#u1": root / "stage",
         "stage:out#v1": root / "stage",
         "stage:once": root / "stage",
         "result#u1": root,
+        "result#v1": root,
     }
-    assert graph.tasks["result#u1"].depends_on == ("stage.out#u1", "stage:out#v1", "stage:once")
-    assert graph.resolve(["stage:out", "stage.out"]) == ["stage:out#v1", "stage.out#u1"]
-    assert graph.commits == {}
+    assert graph.tasks["result#u1"].depends_on == ("stage:out#u1", "stage:out#v1", "stage:once")
+    assert graph.resolve(["stage:out"]) == ["stage:out#u1", "stage:out#v1"]
+    assert graph.resolve(["stage:out#v1"]) == ["stage:out#v1"]
 
 
 def test_a_result_from_a_commit_is_no_task_and_is_read_in_that_commits_tree(
@@ -323,65 +318,25 @@ def test_a_result_from_a_commit_is_no_task_and_is_read_in_that_commits_tree(
     """Read through its record at its commit, never built
     (`REBUILT_FROM_COMMIT`): what reads it reads it where a run gives that
     commit's tree, which ASTRA's command names."""
-    root = _declaring(tmp_path, "{path: stage, commit: COMMIT}", "stage.out#v1, stage.once")
-    commit = next(iter(_build(root).commits))
+    root = _declaring(tmp_path, "{path: ., commit: COMMIT}", "stage.stage.out#v1, stage.stage.once")
 
     graph = _build(root)
 
     assert set(graph.tasks) == {"result"}
     task = graph.tasks["result"]
+    (commit,) = {at[0] for path in task.inputs.values() if (at := plan.at_commit(root, path))}
     tree = root / plan.COMMITS / commit / "stage" / "results"
     assert task.inputs == {
-        "stage.out#v1": tree / "v1" / "out.json",
-        "stage.once": tree / "once.json",
+        "stage.stage.out#v1": tree / "v1" / "out.json",
+        "stage.stage.once": tree / "once.json",
     }
     assert task.command.startswith(
         f"python make.py {plan.COMMITS}/{commit}/stage/results/v1/out.json "
     )
-    assert graph.commits == {commit: None}
     assert plan.at_commit(root, tree / "once.json") == (commit, "stage/results/once.json")
     assert plan.at_commit(root, root / "data" / "catalog.fits") is None
     # A task is only what reads it: narrowing keeps no result from a commit.
     assert set(graph.closure(["result"]).tasks) == {"result"}
-
-
-def test_a_recipe_that_would_run_on_a_commits_files_is_refused(tmp_path: Path) -> None:
-    """Driven in the project's universe, `stage.out` would be made by
-    `stage`'s recipe at that commit, on that commit's files: lc does not
-    (`NOT_AT_COMMIT`)."""
-    root = _declaring(tmp_path, "{path: stage, commit: COMMIT}", "stage.out")
-
-    with pytest.raises(ProjectError, match="`stage.out#u1`.*NOT_AT_COMMIT"):
-        _build(root)
-
-
-def test_a_folder_of_the_project_whose_name_begins_with_two_dots_is_in_it(
-    tmp_path: Path,
-) -> None:
-    """Only a folder above the project's is outside it."""
-    (tmp_path / "..stage").mkdir()
-    (tmp_path / "..stage" / "astra.yaml").write_text(textwrap.dedent(_STAGE))
-    root = _project(tmp_path, _DECLARES % ("{path: ..stage}", "stage.once"))
-
-    assert _build(root).tasks["stage:once"].workdir == root / "..stage"
-
-
-def test_an_analysis_outside_the_projects_folder_is_refused(tmp_path: Path) -> None:
-    """Whatever a run reads or writes of the working tree is in the
-    project's folder: one beside it, in the same repository, is read only
-    at a commit."""
-    for folder, spec in (
-        ("shared", _STAGE),
-        ("project", _DECLARES % ("{path: ../shared}", "stage.once")),
-    ):
-        (tmp_path / folder).mkdir()
-        (tmp_path / folder / "astra.yaml").write_text(textwrap.dedent(spec))
-    root = tmp_path / "project"
-    for argv in (["init", "-q"], ["add", "."]):
-        subprocess.run(["git", *argv], cwd=tmp_path, check=True, capture_output=True)
-
-    with pytest.raises(ProjectError, match=r"the analysis in \.\./shared is outside"):
-        _build(root)
 
 
 def test_an_analysis_with_no_universe_builds_what_is_built_once(tmp_path: Path) -> None:
@@ -546,13 +501,6 @@ def test_a_result_astra_finds_changed_is_stale_in_astras_words() -> None:
         found=_changed("the command changed", "`catalog` changed"), environment=_ENV
     )
     assert (verdict.state, verdict.why) == ("stale", "the command changed; `catalog` changed")
-
-
-def test_one_reason_found_at_two_places_is_said_once() -> None:
-    """A result with two names has one status, and ASTRA says there what
-    it found at each place — the same sentence twice, for the same edit."""
-    found = _changed("the command changed", "the command changed")
-    assert classify(found=found, environment=_ENV).why == "the command changed"
 
 
 def test_bytes_a_remote_holds_change_nothing() -> None:
