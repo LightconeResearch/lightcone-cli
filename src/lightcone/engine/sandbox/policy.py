@@ -176,6 +176,12 @@ def _gpu_device_paths() -> tuple[Path, ...]:
     return tuple(sorted(path for path in candidates if path.is_char_device()))
 
 
+#: The thread pools a recipe's declared CPUs size: OpenMP, the BLAS
+#: builds, and numba, whose default is the node's core count rather than
+#: the task's share of it.
+THREAD_POOLS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMBA_NUM_THREADS")
+
+
 def exec_policy(
     project: Path,
     *,
@@ -184,6 +190,7 @@ def exec_policy(
     containerized: bool = False,
     write_dir: Path | None = None,
     use_gpus: bool = False,
+    threads: int | None = None,
 ) -> Policy:
     """Build what a sandboxed command may touch.
 
@@ -215,6 +222,9 @@ def exec_policy(
             declared beside it. Absent for a probe, which has no analysis
             node and gets the project's own ``results/`` whole.
         use_gpus: Inherit the allocation's CUDA mask; otherwise hide GPUs.
+        threads: The recipe's declared CPUs, which every thread pool in
+            :data:`THREAD_POOLS` is sized to. Absent for a probe, which has
+            no declaration and keeps the worker's own values.
 
     Returns:
         The policy. The in-tree write scope is granted only if it exists —
@@ -246,6 +256,13 @@ def exec_policy(
 
     in_tree_write = write_dir if write_dir is not None else project / "results"
     overlay = home_overlay(tmp_home, env_dir, containerized=containerized)
+    # The reservation and the pools are one number: Dask holds the declared
+    # CPUs for this task, and the recipe's libraries use them and no more.
+    # Left to themselves they size from the Nanny's default of one thread,
+    # wasting a wide reservation, or, for numba and whatever else reads the
+    # hardware, from the whole node, oversubscribing every task beside it.
+    if threads is not None:
+        overlay.update({name: str(threads) for name in THREAD_POOLS})
     overlay["CUDA_VISIBLE_DEVICES"] = gpu_mask
     if use_gpus and "CUDA_DEVICE_ORDER" in os.environ:
         overlay["CUDA_DEVICE_ORDER"] = os.environ["CUDA_DEVICE_ORDER"]
@@ -353,7 +370,8 @@ def home_overlay(tmp_home: Path, env_dir: Path, *, containerized: bool = False) 
     if containerized:
         overlay["UV_PROJECT_ENVIRONMENT"] = str(env_dir)
         # Dask's Nanny configures these on the worker. Containers do not
-        # inherit them, so carry the effective values across the boundary.
+        # inherit them, so carry the effective values across the boundary
+        # for a probe; a recipe's are its declared CPUs (`THREAD_POOLS`).
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             if name in os.environ:
                 overlay[name] = os.environ[name]
