@@ -1021,3 +1021,36 @@ def test_the_run_context_takes_its_builders_umask(root: Path) -> None:
     finally:
         os.umask(previous)
     assert context.umask == 0o027
+
+
+# ---- thread pools ------------------------------------------------------------
+
+_POOLS = """
+spec_version: "0.1.0"
+
+outputs:
+  pools:
+    type: metric
+    format: txt
+    recipe:
+      {resources}
+      command: >-
+        printf '%s %s %s %s' "$OMP_NUM_THREADS" "$MKL_NUM_THREADS"
+        "$OPENBLAS_NUM_THREADS" "$NUMBA_NUM_THREADS" > {{output}}
+"""
+
+
+@pytest.mark.parametrize("cpus", [None, 6])
+def test_a_recipe_runs_with_as_many_threads_as_cpus_it_declares(
+    analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, cpus: int | None
+) -> None:
+    """Undeclared is one CPU, so one thread, and a wide recipe gets its
+    width — whatever the worker's own value."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "3")
+    root = analysis(_POOLS.format(resources=f"resources: {{cpus: {cpus}}}" if cpus else ""))
+    task = _task(root, "pools")
+
+    made = worker.execute(root, task, {}, _context(root))
+
+    assert made.status == "made", made.reason
+    assert task.path.read_text() == " ".join([str(cpus or 1)] * 4)
