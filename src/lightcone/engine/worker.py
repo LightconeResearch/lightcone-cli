@@ -378,6 +378,7 @@ def execute(
         [path for path in task.inputs.values() if path.exists()],
         write_dir=task.path.parent,
         use_gpus=resources.gpus > 0,
+        threads=resources.cpus,
     )
     with sandbox.scope(policy):
         # Validate device visibility and container support before removing what it owns.

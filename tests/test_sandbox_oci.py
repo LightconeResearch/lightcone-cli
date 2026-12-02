@@ -19,6 +19,7 @@ from lightcone.engine.sandbox import boundary, exec_policy
 from lightcone.engine.sandbox.boundary import Unavailable
 from lightcone.engine.sandbox.model import Policy
 from lightcone.engine.sandbox.oci import OCIBackend
+from lightcone.engine.sandbox.policy import THREAD_POOLS
 
 _IMAGE_ID = "956ea01f6c5b94522bedc346c9646f81d0707b2a00b2a9ed8b4e5b6a8d2d00d1"
 
@@ -236,11 +237,12 @@ def test_the_environment_is_an_allowlist_never_ambient(
     assert "--env=LC_SANDBOX=podman" in argv
 
 
-@pytest.mark.parametrize("recipe", [False, True], ids=["probe", "recipe"])
 @pytest.mark.parametrize("configured", [False, True], ids=["unset", "configured"])
-def test_container_commands_preserve_worker_numerical_thread_settings(
-    root: Path, monkeypatch: pytest.MonkeyPatch, recipe: bool, configured: bool,
+def test_a_container_probe_keeps_the_workers_numerical_thread_settings(
+    root: Path, monkeypatch: pytest.MonkeyPatch, configured: bool,
 ) -> None:
+    """A probe declares no CPUs to size its pools from: it gets the
+    worker's, which a container would otherwise not inherit."""
     values = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "3"}
     for key, value in values.items():
         if configured:
@@ -248,20 +250,32 @@ def test_container_commands_preserve_worker_numerical_thread_settings(
         else:
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "not-forwarded")
-    write_dir = root / "results" / "baseline" if recipe else None
-    if write_dir is not None:
-        write_dir.mkdir()
     with boundary.scope(
-        exec_policy(
-            root, env_dir=root / ".lightcone" / "venv",
-            containerized=True, write_dir=write_dir,
-        )
+        exec_policy(root, env_dir=root / ".lightcone" / "venv", containerized=True)
     ) as built:
         argv = _backend(root).wrap(built, ["true"])
     for key, value in values.items():
         forwarded = [arg for arg in argv if arg.startswith(f"--env={key}=")]
         assert forwarded == ([f"--env={key}={value}"] if configured else [])
     assert not any("AWS_SECRET_ACCESS_KEY" in arg for arg in argv)
+
+
+@pytest.mark.parametrize("containerized", [False, True], ids=["direct", "container"])
+def test_a_recipes_thread_pools_are_its_declared_cpus(
+    root: Path, monkeypatch: pytest.MonkeyPatch, containerized: bool,
+) -> None:
+    """The worker's values are the Nanny's, not the recipe's: a recipe's
+    pools are the CPUs its reservation holds, numba's among them."""
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    with boundary.scope(
+        exec_policy(
+            root, env_dir=root / ".lightcone" / "venv", containerized=containerized,
+            write_dir=root / "results", threads=6,
+        )
+    ) as built:
+        assert {name: built.env[name] for name in THREAD_POOLS} == dict.fromkeys(
+            THREAD_POOLS, "6"
+        )
 
 
 def test_no_host_resolved_env_binary_in_the_argv(root: Path, policy: Policy) -> None:
