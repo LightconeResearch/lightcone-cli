@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -986,3 +988,36 @@ def test_a_declared_input_that_is_not_there_is_refused_by_name(
     assert worker.main(["fit"]) == 2
     err = capsys.readouterr().err
     assert "MISSING_INPUT_FILE" in err and "catalog" in err
+
+
+# ---- file modes ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mask", [0o002, 0o027])
+def test_what_a_task_creates_takes_the_runs_umask_not_the_workers(
+    root: Path, mask: int
+) -> None:
+    """A compute runtime runs its workers under a private mask; the files a
+    task makes, which collection moves into the project, must still be
+    readable by the project's group. Neither mask is 022, the one ASTRA's
+    own fixed mode for a record agrees with."""
+    task = _task(root, "first#baseline")
+    context = replace(_context(root), umask=mask)  # the launcher's
+    previous = os.umask(0o077)  # the worker's own
+    try:
+        made = worker.execute(root, task, {}, context)
+    finally:
+        os.umask(previous)
+
+    assert made.status == "made", made.reason
+    for path in (_FIRST, _FIRST_RECORD):
+        assert stat.S_IMODE((root / path).stat().st_mode) == 0o666 & ~mask, path
+
+
+def test_the_run_context_takes_its_builders_umask(root: Path) -> None:
+    previous = os.umask(0o027)
+    try:
+        context = _context(root)
+    finally:
+        os.umask(previous)
+    assert context.umask == 0o027

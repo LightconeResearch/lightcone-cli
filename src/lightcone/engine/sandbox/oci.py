@@ -64,9 +64,11 @@ class OCIBackend:
     #: The folder the command runs in: the project root for a probe, a
     #: recipe's own analysis's folder.
     workdir: Path
-    #: How this runtime keeps mount writes owned by the invoking user,
-    #: resolved by the caller so the wrap stays a pure function of its
-    #: fields (``--userns=keep-id`` / ``--user uid:gid``).
+    #: The runtime's own spellings, resolved by the caller so the wrap
+    #: stays a pure function of its fields: how mount writes stay owned by
+    #: the invoking user (``--userns=keep-id`` / ``--user uid:gid``) and,
+    #: in the podman family, under which mask (``--umask``) and that
+    #: nothing is pulled (``--pull=never``).
     user_flags: tuple[str, ...] = ()
     #: Files shown read-only at another place than their own, each as
     #: ``(file, place)``. A place has to hold a file already, which the

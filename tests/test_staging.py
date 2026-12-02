@@ -327,7 +327,8 @@ def test_oci_mounts_the_exact_link_target_and_shared_environment_only(root: Path
         runtime = container.Runtime(tree.root, "containerized", env, "podman", store_id="image")
         policy = container.policy_for(runtime, [path])
         try:
-            argv = container.backend(runtime, workdir=tree.root).wrap(policy, ["cat", str(path)])
+            backend = container.backend(runtime, workdir=tree.root, umask=0o022)
+            argv = backend.wrap(policy, ["cat", str(path)])
             mounts = [arg for arg in argv if arg.startswith("--volume=")]
             assert f"--volume={path.resolve()}:{path.resolve()}:ro" in mounts
             assert f"--volume={env}:{env}:ro" in mounts

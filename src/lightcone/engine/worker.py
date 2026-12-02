@@ -50,6 +50,7 @@ from lightcone.engine.execution_resources import TaskResources
 from lightcone.engine.plan import ResultId, Task
 from lightcone.engine.project import (
     ProjectError,
+    current_umask,
     declared_project,
     uv_prefix,
 )
@@ -132,6 +133,12 @@ class RunContext:
     hashed: Mapping[Path, tuple[tuple[int, int, int], content.Digest]] = field(
         default_factory=dict
     )
+    #: The file-creation mask of whoever started the run, read where this
+    #: context is built. The files a task makes — what the recipe writes,
+    #: and the result's record — take it, never the worker's own
+    #: (`project.current_umask`); collection moves them into the project,
+    #: where the driver makes any folder they need under the mask it has.
+    umask: int = field(default_factory=current_umask)
 
 
 def require_in_commit(root: Path, specs: Sequence[str]) -> None:
@@ -388,13 +395,14 @@ def execute(
         # In its own analysis's folder
         # (WRONG_WORKING_DIRECTORY).
         outcome = sandbox.run(
-            container.backend(context.runtime, workdir=task.workdir),
+            container.backend(context.runtime, workdir=task.workdir, umask=context.umask),
             policy,
             [_SHELL, "-c", task.command],
             cwd=task.workdir,
             prefix=uv_prefix(root),
             env=context.runtime.env,
             output=output,
+            umask=context.umask,
         )
     finished = datetime.now(UTC)
 
@@ -480,6 +488,8 @@ def execute(
             ),
             at_top=True,
         )
+        # ASTRA writes a record with a fixed mode, whatever the mask.
+        task.record_path.chmod(0o666 & ~context.umask)
     except (OSError, ValueError, ProjectError) as e:
         return TaskOutcome(
             task.id,
