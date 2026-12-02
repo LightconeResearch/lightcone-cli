@@ -290,13 +290,13 @@ def test_rebuilt_from_commit(analysis: Callable[..., Path], inline: None) -> Non
     ASTRA's checker then finds unchanged."""
     root = analysis(FIRST)
     at = since(root)
-    assert "previous:fit" not in plan.build(root).tasks
+    assert "previous.fit" not in plan.build(root).tasks
 
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert sorted(report.made) == ["compare", "fit"], (report.failed, report.warnings)
     assert (root / "results/compare.txt").read_text().splitlines() == ["second", "first"]
-    recorded = plan.build(root).checked.statuses["previous:fit"].record
+    recorded = plan.build(root).checked.statuses["previous.fit"].record
     assert recorded is not None
     read = _record(root, ".astra/records/compare.txt.json")["generated_by"]["inputs"]
     assert {
@@ -320,9 +320,9 @@ def test_stale_input(analysis: Callable[..., Path], inline: None) -> None:
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert (checked.blocked, list(checked.planned)) == (["compare"], ["fit"])
-    assert any("previous:fit" in w and "STALE_INPUT" in w for w in checked.warnings)
+    assert any("previous.fit" in w and "STALE_INPUT" in w for w in checked.warnings)
     assert (report.made, report.blocked) == (["fit"], ["compare"])
-    assert any("previous:fit" in w and "STALE_INPUT" in w for w in report.warnings)
+    assert any("previous.fit" in w and "STALE_INPUT" in w for w in report.warnings)
     assert not (root / ".astra/records/compare.txt.json").exists()
     assert not dataset.status(root)
 
