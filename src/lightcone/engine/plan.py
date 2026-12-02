@@ -8,9 +8,9 @@ how each result's record stands. Each names the commit it was read at,
 and the two must agree. None of that is re-derived here, and every path
 is already measured from the project root.
 
-A task adds its recipe's working directory and resource request to ASTRA's
-result. Each input names its source tree, its path there and, for a staged
-file, where the recipe reads it. The checker's report is kept beside the
+The planner looks up each resolved input or result by its ASTRA reference
+and gives the task its file and revision alongside the working directory
+and resource request. The checker's report is kept beside the
 tasks, and :func:`classify` is what a run makes of each status in it.
 
 Every result of the working tree is a task, whichever analysis it belongs
@@ -43,7 +43,7 @@ from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
 if TYPE_CHECKING:
-    from astra.api import Place, Result, Source, Status, StatusReport
+    from astra.api import Commit, Place, Result, Source, Status, StatusReport
 
 #: A result's id, as ASTRA gives it — ``fit#baseline``, or ``fit`` for an
 #: output built once; ``stage.fit#u1`` for a sub-analysis's result — which
@@ -54,6 +54,20 @@ ResultId = str
 #: run's project root: ASTRA names it at ``<COMMITS>/<commit id>/<path>``,
 #: its path in that commit.
 COMMITS = ".lightcone/commits"
+
+
+@dataclass(frozen=True)
+class SourceFile:
+    """A repository-relative file selected for a recipe, at the revision that owns it."""
+
+    path: str
+    commit: Commit | None
+
+    @property
+    def run_path(self) -> str:
+        """Where the recipe can read this file inside the run checkout."""
+        return f"{COMMITS}/{self.commit.id}/{self.path}" if self.commit else self.path
+
 
 @dataclass(frozen=True)
 class Task:
@@ -66,6 +80,7 @@ class Task:
     result: Result
     #: The folder its recipe runs in: its output's analysis's.
     workdir: Path
+    sources: tuple[tuple[Source, SourceFile], ...]
     #: ASTRA's declaration; executor support is checked only when executing.
     resources: dict[str, Any] = field(default_factory=dict)
 
@@ -80,21 +95,10 @@ class Task:
         """
         return replace(self, root=root, workdir=root / self.workdir.relative_to(self.root))
 
-    def sources(self) -> Iterator[tuple[Source, str]]:
-        """Yield each recipe input with its path in the source tree.
-
-        ASTRA permits older serialized reports to omit the path. Tasks use
-        live resolver results, which carry it for every source.
-        """
-        for source in self.result.inputs:
-            if source.path is None:
-                raise ProjectError(f"ASTRA gave no path for input `{source.entry}` of `{self.id}`.")
-            yield source, source.path
-
     @cached_property
     def inputs(self) -> dict[str, Path]:
         """The file each entry reads in this checkout, at the path ASTRA rendered."""
-        return {s.entry: self.root / (s.staged_path or path) for s, path in self.sources()}
+        return {source.entry: self.root / file.run_path for source, file in self.sources}
 
     @property
     def id(self) -> ResultId:
@@ -281,6 +285,14 @@ def build(root: Path) -> Graph:
     outputs = {
         output.ref: (each.folder, output) for each in analysis.analyses for output in each.outputs
     }
+    input_files = {
+        item.ref: SourceFile(item.path, each.commit)
+        for each in analysis.analyses for item in each.inputs
+    }
+    result_files = {
+        result.id: SourceFile(result.places[0].file_path, result.commit)
+        for result in analysis.results
+    }
     tasks: dict[ResultId, Task] = {}
     for result in analysis.results:
         if result.commit is not None:
@@ -288,10 +300,19 @@ def build(root: Path) -> Graph:
             # as its record at that commit gives it (REBUILT_FROM_COMMIT).
             continue
         folder, output = outputs[result.output]
+        sources = []
+        for source in result.inputs:
+            if source.input is not None:
+                file = input_files[source.input]
+            else:
+                assert source.result is not None
+                file = result_files[source.result]
+            sources.append((source, file))
         tasks[result.id] = Task(
             root=root,
             result=result,
             workdir=root / folder,
+            sources=tuple(sources),
             resources=(
                 {k: v for k, v in asdict(output.resources).items() if v is not None}
                 if output.resources

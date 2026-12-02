@@ -896,7 +896,7 @@ def _to_fetch(
     trees: dict[str, set[str]] = {}
     elsewhere: set[str] = set()
     for task in running:
-        for source, path in task.sources():
+        for source, file in task.sources:
             if source.result in certain:
                 continue
             # A result from a commit that nothing is built from is read by
@@ -912,15 +912,15 @@ def _to_fetch(
             # The tool whose stand-in is there, for bytes this clone lacks.
             keeper = held.kept_by if held is not None and held.state == "absent" else None
             if keeper and keeper != "git-annex":
-                command = _FETCHED_BY.get(keeper) if source.commit is None else None
+                command = _FETCHED_BY.get(keeper) if file.commit is None else None
                 how = f"; `{command}` fetches it" if command else ""
-                elsewhere.add(f"{source.staged_path or path} — kept by {keeper}{how}")
-            elif source.commit is not None:
-                trees.setdefault(source.commit.id, set()).add(path)
+                elsewhere.add(f"{file.run_path} — kept by {keeper}{how}")
+            elif file.commit is not None:
+                trees.setdefault(file.commit.id, set()).add(file.path)
             else:
-                read.add(path)
+                read.add(file.path)
                 if keeper:
-                    wanted.add(path)
+                    wanted.add(file.path)
     if elsewhere:
         raise ProjectError(
             "this clone holds only a stand-in for what this run's recipes read, and lc "
@@ -1124,7 +1124,7 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
         # What datalad fetches before it reruns: the files of the dataset.
         # One at another commit is the worker's to give, as a run gives it.
         "inputs": sorted(
-            path for source, path in task.sources() if source.commit is None
+            file.path for _, file in task.sources if file.commit is None
         ),
         "outputs": [
             plan.declared_path(root, path) for path in (task.path, task.record_path)

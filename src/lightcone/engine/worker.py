@@ -471,7 +471,7 @@ def execute(
                 started=_instant(started),
                 finished=_instant(finished),
             ),
-            at_root=True,
+            at_top=True,
         )
     except (OSError, ValueError, ProjectError) as e:
         return TaskOutcome(
@@ -591,11 +591,11 @@ def main(argv: list[str]) -> int:
             task = task.at(stage.root)
             trees: dict[str, list[str]] = {}
             paths = []
-            for source, path in task.sources():
-                if source.commit is not None:
-                    trees.setdefault(source.commit.id, []).append(path)
+            for _, file in task.sources:
+                if file.commit is not None:
+                    trees.setdefault(file.commit.id, []).append(file.path)
                 else:
-                    paths.append(path)
+                    paths.append(file.path)
             staging.fill(stage, paths)
             for commit, paths in trees.items():
                 staging.give(stage, commit, paths)

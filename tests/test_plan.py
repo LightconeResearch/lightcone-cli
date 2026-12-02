@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import subprocess
 import textwrap
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -156,13 +155,6 @@ def test_a_declared_input_resolves_to_its_path(tmp_path: Path) -> None:
     assert task.inputs == {"catalog": tmp_path / "data" / "catalog.fits"}
     assert task.produced_by == {}
     assert "data/catalog.fits" in task.command
-
-
-def test_staging_requires_a_resolved_source_path(tmp_path: Path) -> None:
-    task = _build(_project(tmp_path)).tasks["fit#baseline"]
-    result = replace(task.result, inputs=(api.Source("catalog", "inputs.catalog"),))
-    with pytest.raises(ProjectError, match="no path for input `catalog` of `fit#baseline`"):
-        _ = replace(task, result=result).inputs
 
 
 def test_an_input_another_output_produces_becomes_an_edge(tmp_path: Path) -> None:
@@ -332,7 +324,7 @@ def test_a_result_from_a_commit_is_no_task_and_is_read_in_that_commits_tree(
 
     assert set(graph.tasks) == {"result"}
     task = graph.tasks["result"]
-    (commit,) = {s.commit.id for s in task.result.inputs if s.commit is not None}
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     tree = root / plan.COMMITS / commit / "stage" / "results"
     assert task.inputs == {
         "stage.stage.out#v1": tree / "v1" / "out.json",
