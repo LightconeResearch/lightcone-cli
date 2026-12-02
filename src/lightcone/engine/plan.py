@@ -43,7 +43,7 @@ from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
 if TYPE_CHECKING:
-    from astra.api import Place, Result, Status, StatusReport
+    from astra.api import Place, Result, Source, Status, StatusReport
 
 #: A result's id, as ASTRA gives it — ``fit#baseline``, or ``fit`` for an
 #: output built once; ``stage.fit#u1`` for a sub-analysis's result — which
@@ -80,10 +80,21 @@ class Task:
         """
         return replace(self, root=root, workdir=root / self.workdir.relative_to(self.root))
 
+    def sources(self) -> Iterator[tuple[Source, str]]:
+        """Yield each recipe input with its path in the source tree.
+
+        ASTRA permits older serialized reports to omit the path. Tasks use
+        live resolver results, which carry it for every source.
+        """
+        for source in self.result.inputs:
+            if source.path is None:
+                raise ProjectError(f"ASTRA gave no path for input `{source.entry}` of `{self.id}`.")
+            yield source, source.path
+
     @cached_property
     def inputs(self) -> dict[str, Path]:
         """The file each entry reads in this checkout, at the path ASTRA rendered."""
-        return {s.entry: self.root / (s.staged_path or s.path) for s in self.result.inputs}
+        return {s.entry: self.root / (s.staged_path or path) for s, path in self.sources()}
 
     @property
     def id(self) -> ResultId:

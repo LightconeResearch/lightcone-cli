@@ -811,9 +811,9 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
     for task in graph.tasks.values():
         if (name := plan.declared_path(root, task.path)) in kinds:
             kinds[name] = "result"
-        for source in task.result.inputs:
+        for source, path in task.sources():
             if source.commit is not None:
-                name = f"{source.commit.id}:{source.path}"
+                name = f"{source.commit.id}:{path}"
                 elsewhere[name] = "result" if source.result else "input"
     for name, key in dataset.keys(root, sorted(elsewhere)).items():
         files[name], kinds[name] = key, elsewhere[name]

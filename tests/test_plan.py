@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import subprocess
 import textwrap
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -155,6 +156,13 @@ def test_a_declared_input_resolves_to_its_path(tmp_path: Path) -> None:
     assert task.inputs == {"catalog": tmp_path / "data" / "catalog.fits"}
     assert task.produced_by == {}
     assert "data/catalog.fits" in task.command
+
+
+def test_staging_requires_a_resolved_source_path(tmp_path: Path) -> None:
+    task = _build(_project(tmp_path)).tasks["fit#baseline"]
+    result = replace(task.result, inputs=(api.Source("catalog", "inputs.catalog"),))
+    with pytest.raises(ProjectError, match="no path for input `catalog` of `fit#baseline`"):
+        _ = replace(task, result=result).inputs
 
 
 def test_an_input_another_output_produces_becomes_an_edge(tmp_path: Path) -> None:

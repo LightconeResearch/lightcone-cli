@@ -591,11 +591,11 @@ def main(argv: list[str]) -> int:
             task = task.at(stage.root)
             trees: dict[str, list[str]] = {}
             paths = []
-            for source in task.result.inputs:
+            for source, path in task.sources():
                 if source.commit is not None:
-                    trees.setdefault(source.commit.id, []).append(source.path)
+                    trees.setdefault(source.commit.id, []).append(path)
                 else:
-                    paths.append(source.path)
+                    paths.append(path)
             staging.fill(stage, paths)
             for commit, paths in trees.items():
                 staging.give(stage, commit, paths)

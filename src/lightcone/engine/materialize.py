@@ -896,7 +896,7 @@ def _to_fetch(
     trees: dict[str, set[str]] = {}
     elsewhere: set[str] = set()
     for task in running:
-        for source in task.result.inputs:
+        for source, path in task.sources():
             if source.result in certain:
                 continue
             # A result from a commit that nothing is built from is read by
@@ -914,13 +914,13 @@ def _to_fetch(
             if keeper and keeper != "git-annex":
                 command = _FETCHED_BY.get(keeper) if source.commit is None else None
                 how = f"; `{command}` fetches it" if command else ""
-                elsewhere.add(f"{source.staged_path or source.path} — kept by {keeper}{how}")
+                elsewhere.add(f"{source.staged_path or path} — kept by {keeper}{how}")
             elif source.commit is not None:
-                trees.setdefault(source.commit.id, set()).add(source.path)
+                trees.setdefault(source.commit.id, set()).add(path)
             else:
-                read.add(source.path)
+                read.add(path)
                 if keeper:
-                    wanted.add(source.path)
+                    wanted.add(path)
     if elsewhere:
         raise ProjectError(
             "this clone holds only a stand-in for what this run's recipes read, and lc "
@@ -1124,7 +1124,7 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
         # What datalad fetches before it reruns: the files of the dataset.
         # One at another commit is the worker's to give, as a run gives it.
         "inputs": sorted(
-            source.path for source in task.result.inputs if source.commit is None
+            path for source, path in task.sources() if source.commit is None
         ),
         "outputs": [
             plan.declared_path(root, path) for path in (task.path, task.record_path)
