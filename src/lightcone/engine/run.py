@@ -19,6 +19,7 @@ from lightcone.engine import container, content, dataset, environments, identity
 from lightcone.engine.execution_resources import TaskResources, worker_capacities
 from lightcone.engine.project import (
     ProjectError,
+    current_umask,
     require_uv,
     uv_prefix,
     uv_scrub_warning,
@@ -67,7 +68,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                 stage.busy = True
                 future = client.submit(
                     call, _probe, output.topic, "probe", runtime, paths, tuple(command),
-                    use_gpus,
+                    use_gpus, current_umask(),
                     key=f"lc-{invocation}-probe", pure=False, resources=resources,
                 )
                 try:
@@ -99,14 +100,16 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
 
 def _probe(
     runtime: container.Runtime, paths: list[Path], command: tuple[str, ...],
-    use_gpus: bool,
+    use_gpus: bool, umask: int,
     *, output: Callable[[str, bytes], None],
 ) -> sandbox.Outcome:
-    """Execute the prepared probe; the driver alone converges its environment."""
+    """Execute the prepared probe, under the launcher's file-creation mask as a
+    recipe is; the driver alone converges its environment."""
     built = container.policy_for(runtime, paths, use_gpus=use_gpus)
     with sandbox.scope(built) as policy:
         outcome = sandbox.run(
-            container.backend(runtime, workdir=runtime.root), policy, command, cwd=runtime.root,
-            prefix=uv_prefix(runtime.root), env=runtime.env, output=output,
+            container.backend(runtime, workdir=runtime.root, umask=umask), policy, command,
+            cwd=runtime.root, prefix=uv_prefix(runtime.root), env=runtime.env, output=output,
+            umask=umask,
         )
     return outcome

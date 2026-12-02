@@ -337,8 +337,10 @@ def test_a_containerd_store_runs_what_it_made_of_an_archive_without_an_index(
 
     assert runtime.image_id == expected
     assert runtime.store_id == "e" * 64
-    # What `docker run` is given.
-    assert container.backend(runtime, workdir=runtime.root).image_id == "e" * 64
+    # What `docker run` is given, with no mask: docker has no flag for one.
+    backend = container.backend(runtime, workdir=runtime.root, umask=0o002)
+    assert backend.image_id == "e" * 64  # type: ignore[attr-defined]
+    assert not any(f.startswith("--umask") for f in backend.user_flags)  # type: ignore[attr-defined]
 
 
 # ---- building ---------------------------------------------------------------
@@ -709,10 +711,24 @@ def test_podman_hpc_keeps_the_uid_and_forbids_pulling(root: Path, hpc: list[list
     runtime = container.runtime_for_run(root, build=False)
 
     assert container.uid_flags("podman-hpc") == ["--userns=keep-id"]
-    backend = container.backend(runtime, workdir=runtime.root)
+    backend = container.backend(runtime, workdir=runtime.root, umask=0o022)
     assert backend.capability.kind == "podman-hpc"
     assert "--pull=never" in backend.user_flags  # type: ignore[attr-defined]
     assert "--userns=keep-id" in backend.user_flags  # type: ignore[attr-defined]
+
+
+def test_the_podman_family_runs_its_command_under_the_runs_umask(
+    root: Path, hpc: list[list[str]]
+) -> None:
+    """podman gives its command 022 whatever mask it was started under,
+    so a launcher's 002 has to be passed on, or a result comes out of the
+    container unwritable by the project's group."""
+    _write_archive(image.archive_path(root, image.tag(root)))
+    runtime = container.runtime_for_run(root, build=False)
+
+    backend = container.backend(runtime, workdir=runtime.root, umask=0o002)
+
+    assert "--umask=0002" in backend.user_flags  # type: ignore[attr-defined]
 
 
 # ---- the architecture gate --------------------------------------------------
