@@ -1275,12 +1275,19 @@ outputs:
 def test_a_bytes_free_clone_fetches_the_inputs_a_remade_result_reads(
     analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
-    """lc fetches declared inputs rather than telling anyone to — a clone
-    holding only pointers makes what is stale from the bytes the origin
-    had. Without the fetch the worker's hash refuses the pointer file."""
-    root = analysis(_FETCH_SPEC, files={"data/catalog.fits": "stars\n"})
+    """An unfetched input can be compared through git even with an MD5E key.
+    A current result needs no transfer. Changing its recipe fetches the
+    catalog, and the worker reads the original bytes."""
+    root = analysis(_FETCH_SPEC)
+    dataset._git(["config", "annex.backend", "MD5E"], cwd=root)
+    catalog = root / "data/catalog.fits"
+    catalog.write_text("stars\n")
+    dataset.save(root, [catalog], "add the catalog")
+    key, = dataset.keys(root, ["HEAD:data/catalog.fits"]).values()
+    assert key.startswith("MD5E-")
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
+    assert engine.check(clone, []).up_to_date
     spec = clone / "astra.yaml"
     spec.write_text(
         spec.read_text().replace(

@@ -25,7 +25,7 @@ classifiers = [
 
 # Pin the runner API and matching specification for wheel installs and DataLad reruns.
 dependencies = [
-    "astra-tools @ git+https://github.com/astra-project/astra-tools@1c7c85f3221545cb20aaf4d6fed743dd37f00502",
+    "astra-tools @ git+https://github.com/astra-project/astra-tools@a05128cdeed468bd866c58120b9785d012706c52",
     "astra-spec==0.1.0rc3",
     "click>=8.0",
     "rich>=13.0",
