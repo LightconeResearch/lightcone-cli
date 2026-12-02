@@ -284,7 +284,8 @@ def runtime_name(root: Path) -> str:
 
 
 def backend(
-    runtime: Runtime, *, workdir: Path, over: tuple[tuple[Path, Path], ...] = ()
+    runtime: Runtime, *, workdir: Path, umask: int,
+    over: tuple[tuple[Path, Path], ...] = (),
 ) -> sandbox.Backend:
     """Pick the exec boundary for a resolved runtime.
 
@@ -298,6 +299,9 @@ def backend(
         workdir: The folder the command runs in. A host mechanism runs it
             where the process is; a container is told, since the runtime
             decides where its command starts.
+        umask: The command's file-creation mask. A host mechanism takes
+            the one it is started with; the podman family starts its
+            command under its own unless told.
         over: Files to show at other places, as ``OCIBackend.over``
             takes them. Only a container can, so only a containerized
             runtime is given any.
@@ -314,11 +318,14 @@ def backend(
     # family's spelling only, and filing it under uid mapping is where
     # the next reader would not look.
     pull = ("--pull=never",) if runtime.runtime in _PODMAN_FAMILY else ()
+    # The podman family gives its command 022, not the mask it was started
+    # with, unless told. docker cannot be told: its command runs under 022.
+    mask = (f"--umask={umask:04o}",) if runtime.runtime in _PODMAN_FAMILY else ()
     return OCIBackend(
         runtime=cast(OCIRuntime, runtime.runtime),
         image_id=runtime.store_id,
         workdir=workdir,
-        user_flags=(*uid_flags(runtime.runtime), *pull),
+        user_flags=(*uid_flags(runtime.runtime), *pull, *mask),
         over=over,
     )
 

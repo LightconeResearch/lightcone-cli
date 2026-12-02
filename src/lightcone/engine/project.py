@@ -786,6 +786,23 @@ def child_env() -> dict[str, str]:
     }
 
 
+def current_umask() -> int:
+    """Read this process's file-creation mask, which only setting it reveals.
+
+    Read where a run is launched, and handed to every recipe and probe it
+    runs: compute runtimes start their Dask workers under ``077`` to keep
+    their credentials private, and what a recipe writes into the project
+    would otherwise come out of it unreadable by the group the project is
+    shared with — and so would the annex objects made from it.
+
+    Returns:
+        The mask.
+    """
+    mask = os.umask(0o077)
+    os.umask(mask)
+    return mask
+
+
 def uv_scrub_warning() -> str:
     """Compose the dropped-ambient-variables warning, once for every verb.
 

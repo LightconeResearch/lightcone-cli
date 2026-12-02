@@ -60,6 +60,7 @@ from lightcone.engine import (
 from lightcone.engine.execution_resources import TaskResources, worker_capacities
 from lightcone.engine.project import (
     ProjectError,
+    current_umask,
     env_dir,
     require_uv,
     uv_prefix,
@@ -105,7 +106,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
             with forwarding(client) as output:
                 future = client.submit(
                     call, _probe, output.topic, "probe", runtime, paths, over, tuple(command),
-                    use_gpus, readonly,
+                    use_gpus, readonly, current_umask(),
                     key=f"lc-{uuid4().hex}-probe", pure=False, resources=resources,
                 )
                 try:
@@ -155,10 +156,11 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
 
 def _probe(
     runtime: container.Runtime, paths: list[Path], over: Over, command: tuple[str, ...],
-    use_gpus: bool, readonly: Mapping[str, sources.LocalFile],
+    use_gpus: bool, readonly: Mapping[str, sources.LocalFile], umask: int,
     *, output: Callable[[str, bytes], None],
 ) -> sandbox.Outcome:
-    """Execute the prepared probe; the driver alone converges its environment."""
+    """Execute the prepared probe under the launcher's file-creation mask, as a
+    recipe is; the driver alone converges its environment."""
     paths = list(paths)
     notes = []
     for name, source in readonly.items():
@@ -179,8 +181,9 @@ def _probe(
     built = container.policy_for(runtime, paths, use_gpus=use_gpus)
     with sandbox.scope(built) as policy:
         outcome = sandbox.run(
-            container.backend(runtime, workdir=runtime.root, over=over), policy, command,
-            cwd=runtime.root, prefix=uv_prefix(runtime.root), env=runtime.env, output=output,
+            container.backend(runtime, workdir=runtime.root, umask=umask, over=over), policy,
+            command, cwd=runtime.root, prefix=uv_prefix(runtime.root), env=runtime.env,
+            output=output, umask=umask,
         )
     return replace(outcome, notes=(*notes, *outcome.notes))
 
