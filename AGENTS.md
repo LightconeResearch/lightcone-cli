@@ -282,6 +282,7 @@ Each of these was learned from a real failure or a measurement, and most are not
 - One local allocation per user per machine, enforced by scanning the process table. `flock` is not used because NERSC home filesystems do not support it. Local compute is blocked on recognized NERSC login nodes.
 - Local clusters end when idle through Dask's own `idle_timeout`. `SCHEDULER_CONFIG` pins scheduler settings so ambient Dask config never applies.
 - Ended local allocations are retired (`ended.json`), never deleted: a missing record cannot be told from a changed `connection_root`.
+- Every process entry point — the CLI, `slurm_bootstrap`, `local_runtime` and the worker module — empties its inherited signal mask before it starts a thread or a child (`lightcone._signals`). A blocked mask survives `fork` and `exec`; Leonardo starts a Slurm step with `SIGCHLD` blocked, and a uv that inherits it waits forever on its exited bytecode compilers, holding the cache lock (*measured*).
 - Slurm workers are stock Dask Nannies, one per rank, with `memory_limit=0` because Dask does not account for subprocess memory. Thread-count variables default to 1.
 - Recipe resources are cooperative Dask reservations, not OS limits. A recipe `time_limit` is refused. A GPU recipe takes the worker's whole GPU mask. GPU visibility comes from the allocation's `CUDA_VISIBLE_DEVICES`; nothing probes hardware.
 - At NERSC, `UV_CACHE_DIR` must be off `$HOME`, since compute nodes cannot lock files there. The user exports it before `lc compute launch`.

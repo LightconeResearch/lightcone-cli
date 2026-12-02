@@ -726,4 +726,7 @@ def from_commit(key: ResultId, found: Status, path: Path) -> TaskOutcome:
 
 
 if __name__ == "__main__":
+    from lightcone._signals import clear_inherited_mask
+
+    clear_inherited_mask()
     raise SystemExit(main(sys.argv[1:]))
