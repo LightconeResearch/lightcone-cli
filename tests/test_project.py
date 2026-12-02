@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from astra import api
-from conftest import probes, uv_calls
+from conftest import ANNEX_FLOOR, ANNEX_VERSION, probes, uv_calls
 
 from lightcone.engine import dataset, plan, templates
 from lightcone.engine.project import (
@@ -444,7 +444,8 @@ def test_a_folder_inside_a_repository_is_refused_untouched(
 
     assert report.blocked == [".git"] and not report.converged
     assert any(f"inside the git repository at {tmp_path}" in w for w in report.warnings)
-    assert not tools
+    # Which git-annex is here is asked first, and nothing else runs.
+    assert tools == [ANNEX_VERSION]
     assert not (tmp_path / "nested").exists()
 
 
@@ -518,6 +519,8 @@ def test_surfaces_a_git_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     from lightcone.engine import project as project_mod
 
     def fake_run(argv: list[str], *, cwd: Path, **_: object) -> MagicMock:
+        if argv == ANNEX_VERSION:
+            return MagicMock(returncode=0, stdout=ANNEX_FLOOR, stderr="")
         if argv[0] == "git":
             return MagicMock(returncode=128, stdout="", stderr="fatal: cannot mkdir")
         if argv[:2] == ["uv", "lock"]:
@@ -642,6 +645,50 @@ def test_requires_git_annex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         converge(tmp_path / "proj")
 
 
+def test_every_git_annex_command_waits_on_its_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_tools: None
+) -> None:
+    """The one chokepoint: whatever verb runs a git-annex command, through
+    whatever options git is given first, it is refused while git-annex
+    is, and nothing else git runs is held to it."""
+    from lightcone.engine import project as project_mod
+
+    _absent(monkeypatch, "git-annex")
+    for argv in (
+        ["git", "annex", "find"],
+        ["git", "-c", "annex.ssh-options=-oBatchMode=yes", "annex", "get", "--", "x"],
+        ["git", "-C", str(tmp_path), "annex", "whereis"],
+    ):
+        with pytest.raises(ProjectError, match="git-annex is required"):
+            project_mod._run(argv, cwd=tmp_path)
+    (tmp_path / "annex").mkdir()
+    assert project_mod._run(["git", "-C", "annex", "--version"], cwd=tmp_path).returncode == 0
+
+
+@pytest.mark.parametrize("raw", ["10.20260717-g698698a3c", "8.20210223", ""])
+def test_requires_a_git_annex_no_older_than_the_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """An older git-annex, a distribution's say, is refused as an absent
+    one is: it would send to a store nobody confirmed. One that does not
+    answer is refused too."""
+    from unittest.mock import MagicMock
+
+    from lightcone.engine import project as project_mod
+
+    real = project_mod._run
+
+    def older(argv: list[str], *, cwd: Path) -> object:
+        if argv == ANNEX_VERSION:
+            return MagicMock(returncode=0, stdout=raw, stderr="")
+        return real(argv, cwd=cwd)
+
+    monkeypatch.setattr(project_mod, "_run", older)
+    with pytest.raises(ProjectError, match="10.20261026 or later.*bundled-annex"):
+        converge(tmp_path / "proj")
+    assert not (tmp_path / "proj").exists()
+
+
 def _absent(monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
     """Make exactly one tool unfindable, leaving the others resolvable."""
     from lightcone.engine import project as project_mod
@@ -711,8 +758,10 @@ def test_check_mode_only_probes(tmp_path: Path, tools: list[list[str]]) -> None:
 def test_check_mode_on_a_fresh_project_runs_nothing(
     tmp_path: Path, tools: list[list[str]]
 ) -> None:
+    """Nothing but asking which git-annex is on PATH, which an older one
+    is refused on in check mode too."""
     converge(tmp_path / "proj", write=False)
-    assert tools == []
+    assert tools == [ANNEX_VERSION]
 
 
 def test_a_stale_lock_is_repaired_not_ignored(
@@ -866,6 +915,8 @@ def test_relays_uv_warnings_into_the_report(
     )
 
     def fake_run(argv: list[str], *, cwd: Path, **_: object) -> MagicMock:
+        if argv == ANNEX_VERSION:
+            return MagicMock(returncode=0, stdout=ANNEX_FLOOR, stderr="")
         if argv[:2] == ["uv", "lock"]:
             (cwd / "uv.lock").write_text("version = 1\n")
         return MagicMock(returncode=0, stdout="", stderr=stderr)
@@ -914,11 +965,12 @@ def test_surfaces_a_lock_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     from lightcone.engine import project as project_mod
 
-    monkeypatch.setattr(
-        project_mod,
-        "_run",
-        lambda argv, *, cwd, **_: MagicMock(returncode=1, stdout="", stderr="no solution found"),
-    )
+    def fake_run(argv: list[str], *, cwd: Path, **_: object) -> MagicMock:
+        if argv == ANNEX_VERSION:
+            return MagicMock(returncode=0, stdout=ANNEX_FLOOR, stderr="")
+        return MagicMock(returncode=1, stdout="", stderr="no solution found")
+
+    monkeypatch.setattr(project_mod, "_run", fake_run)
     with pytest.raises(ProjectError, match="no solution found"):
         converge(tmp_path / "proj")
 

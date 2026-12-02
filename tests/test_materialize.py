@@ -1845,6 +1845,26 @@ def test_status_on_a_clone_where_git_annex_was_never_set_up_says_to_set_it_up(
     assert not dataset.is_annexed(clone)
 
 
+@pytest.mark.parametrize("verb", ["status", "check"])
+def test_reading_the_project_refuses_without_git_annex(
+    root: Path, monkeypatch: pytest.MonkeyPatch, verb: str
+) -> None:
+    """`lc status` and `materialize --check` change nothing, but they run
+    git-annex, and every git-annex command waits on its check."""
+    from lightcone.engine import project as project_mod
+
+    which = project_mod.shutil.which
+    monkeypatch.setattr(
+        project_mod.shutil,
+        "which",
+        lambda name, path=None: None if name == "git-annex" else which(name, path),
+    )
+    project_mod.require_git_annex.cache_clear()  # as a new process finds it
+
+    with pytest.raises(ProjectError, match="git-annex is required"):
+        engine.status(root) if verb == "status" else engine.check(root, [])
+
+
 def test_a_drifted_environment_is_made_to_match_before_anything_runs(
     root: Path, inline: None
 ) -> None:

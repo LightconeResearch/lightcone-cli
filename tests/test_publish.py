@@ -681,6 +681,7 @@ def test_an_older_git_annex_which_would_send_unconfirmed_is_refused(
         return real(argv, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(project, "_run", older)
+    project.require_git_annex.cache_clear()  # as a new process finds it
 
     with pytest.raises(ProjectError, match="10.20261026 or later"):
         publish.publish(published)

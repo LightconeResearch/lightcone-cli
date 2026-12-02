@@ -447,7 +447,6 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
             clone that lacks a result's bytes, the analysis or the lock
             cannot be read, or a target matches nothing.
     """
-    project.require_git_annex()
     scan = MaterializeReport()
     report = FetchReport()
     graph, environment = _graph(root, [], scan)
