@@ -807,6 +807,26 @@ def _uv_scrubbed(name: str) -> bool:
     )
 
 
+#: Where apptainer keeps its cache, scratch and configuration: the
+#: ``APPTAINER_*`` variables :func:`child_env` keeps, under both spellings.
+#: Every other one is an option of apptainer's command line given another
+#: way, and reaches whatever apptainer runs, ``--containall`` or not:
+#: ``APPTAINER_BIND`` is ``--bind``, ``APPTAINER_NV`` is ``--nv``,
+#: ``APPTAINER_OVERLAY`` is ``--overlay``, and ``APPTAINERENV_*`` puts a
+#: variable in the container past ``--env``. A recipe could reach through
+#: them what its record attests it never touched.
+_APPTAINER_KEPT = frozenset(
+    f"{spelling}_{setting}"
+    for spelling in ("APPTAINER", "SINGULARITY")
+    for setting in ("CACHEDIR", "TMPDIR", "CONFIGDIR")
+)
+
+
+def _apptainer_scrubbed(name: str) -> bool:
+    """Decide whether one ambient variable is an apptainer option."""
+    return name.startswith(("APPTAINER", "SINGULARITY")) and name not in _APPTAINER_KEPT
+
+
 def child_env() -> dict[str, str]:
     """Build the environment external tools run in.
 
@@ -823,13 +843,19 @@ def child_env() -> dict[str, str]:
     ``GIT_ASKPASS``, ``core.askPass``, then ``SSH_ASKPASS``, which a
     desktop session sets to a dialog (*measured*). An empty
     ``GIT_ASKPASS`` has it ask none of them (*measured*).
+    And no apptainer option outside :data:`_APPTAINER_KEPT`: whatever
+    apptainer runs is given what its command line says, and nothing else.
 
     Returns:
-        The current environment without ``VIRTUAL_ENV`` or scrubbed
-        ``UV_*``, and with git's prompts off.
+        The current environment without ``VIRTUAL_ENV``, scrubbed ``UV_*``
+        or apptainer's options, and with git's prompts off.
     """
     return {
-        **{k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV" and not _uv_scrubbed(k)},
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if k != "VIRTUAL_ENV" and not _uv_scrubbed(k) and not _apptainer_scrubbed(k)
+        },
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_ASKPASS": "",
     }
