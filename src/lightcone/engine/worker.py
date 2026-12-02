@@ -471,6 +471,7 @@ def execute(
                 started=_instant(started),
                 finished=_instant(finished),
             ),
+            at_root=True,
         )
     except (OSError, ValueError, ProjectError) as e:
         return TaskOutcome(

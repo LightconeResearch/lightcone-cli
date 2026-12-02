@@ -83,9 +83,9 @@ def test_sub_analysis_results_have_one_task_and_place_for_all_readers(
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert sorted(report.made) == [
-        "both#u1", "both#v1", "stage:out#u1", "stage:out#v1",
+        "both#u1", "both#v1", "stage.out#u1", "stage.out#v1",
     ], report.warnings
-    first, second = tasks["stage:out#u1"], tasks["stage:out#v1"]
+    first, second = tasks["stage.out#u1"], tasks["stage.out#v1"]
     assert first.path.is_relative_to(root / "stage" / "results")
     assert second.path.is_relative_to(root / "stage" / "results")
     workdir = Path(_lines(first.path)[1])
@@ -109,9 +109,10 @@ def test_switches_and_multiple_routes_use_astras_single_result(
         "  stage: {path: stage}", "  stage: {path: stage}\n  via: {path: stage}"
     ).replace(
         "outputs:",
-        "decisions:\n  choice:\n    options: {current: {}, pinned: {}}\n"
+        "decisions:\n  choice:\n    options: {current: {}, pinned: {}, other: {}}\n"
         "switches:\n  chosen:\n    decision: choice\n"
-        "    cases: {current: via.out, pinned: stage.out#v1}\noutputs:",
+        "    cases: {current: via.out, pinned: stage.out#v1, other: extra}\noutputs:\n"
+        "  extra:\n    type: report\n    format: txt\n    recipe: {command: 'echo x > {output}'}",
     ).replace("[stage.out, stage.out#v1]", "[chosen, via.out#v1]")
     spec = spec.replace("{stage.d: a}", "{stage.d: a, choice: current}").replace(
         "{stage.d: b}", "{stage.d: b, choice: pinned}"
@@ -123,13 +124,14 @@ def test_switches_and_multiple_routes_use_astras_single_result(
     })
     graph = plan.build(root)
     assert graph.tasks["both#u1"].produced_by == {
-        "chosen": "stage:out#u1", "via.out#v1": "stage:out#v1",
+        "chosen": "stage.out#u1", "via.out#v1": "stage.out#v1",
     }
-    assert graph.tasks["both#v1"].depends_on == ("stage:out#v1",)
+    assert graph.tasks["both#v1"].depends_on == ("stage.out#v1",)
 
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
-    assert set(report.made) == {"both#u1", "both#v1", "stage:out#u1", "stage:out#v1"}
+    # An untargeted lc run also builds an output that no switch case takes.
+    assert set(report.made) == {"both#u1", "both#v1", "stage.out#u1", "stage.out#v1", "extra"}
     for universe, words in (("u1", ["a", "b"]), ("v1", ["b", "b"])):
         result = graph.tasks[f"both#{universe}"]
         assert _lines(result.path)[::2] == words
@@ -151,7 +153,7 @@ def test_a_sub_analysis_result_at_a_commit_is_read_without_running_its_recipe(
         ".gitattributes": templates.read("gitattributes.tmpl")
         + "stage/results/** annex.largefiles=anything\n",
     })
-    assert engine.materialize(root, ["stage:out#v1"], cluster_id=CLUSTER_ID).ok
+    assert engine.materialize(root, ["stage.out#v1"], cluster_id=CLUSTER_ID).ok
     at = dataset.head(root)
     original = (root / "stage/results/v1/out.txt").read_bytes()
     spec = root / "astra.yaml"
@@ -210,9 +212,9 @@ def test_a_file_left_beside_a_declared_analysiss_result_is_not_called_an_edit(
         },
     )
 
-    report = engine.materialize(root, ["stage:out#v1"], cluster_id=CLUSTER_ID)
+    report = engine.materialize(root, ["stage.out#v1"], cluster_id=CLUSTER_ID)
 
-    assert report.made == ["stage:out#v1"], (report.failed, report.warnings)
+    assert report.made == ["stage.out#v1"], (report.failed, report.warnings)
     [left] = [w for w in report.warnings if "stage/results/v1/out.txt.idx" in w]
     assert "discarded undeclared files" in left
     assert not any("edited while the run was in flight" in w for w in report.warnings)
@@ -272,7 +274,7 @@ def test_a_declared_analysis_git_does_not_hold_is_refused(
     with pytest.raises(ProjectError, match="stage/astra.yaml — not in git"):
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
     monkeypatch.chdir(root)
-    assert worker.main(["stage:out#u1"]) == 2
+    assert worker.main(["stage.out#u1"]) == 2
 
 
 # ---- analyses declared with a commit ------------------------------------------

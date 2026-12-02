@@ -1057,7 +1057,7 @@ def _require_storable(root: Path, graph: Graph) -> None:
             {
                 plan.declared_path(root, task.workdir)
                 for task in graph.tasks.values()
-                if task.result.place.file_path in unannexed and task.workdir != root
+                if task.place.file_path in unannexed and task.workdir != root
             }
         )
         raise ProjectError(

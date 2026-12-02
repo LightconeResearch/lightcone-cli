@@ -301,15 +301,15 @@ def test_the_results_of_a_declared_analysis_are_tasks_run_in_its_folder(tmp_path
     graph = _build(root)
 
     assert {key: task.workdir for key, task in graph.tasks.items()} == {
-        "stage:out#u1": root / "stage",
-        "stage:out#v1": root / "stage",
+        "stage.out#u1": root / "stage",
+        "stage.out#v1": root / "stage",
         "stage:once": root / "stage",
         "result#u1": root,
         "result#v1": root,
     }
-    assert graph.tasks["result#u1"].depends_on == ("stage:out#u1", "stage:out#v1", "stage:once")
-    assert graph.resolve(["stage:out"]) == ["stage:out#u1", "stage:out#v1"]
-    assert graph.resolve(["stage:out#v1"]) == ["stage:out#v1"]
+    assert graph.tasks["result#u1"].depends_on == ("stage.out#u1", "stage.out#v1", "stage:once")
+    assert graph.resolve(["stage.out"]) == ["stage.out#u1", "stage.out#v1"]
+    assert graph.resolve(["stage.out#v1"]) == ["stage.out#v1"]
 
 
 def test_a_result_from_a_commit_is_no_task_and_is_read_in_that_commits_tree(

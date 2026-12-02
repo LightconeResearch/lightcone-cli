@@ -1,7 +1,7 @@
 """The analysis, read as a graph of tasks.
 
 What an analysis *means* is ASTRA's to say, in two answers:
-``astra.api.resolve`` gives every result the analysis plans, each with
+``astra.api.resolve`` gives every result of the analysis, each with
 where its bytes and its record go, what each entry of its output's
 ``inputs`` reads, and its command as it runs; ``astra.api.status`` says
 how each result's record stands. Each names the commit it was read at,
@@ -43,10 +43,10 @@ from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
 if TYPE_CHECKING:
-    from astra.api import Result, Status, StatusReport
+    from astra.api import Place, Result, Status, StatusReport
 
 #: A result's id, as ASTRA gives it — ``fit#baseline``, or ``fit`` for an
-#: output built once; ``stage:fit#u1`` for a sub-analysis's result — which
+#: output built once; ``stage.fit#u1`` for a sub-analysis's result — which
 #: is also its task's.
 ResultId = str
 
@@ -91,19 +91,25 @@ class Task:
         return self.result.id
 
     @property
+    def place(self) -> Place:
+        """The single place ASTRA gives the result in its producer's folder."""
+        place, = self.result.places
+        return place
+
+    @property
     def path(self) -> Path:
         """The result's file, at the place ASTRA gives it."""
-        return self.root / self.result.place.file_path
+        return self.root / self.place.file_path
 
     @property
     def record_path(self) -> Path:
         """Where ASTRA's record of the result goes."""
-        return self.root / self.result.place.record_path
+        return self.root / self.place.record_path
 
     @property
     def name(self) -> str:
         """Its id without the universe, which a target may give instead:
-        ``fit`` or ``stage:fit``."""
+        ``fit`` or ``stage.fit``."""
         return self.id.partition("#")[0]
 
     @property

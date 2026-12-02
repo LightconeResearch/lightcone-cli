@@ -420,8 +420,11 @@ def test_a_task_asks_astra_nothing_about_the_project(
     for question in ("status", "resolve", "validate"):
         monkeypatch.setattr(api, question, refuse)
 
+    stale = _stale_through_first(root, first.digest)
+    git_trace = root.parent / "worker-git.log"
+    monkeypatch.setenv("GIT_TRACE", str(git_trace))
     left = worker.materialize(
-        root, graph.tasks["second#baseline"], _stale_through_first(root, first.digest),
+        root, graph.tasks["second#baseline"], stale,
         None, context, False, first,
     )
     made = worker.materialize(
@@ -431,6 +434,7 @@ def test_a_task_asks_astra_nothing_about_the_project(
 
     assert left.status == "ok"
     assert made.status == "made", made.reason
+    assert not git_trace.exists()
     assert (root / _SECOND).read_text() == "one\n"
 
 

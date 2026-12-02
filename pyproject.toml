@@ -23,11 +23,10 @@ classifiers = [
     "Topic :: Scientific/Engineering",
 ]
 
-# Pin the matching unreleased specification and public runner API. Direct
-# requirements keep wheel installs and DataLad reruns on the same contract.
+# Pin the runner API and matching specification for wheel installs and DataLad reruns.
 dependencies = [
-    "astra-tools @ git+https://github.com/astra-project/astra-tools@2dc5d4a862ed2e09c213f7a74c630b37ba6fcb06",
-    "astra-spec @ git+https://github.com/astra-project/astra-spec@7caf872912ad00bc1726eb3b15cae554c947cce3",
+    "astra-tools @ git+https://github.com/astra-project/astra-tools@1c7c85f3221545cb20aaf4d6fed743dd37f00502",
+    "astra-spec==0.1.0rc3",
     "click>=8.0",
     "rich>=13.0",
     # 10.20261026 is the first git-annex that sends nothing to a store this

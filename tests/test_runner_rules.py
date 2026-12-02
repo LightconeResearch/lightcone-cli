@@ -277,7 +277,7 @@ def test_wrong_working_directory(analysis: Callable[..., Path], inline: None) ->
 
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
 
-    lines = tasks["stage:where#u1"].path.read_text().splitlines()
+    lines = tasks["stage.where#u1"].path.read_text().splitlines()
     workdir = Path(lines[1])
     assert lines[0] == "a" and workdir.name == "stage"
     assert workdir.is_relative_to(root / staging.RUNS)
