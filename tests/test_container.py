@@ -12,6 +12,7 @@ import io
 import json
 import shutil
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -729,6 +730,215 @@ def test_the_podman_family_runs_its_command_under_the_runs_umask(
     backend = container.backend(runtime, workdir=runtime.root, umask=0o002)
 
     assert "--umask=0002" in backend.user_flags  # type: ignore[attr-defined]
+
+
+# ---- apptainer --------------------------------------------------------------
+
+
+@pytest.fixture
+def apptainer(fake: list[list[str]], monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """A daemonless host: apptainer is the only runtime on PATH.
+
+    A wrap around `fake`'s stub, like `hpc`, so it changes exactly one
+    fact. The conversion's observable effect is the file it writes, which
+    is what the next resolution asks about.
+    """
+    which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name, path=None: None
+        if name in ("podman", "podman-hpc", "docker")
+        else which(name, path),
+    )
+    inner = project._run
+
+    def run(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
+        if argv[:2] == ["apptainer", "build"]:
+            Path(argv[-2]).write_bytes(b"SIF")
+            fake.append(list(argv))
+            return MagicMock(returncode=0, stdout="", stderr="")
+        return inner(argv, cwd=cwd, **options)
+
+    monkeypatch.setattr(project, "_run", run)
+    return fake
+
+
+def test_apptainer_is_detected_last(
+    root: Path, apptainer: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host with podman or docker should use one: they can build, and
+    apptainer cannot. So apptainer is what is left when nothing else is
+    there, never a preference over a runtime with a store."""
+    assert container.runtime_hint() == "apptainer"
+    assert container.runtime_name(root) == "apptainer"
+
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: f"/usr/bin/{name}")
+    assert container.runtime_hint() == "podman-hpc"
+
+
+def test_apptainer_converts_the_archive_once_named_by_the_image_id(
+    root: Path, apptainer: list[list[str]]
+) -> None:
+    """There is no store to load into, so the archive becomes a file under
+    the project's gitignored `.lightcone/`, named by the same image id
+    every other runtime is checked against."""
+    archive = image.archive_path(root, image.tag(root))
+    expected = _write_archive(archive)
+
+    runtime = container.runtime_for_run(root, build=False)
+
+    sif = container.sif_path(root, expected)
+    assert sif == root / ".lightcone" / "images" / f"{expected}.sif"
+    # Its store is the file: what every run of the project enters.
+    assert (runtime.runtime, runtime.image_id, runtime.store_id) == (
+        "apptainer", expected, str(sif)
+    )
+    assert sif.read_bytes() == b"SIF"
+    ((*command, partial, source),) = _argvs(apptainer, "apptainer", "build")
+    assert command == ["apptainer", "build", "--force"]
+    assert source == f"docker-archive:{archive}"
+    # Converted beside its name, and renamed in.
+    assert Path(partial).parent == sif.parent and partial.endswith(".partial")
+    assert not list(sif.parent.glob("*.partial"))
+
+    # The SIF is the cache: a second resolution converts nothing.
+    container.runtime_for_run(root, build=False)
+    assert len(_argvs(apptainer, "apptainer", "build")) == 1
+
+
+def test_a_failed_conversion_leaves_no_cached_sif(
+    root: Path, apptainer: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A truncated SIF would be taken for the cached image by every later
+    run, so the conversion lands beside its name and is renamed in."""
+    image_id = _write_archive(image.archive_path(root, image.tag(root)))
+    inner = project._run
+
+    def run(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
+        if argv[:2] == ["apptainer", "build"]:
+            Path(argv[-2]).write_bytes(b"half a SI")
+            return MagicMock(returncode=1, stdout="", stderr="out of space")
+        return inner(argv, cwd=cwd, **options)
+
+    monkeypatch.setattr(project, "_run", run)
+    with pytest.raises(ProjectError, match="out of space"):
+        container.runtime_for_run(root, build=False)
+
+    sif = container.sif_path(root, image_id)
+    assert not sif.exists()
+    assert not list(sif.parent.glob("*.partial"))
+
+
+def test_conversions_at_once_each_rename_their_own_file(
+    root: Path, apptainer: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first runs of an allocation's workers find no SIF together, and
+    each converts. A conversion that finishes inside another's must not
+    take, or overwrite, the file the other is about to rename."""
+    image_id = _write_archive(image.archive_path(root, image.tag(root)))
+    archive = image.archive_path(root, image.tag(root))
+    inner = project._run
+    started: list[str] = []
+
+    def run(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
+        if argv[:2] == ["apptainer", "build"]:
+            started.append(argv[-2])
+            if len(started) == 1:  # the second worker converts meanwhile
+                container._convert(root, archive, image_id)
+            Path(argv[-2]).write_bytes(b"SIF")
+            return MagicMock(returncode=0, stdout="", stderr="")
+        return inner(argv, cwd=cwd, **options)
+
+    monkeypatch.setattr(project, "_run", run)
+    container._convert(root, archive, image_id)
+
+    assert len(set(started)) == 2
+    assert container.sif_path(root, image_id).read_bytes() == b"SIF"
+    assert not list(container.sif_path(root, image_id).parent.glob("*.partial"))
+
+
+def test_apptainer_cannot_build_and_says_where_to(
+    root: Path, apptainer: list[list[str]]
+) -> None:
+    """The archive travels with the project, so the remedy is a build
+    elsewhere and a pull here, never a build on this host."""
+
+    with pytest.raises(ProjectError, match="cannot build one"):
+        container.build(root)
+
+    assert _argvs(apptainer, "apptainer", "build") == []
+
+
+def test_apptainer_with_a_committed_archive_builds_nothing(
+    root: Path, apptainer: list[list[str]]
+) -> None:
+    """`lc build` converges, and on a host that cannot build the image is
+    already there or it is a refusal."""
+    _write_archive(image.archive_path(root, image.tag(root)))
+
+    assert container.build(root)[1] == "present"
+
+
+def test_the_apptainer_backend_enters_the_sif(
+    root: Path, apptainer: list[list[str]]
+) -> None:
+    image_id = _write_archive(image.archive_path(root, image.tag(root)))
+    runtime = container.runtime_for_run(root, build=False)
+
+    backend = container.backend(runtime, workdir=root / "stage", umask=0o002)
+
+    assert backend.capability.kind == "apptainer"
+    assert backend.sif == container.sif_path(root, image_id)  # type: ignore[attr-defined]
+    assert backend.workdir == root / "stage"  # type: ignore[attr-defined]
+
+
+def test_the_apptainer_sync_enters_the_sif_with_the_project_writable(
+    root: Path, apptainer: list[list[str]]
+) -> None:
+    """The one container run that writes to the project: the same uv sync
+    as every other world, spelled as `exec` against the file."""
+    image_id = _write_archive(image.archive_path(root, image.tag(root)))
+    runtime = container.runtime_for_run(root, build=False)
+
+    container.sync(root, runtime)
+
+    (argv,) = _argvs(apptainer, "apptainer", "exec")
+    sif = str(container.sif_path(root, image_id))
+    assert "--containall" in argv
+    assert argv[argv.index("--no-mount") + 1] == "hostfs,bind-paths"
+    assert f"{root}:{root}:rw" in argv
+    assert argv[argv.index(sif) + 1 :][:2] == ["uv", "sync"]
+    assert f"UV_PROJECT_ENVIRONMENT={runtime.env_dir}" in argv
+
+
+def test_a_run_checkout_enters_the_projects_sif_with_its_environment(
+    root: Path, apptainer: list[list[str]], tmp_path: Path
+) -> None:
+    """A run's checkout has no `.lightcone/images` of its own: its recipes,
+    its sync and its check enter the SIF the project converted. The
+    environment a run shares lives outside the checkout and is bound on
+    its own, writable only to the sync, beside the git metadata a build
+    backend reads."""
+    image_id = _write_archive(image.archive_path(root, image.tag(root)))
+    resolved = container.runtime_for_run(root, build=False)
+    checkout, env, git = tmp_path / "run", tmp_path / "envs" / "e", tmp_path / "git"
+    checkout.mkdir()
+    runtime = replace(resolved, root=checkout, env_dir=env, staged=True, git_read=(git,))
+    sif = str(container.sif_path(root, image_id))
+
+    backend = container.backend(runtime, workdir=checkout, umask=0o002)
+    assert backend.sif == Path(sif)  # type: ignore[attr-defined]
+
+    container.sync(checkout, runtime)
+    container.current(runtime)
+    synced, checked = _argvs(apptainer, "apptainer", "exec")
+    for argv, access in ((synced, "rw"), (checked, "ro")):
+        assert argv[argv.index(sif) + 1 :][:2] == ["uv", "sync"]
+        assert f"{env}:{env}:{access}" in argv
+        assert f"{git}:{git}:ro" in argv
+        assert f"UV_PROJECT_ENVIRONMENT={env}" in argv
+    assert "--check" in checked and "--check" not in synced
 
 
 # ---- the architecture gate --------------------------------------------------

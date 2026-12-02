@@ -10,9 +10,11 @@ name-pinned apt notwithstanding. A dropped archive never substitutes: a
 rebuild is a new archive under a new id, never the old reference.
 
 Runtime is host capability, not project state — podman-hpc where a site
-provides it, podman preferred, docker accepted — and every one of them
-consumes the same ``docker-archive``, which is what lets the repository
-stay the one store.
+provides it, podman preferred, docker accepted, apptainer where a site
+offers no daemon and no store — and every one of them consumes the same
+``docker-archive``, which is what lets the repository stay the one
+store. apptainer runs images and cannot build one, and its local cache is
+a file: the archive converts once into a SIF under ``.lightcone/``.
 
 Every command goes through :func:`~lightcone.engine.project._run`, the
 seam the whole engine shares, so the suite never spawns a runtime.
@@ -42,6 +44,11 @@ from lightcone.engine.project import ProjectError, _check_call
 #: inheriting podman behavior through a `!= "docker"` back door.
 _PODMAN_FAMILY = ("podman", "podman-hpc")
 
+#: The runtimes that can build an image, asked positively: apptainer
+#: converts a committed archive into a SIF but has no way to make one.
+_BUILD_CAPABLE = ("podman", "podman-hpc", "docker")
+
+
 @dataclass(frozen=True)
 class Runtime:
     """The execution world one run enters, resolved once by whoever owns it.
@@ -56,7 +63,8 @@ class Runtime:
     mode: Literal["direct", "containerized"]
     #: The private or published environment this execution uses.
     env_dir: Path
-    #: ``podman``, ``podman-hpc`` or ``docker``; empty in direct mode.
+    #: ``podman``, ``podman-hpc``, ``docker`` or ``apptainer``; empty in
+    #: direct mode.
     runtime: str = ""
     image_tag: str = ""
     #: The image id (bare hex of its config blob): what the archive is,
@@ -65,7 +73,9 @@ class Runtime:
     #: The id the runtime's local store gives the image (bare hex) —
     #: execution pins on this, never the tag, so a retagged image cannot
     #: substitute. The image id itself under podman and Docker's classic
-    #: store; a manifest's digest under Docker's containerd store.
+    #: store; a manifest's digest under Docker's containerd store; under
+    #: apptainer, the path of the SIF the image id names, in the project
+    #: itself, since a run's checkout has none.
     store_id: str = ""
 
     #: Commands in execution worktrees must leave annex/LFS filters disabled.
@@ -133,8 +143,9 @@ def runtime_for_run(root: Path, *, build: bool, use_gpus: bool = False) -> Runti
 
     The three image checks are repository questions first and runtime
     questions second: archive committed, content fetched (through the
-    annex, by lc itself), loaded into the local store. Only the first
-    check's miss differs by caller — *build* is true for ``lc build`` and
+    annex, by lc itself), in the local cache — the runtime's store, or
+    the SIF converted from the archive where the runtime has none. Only
+    the first check's miss differs by caller — *build* is true for ``lc build`` and
     the materialize preflight, which may build and commit on a tree their
     own dirty check just proved clean; everything else (the probe, the
     rerun entry point) refuses naming the exact ``lc build``, because
@@ -173,6 +184,10 @@ def runtime_for_run(root: Path, *, build: bool, use_gpus: bool = False) -> Runti
     _fetch(root, archive)
     image_id, arch, manifests, archive_tag = archive_identity(archive)
     _require_arch(root, archive, arch)  # before the load — see its docstring
+    # apptainer has no store: the load's analogue is a conversion, once,
+    # into a file named by the image id.
+    if name == "apptainer" and not sif_path(root, image_id).is_file():
+        _convert(root, archive, image_id)
     # podman and Docker's classic store know an image by its id. Docker's
     # containerd store, a fresh Docker 29's default, knows it by its
     # manifest's digest (measured): the one the archive's index names
@@ -184,7 +199,9 @@ def runtime_for_run(root: Path, *, build: bool, use_gpus: bool = False) -> Runti
     # archive's own, not this host's spelling of it: podman writes
     # `localhost/<tag>:latest`, which a bare name does not reach.
     known = [image_id, *manifests]
-    store_id = _stored(root, name, known)
+    store_id = str(sif_path(root, image_id)) if name == "apptainer" else _stored(
+        root, name, known
+    )
     if not store_id:
         _check_call([name, "load", "-i", str(archive)], cwd=root)
         if name in _PODMAN_FAMILY:
@@ -259,14 +276,15 @@ def runtime_name(root: Path) -> str:
     without a reachable daemon is probed rather than trusted, because
     `docker` on PATH with the daemon down is the common broken state and
     "cannot connect to the socket" mid-run is a worse message than this
-    one. podman-hpc is presence-only: no daemon to probe, and no machine
-    (it is a Linux-site tool).
+    one. Then apptainer, last because it cannot build: a host with any of
+    the others should use one. podman-hpc and apptainer are presence-only:
+    no daemon to probe, and no machine (both are Linux-site tools).
 
     Args:
         root: The project root, for the probe's working directory.
 
     Returns:
-        ``"podman-hpc"``, ``"podman"`` or ``"docker"``.
+        ``"podman-hpc"``, ``"podman"``, ``"docker"`` or ``"apptainer"``.
 
     Raises:
         ProjectError: If none is usable.
@@ -283,7 +301,8 @@ def runtime_name(root: Path) -> str:
     elif not name:
         raise ProjectError(
             "this project is containerized and needs a container runtime: install "
-            "podman (recommended: https://podman.io/docs/installation) or docker."
+            "podman (recommended: https://podman.io/docs/installation) or docker — or, "
+            "to run an image built elsewhere, apptainer."
         )
     return name
 
@@ -293,23 +312,29 @@ def backend(runtime: Runtime, *, workdir: Path, umask: int) -> sandbox.Backend:
 
     The only *mode* branch above the sandbox seam, mirroring
     ``sandbox.detect()``'s only *platform* branch: containerized mode is
-    entered through the OCI backend, whose mount table is the
-    enforcement; direct mode probes the host as it always has.
+    entered through a container backend, whose mount table is the
+    enforcement; direct mode probes the host as it always has. The
+    runtimes with a store share the OCI backend's spellings; apptainer
+    has its own.
 
     Args:
         runtime: A resolved runtime.
         workdir: The folder the command runs in. A host mechanism runs it
             where the process is; a container is told, since the runtime
             decides where its command starts.
-        umask: The command's file-creation mask. A host mechanism takes
-            the one it is started with; the podman family starts its
-            command under its own unless told.
+        umask: The command's file-creation mask. A host mechanism and
+            apptainer take the one they are started with; the podman
+            family starts its command under its own unless told.
 
     Returns:
         The backend the exec goes through.
     """
     if runtime.mode == "direct":
         return sandbox.detect()
+    if runtime.runtime == "apptainer":
+        from lightcone.engine.sandbox.apptainer import ApptainerBackend
+
+        return ApptainerBackend(sif=Path(runtime.store_id), workdir=workdir)
     from lightcone.engine.sandbox.oci import OCIBackend, OCIRuntime
 
     # `--pull=never` beside the uid flags rather than inside them: it is
@@ -374,9 +399,10 @@ def runtime_hint() -> str:
     is skipped because a header must not cost a subprocess.
 
     Returns:
-        ``"podman-hpc"``, ``"podman"``, ``"docker"``, or ``""``.
+        ``"podman-hpc"``, ``"podman"``, ``"docker"``, ``"apptainer"``, or
+        ``""``.
     """
-    for name in ("podman-hpc", "podman", "docker"):
+    for name in ("podman-hpc", "podman", "docker", "apptainer"):
         if shutil.which(name):
             return name
     return ""
@@ -468,6 +494,23 @@ def _uv_in_image(root: Path, runtime: Runtime, access: str, args: list[str]) -> 
     env = runtime.env_dir
     if access == "rw" and not env.is_relative_to(root):
         env.mkdir(parents=True, exist_ok=True)
+    # The same uv `project.sync` runs, spelled once for both modes.
+    inner = ["uv", *args, "--project", str(root)]
+    plain = dataset.plain_env({})
+    if runtime.runtime == "apptainer":
+        return [
+            "apptainer", "exec", "--containall", "--no-mount", "hostfs,bind-paths",
+            "--bind", f"{root}:{root}:rw",
+            *(["--bind", f"{env}:{env}:{access}"] if not env.is_relative_to(root) else []),
+            "--bind", f"{cache}:{cache}:rw",
+            *(arg for path in runtime.git_read for arg in ("--bind", f"{path}:{path}:ro")),
+            *(arg for k, v in plain.items() for arg in ("--env", f"{k}={v}")),
+            "--env", f"UV_CACHE_DIR={cache}",
+            "--env", f"UV_PROJECT_ENVIRONMENT={env}",
+            "--pwd", str(root),
+            runtime.store_id,
+            *inner,
+        ]  # fmt: skip
     return [
         runtime.runtime, "run", "--rm", "--entrypoint", "",
         # Same reason as the exec boundary's flag: SELinux hosts refuse
@@ -478,13 +521,12 @@ def _uv_in_image(root: Path, runtime: Runtime, access: str, args: list[str]) -> 
         *(["-v", f"{env}:{env}:{access}"] if not env.is_relative_to(root) else []),
         "-v", f"{cache}:{cache}:rw",
         *(arg for path in runtime.git_read for arg in ("-v", f"{path}:{path}:ro")),
-        *(f"--env={k}={v}" for k, v in dataset.plain_env({}).items()),
+        *(f"--env={k}={v}" for k, v in plain.items()),
         "--env", f"UV_CACHE_DIR={cache}",
         "--env", f"UV_PROJECT_ENVIRONMENT={env}",
         "-w", str(root),
         runtime.store_id,
-        # The same uv `project.sync` runs, spelled once for both modes.
-        "uv", *args, "--project", str(root),
+        *inner,
     ]  # fmt: skip
 
 
@@ -663,6 +705,12 @@ def _build(root: Path, runtime: str, tag: str, archive: Path) -> None:
     plus ``.datalad/config`` (the ``datalad containers-run`` interop
     keys), and the caller has already proven the tree clean.
     """
+    if runtime not in _BUILD_CAPABLE:
+        raise ProjectError(
+            f"`{runtime}` can run images but cannot build one, and `{tag}` has not been "
+            "built yet. Run `lc build` on a host with podman or docker, commit and push; "
+            "the archive travels with the project, and `git pull` here brings it."
+        )
     relative = archive.relative_to(root).as_posix()
     # The archive is committed, so its routing must be checked *before*
     # the bytes exist: with `.gitattributes` not sending it to the annex
@@ -753,8 +801,52 @@ def _build_failure(tag: str, stderr: str) -> str:
 
 
 # =============================================================================
-# The local store, and the podman machine
+# The local cache, and the podman machine
 # =============================================================================
+
+
+def sif_path(root: Path, image_id: str) -> Path:
+    """Where apptainer's converted copy of an archive lives.
+
+    Under the project's gitignored ``.lightcone/``, on whatever
+    filesystem the project is — which is what lets every node of an
+    allocation read it — and named by the archive's image id, so it can
+    only ever be the image the run pins.
+
+    Args:
+        root: The project root.
+        image_id: The archive's image id, from :func:`archive_identity`.
+
+    Returns:
+        ``<root>/.lightcone/images/<id>.sif``.
+    """
+    return root / ".lightcone" / "images" / f"{image_id}.sif"
+
+
+def _convert(root: Path, archive: Path, image_id: str) -> None:
+    """Turn the committed archive into a SIF: apptainer's analogue of a load.
+
+    Built beside its final name and renamed into place, as the archive is
+    saved: a conversion that dies midway must not leave a truncated SIF
+    that every later run takes for the cached image. Under a name of its
+    own, since the first runs of an allocation's workers convert at once,
+    and each must rename its own file; ``--force``, because that name is
+    already taken by the empty file that reserves it.
+    """
+    sif = sif_path(root, image_id)
+    sif.parent.mkdir(parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(dir=sif.parent, prefix=f"{image_id}.", suffix=".partial")
+    os.close(handle)
+    partial = Path(name)
+    try:
+        _check_call(
+            ["apptainer", "build", "--force", str(partial), f"docker-archive:{archive}"],
+            cwd=root,
+        )
+    except ProjectError:
+        partial.unlink(missing_ok=True)
+        raise
+    partial.replace(sif)
 
 
 def _stored(root: Path, runtime: str, ids: list[str]) -> str:
