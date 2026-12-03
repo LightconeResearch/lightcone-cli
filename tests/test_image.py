@@ -185,6 +185,14 @@ def test_the_render_layers_in_the_generator_order(tmp_path: Path) -> None:
     assert "uv python install 3.12.11 && chmod -R a+rX /opt" in image.containerfile(root)
 
 
+def test_the_interpreter_install_overrides_a_base_that_forbids_downloads(tmp_path: Path) -> None:
+    root = _project(tmp_path / "p", _DECLARED)
+    install = next(
+        line for line in image.containerfile(root).splitlines() if "uv python install" in line
+    )
+    assert install.startswith("RUN UV_PYTHON_DOWNLOADS=automatic ")
+
+
 def test_apt_layers_exist_only_when_packages_are_declared(tmp_path: Path) -> None:
     """apt is required iff `apt-install` is nonempty — the engine and the
     dataset stay on the host, so lc itself needs nothing from apt."""
