@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from lightcone.engine import container, dataset, identity, plan, worker
+from lightcone.engine import container, dataset, identity, image, plan, worker
 from lightcone.engine import run as engine_run
 from lightcone.engine.project import ProjectError
 from lightcone.engine.sandbox import policy as policy_module
@@ -62,15 +62,15 @@ def test_missing_worker_gpu_mask_preserves_existing_result_and_record(
     root, task, context = project
     task.path.parent.mkdir(parents=True, exist_ok=True)
     task.path.write_text("previous output")
-    task.record_paths[0].parent.mkdir(parents=True, exist_ok=True)
-    task.record_paths[0].write_text("previous record")
+    task.record_path.parent.mkdir(parents=True, exist_ok=True)
+    task.record_path.write_text("previous record")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     if mask is not None:
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
     with pytest.raises(ProjectError, match="nonempty CUDA_VISIBLE_DEVICES"):
         worker.execute(root, replace(task, resources={"gpus": 1}), {}, context)
     assert task.path.read_text() == "previous output"
-    assert task.record_paths[0].read_text() == "previous record"
+    assert task.record_path.read_text() == "previous record"
 
 
 @pytest.mark.parametrize("runtime", ["docker", "podman"])
@@ -81,8 +81,8 @@ def test_unsupported_gpu_container_preserves_existing_result_and_record(
     root, task, context = project
     task.path.parent.mkdir(parents=True, exist_ok=True)
     task.path.write_text("previous output")
-    task.record_paths[0].parent.mkdir(parents=True, exist_ok=True)
-    task.record_paths[0].write_text("previous record")
+    task.record_path.parent.mkdir(parents=True, exist_ok=True)
+    task.record_path.write_text("previous record")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,0")
     context = replace(context, runtime=replace(
         context.runtime, mode="containerized", runtime=runtime,
@@ -90,7 +90,7 @@ def test_unsupported_gpu_container_preserves_existing_result_and_record(
     with pytest.raises(ProjectError, match="GPU containers require podman-hpc"):
         worker.execute(root, replace(task, resources={"gpus": 1}), {}, context)
     assert task.path.read_text() == "previous output"
-    assert task.record_paths[0].read_text() == "previous record"
+    assert task.record_path.read_text() == "previous record"
 
 
 @pytest.mark.parametrize("use_gpus", [False, True])
@@ -103,7 +103,7 @@ def test_probe_inherits_the_native_allocation_mask_or_hides_gpus(
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,0")
     received: list[bytes] = []
     outcome = engine_run._probe(
-        context.runtime, [], ("sh", "-c", "printf '%s' \"$CUDA_VISIBLE_DEVICES\""),
+        context.runtime, [], (), ("sh", "-c", "printf '%s' \"$CUDA_VISIBLE_DEVICES\""),
         use_gpus,
         output=lambda stream, data: received.append(data) if stream == "stdout" else None,
     )
@@ -120,7 +120,7 @@ def test_probe_missing_gpu_mask_refuses_before_running_the_command(
     execute = Mock()
     monkeypatch.setattr(engine_run.sandbox, "run", execute)
     with pytest.raises(ProjectError, match="nonempty CUDA_VISIBLE_DEVICES"):
-        engine_run._probe(context.runtime, [], ("true",), True, output=lambda *_: None)
+        engine_run._probe(context.runtime, [], (), ("true",), True, output=lambda *_: None)
     execute.assert_not_called()
 
 
@@ -134,7 +134,11 @@ def test_container_probe_on_gpu_cluster_exposes_only_supported_gpus_and_reports_
     from lightcone.engine import compute, sandbox
 
     root, _, context = project
-    runtime = replace(context.runtime, mode="containerized", runtime=runtime_name, image_id="test")
+    config = root / "pyproject.toml"
+    config.write_text(config.read_text() + '\n[tool.lightcone.image]\napt-install = ["bc"]\n')
+    dataset.save(root, [config], "declare the mocked container")
+    runtime = replace(context.runtime, mode="containerized", runtime=runtime_name,
+                      image_id="test", image_tag=image.tag(root))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,0")
     monkeypatch.setattr(container, "runtime_for_run", lambda *args, **kwargs: runtime)
     monkeypatch.setattr(container, "converge", lambda _: [])

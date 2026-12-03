@@ -181,6 +181,32 @@ def test_a_saved_result_is_hard_linked_to_its_annex_object(repo: Path) -> None:
     assert result.stat().st_nlink == 2
 
 
+def test_a_committed_result_is_read_only_and_made_again_once_removed(repo: Path) -> None:
+    """The result and its object are one file, so writing the result in
+    place would rewrite the bytes its commit names. Read-only, that is
+    refused, where removing it and writing it again leaves the object as
+    it was. A record stays in git, and writable."""
+    result = repo / "results" / "fit.csv"
+    record = repo / ".astra" / "records" / "fit.csv.json"
+    record.parent.mkdir(parents=True)
+    result.write_text("a,b\n1,2\n")
+    record.write_text("{}\n")
+
+    dataset.save(repo, [result, record], "materialize fit", annexed=[result], in_git=[record])
+
+    kept = _content_object(repo, result)
+    assert result.stat().st_ino == kept.stat().st_ino
+    assert not dataset.status(repo)
+    with pytest.raises(PermissionError):
+        result.write_text("clobbered\n")
+    record.write_text('{"edited": true}\n')
+    result.unlink()
+    result.write_text("made again\n")
+    assert kept.read_text() == "a,b\n1,2\n"
+    assert dataset.status(repo) == [(" M", ".astra/records/fit.csv.json"),
+                                    (" M", "results/fit.csv")]
+
+
 def test_a_researchers_own_add_is_left_as_a_copy(repo: Path) -> None:
     """Thin is set for lc's add alone, never in the repository's config —
     a declared input is added by the researcher, whose tools do open files
@@ -433,6 +459,57 @@ def test_status_reports_uncommitted_changes(repo: Path) -> None:
     assert ("??", "src/") in dataset.status(repo)
 
 
+def test_status_of_named_paths_is_of_those_alone(repo: Path) -> None:
+    """Each taken literally: a result's name is no pattern."""
+    for name in ("a.txt", "b.txt", "[ab].txt"):
+        (repo / name).write_text("new\n")
+
+    assert dataset.status(repo, ["a.txt"]) == [("??", "a.txt")]
+    assert dataset.status(repo, ["[ab].txt"]) == [("??", "[ab].txt")]
+    assert len(dataset.status(repo)) == 3
+
+
+def test_a_stand_in_git_annex_filled_in_under_an_add_is_no_change(
+    repo: Path, tmp_path: Path
+) -> None:
+    """git calls a file modified by its size alone, without reading it:
+    a stand-in whose bytes arrived while a `git add` held the index.
+    git-annex puts that right. A file that did change is one still, and
+    is not read to find out: asked of `git diff`, an annexed file that
+    changed is hashed and copied into the annex."""
+    import hashlib
+
+    from conftest import clone_of
+
+    for name in ("results/one.csv", "results/twin.csv"):
+        (repo / name).write_text("a,b\n1,2\n")
+    (repo / "fit.py").write_text("x = 1\n")
+    dataset.save(repo, [repo], "two results of the same bytes")
+    clone = clone_of(repo, tmp_path)
+    (clone / "results/one.csv").unlink()
+    (clone / "results/one.csv").write_text("a,b\n1,2\n")
+    (clone / "fit.py").write_text("x = 2\n")
+
+    assert not dataset.save(clone, [clone / "results/one.csv"], "the same bytes again")
+
+    assert (clone / "results/twin.csv").read_text() == "a,b\n1,2\n"
+    raw = dataset._git(["status", "--porcelain"], cwd=clone).splitlines()
+    assert raw == [" M fit.py", " M results/twin.csv"]
+    assert dataset.status(clone, ["results/twin.csv"]) == []
+    assert dataset._git(["status", "--porcelain"], cwd=clone).splitlines() == [" M fit.py"]
+
+    def key(data: bytes) -> str:
+        return f"SHA256E-s{len(data)}--{hashlib.sha256(data).hexdigest()}.csv"
+
+    changed = b"a,b\n3,4\n5,6\n"
+    (clone / "results/one.csv").unlink()
+    (clone / "results/one.csv").write_bytes(changed)
+    assert dataset.status(clone) == [(" M", "fit.py"), (" M", "results/one.csv")]
+    # The committed bytes are in the annex under such a key; the changed ones are not.
+    assert dataset.locations(clone, [key(b"a,b\n1,2\n")])
+    assert not dataset.locations(clone, [key(changed)])
+
+
 def test_status_honours_gitignore(repo: Path) -> None:
     """`.venv/` must never dirty a tree — a materialize would refuse to run
     in any project that had been synced."""
@@ -442,33 +519,6 @@ def test_status_honours_gitignore(repo: Path) -> None:
     (repo / ".venv" / "bin" / "python").write_text("")
 
     assert not dataset.status(repo)
-
-
-def test_status_is_scoped_to_the_project_inside_a_larger_repository(
-    tmp_path: Path, real_tools: None
-) -> None:
-    """`lc init subdir/` adopts an enclosing work tree rather than nesting a
-    new one, so a project can sit inside a bigger repository. Unscoped,
-    porcelain covers that whole tree — an unrelated edit anywhere in it
-    would refuse every run in the project."""
-    outer = tmp_path / "outer"
-    project_root = outer / "project"
-    (project_root / "results").mkdir(parents=True)
-    (project_root / "src.py").write_text("print('hi')\n")
-    (outer / "unrelated.txt").write_text("someone else's work\n")
-    dataset.init_git(outer)
-    for key, value in (("user.email", "t@example.com"), ("user.name", "Test")):
-        dataset._git(["config", key, value], cwd=outer)
-    dataset._git(["add", "-A", "."], cwd=outer)
-    dataset._git(["commit", "-q", "-m", "outer"], cwd=outer)
-
-    (outer / "unrelated.txt").write_text("edited while the project is clean\n")
-    assert not dataset.status(project_root)
-
-    (project_root / "results" / "fit.csv").write_text("1\n")
-    # Relative to the project, not to the repository — a caller sorting by
-    # path class cannot recognise `project/results/`.
-    assert dataset.status(project_root) == [("??", "results/")]
 
 
 def test_status_names_each_path_as_it_is_on_disk(repo: Path) -> None:
@@ -496,48 +546,6 @@ def test_a_rename_is_a_deletion_and_an_addition(repo: Path) -> None:
     assert sorted(dataset.status(repo)) == [("A ", "new.txt"), ("D ", "old.txt")]
 
 
-@pytest.fixture
-def with_submodule(repo: Path, tmp_path: Path) -> Path:
-    """*repo* with a committed submodule at `sub`, whose `.gitmodules`
-    asks git to ignore it entirely."""
-    upstream = tmp_path / "upstream"
-    upstream.mkdir()
-    dataset.init_git(upstream)
-    for key, value in (("user.email", "t@example.com"), ("user.name", "Test")):
-        dataset._git(["config", key, value], cwd=upstream)
-    (upstream / "code.py").write_text("print('hi')\n")
-    dataset._git(["add", "code.py"], cwd=upstream)
-    dataset._git(["commit", "-q", "-m", "code"], cwd=upstream)
-    dataset._git(
-        ["-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub"],
-        cwd=repo,
-    )
-    dataset._git(["config", "-f", ".gitmodules", "submodule.sub.ignore", "all"], cwd=repo)
-    dataset._git(["add", ".gitmodules", "sub"], cwd=repo)
-    dataset._git(["commit", "-q", "-m", "a submodule"], cwd=repo)
-    assert not dataset.status(repo)
-    return repo
-
-
-def test_a_submodule_with_an_untracked_file_is_a_change(with_submodule: Path) -> None:
-    """A recipe that reads from it would run on bytes the commit does not
-    name — whatever `.gitmodules` asks git to ignore."""
-    (with_submodule / "sub" / "stray.py").write_text("print('stray')\n")
-
-    assert dataset.status(with_submodule) == [(" M", "sub")]
-
-
-def test_a_submodule_at_another_commit_is_a_change(with_submodule: Path) -> None:
-    sub = with_submodule / "sub"
-    (sub / "code.py").write_text("print('moved')\n")
-    dataset._git(
-        ["-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "-qam", "move"],
-        cwd=sub,
-    )
-
-    assert dataset.status(with_submodule) == [(" M", "sub")]
-
-
 def test_untracked_files_count_whatever_the_repository_config_says(repo: Path) -> None:
     """`status.showUntrackedFiles=no` would hide a file a recipe reads but
     no commit holds."""
@@ -548,17 +556,14 @@ def test_untracked_files_count_whatever_the_repository_config_says(repo: Path) -
 
 
 def test_untracked_files_count_whatever_the_users_config_says(
-    with_submodule: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Set in the user's own config, the setting reaches the `git status`
-    git runs inside a submodule, where no flag of the outer command does."""
     config = tmp_path / "gitconfig"
     config.write_text("[status]\n\tshowUntrackedFiles = no\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-    (with_submodule / "fit.py").write_text("print('hi')\n")
-    (with_submodule / "sub" / "stray.py").write_text("print('stray')\n")
+    (repo / "fit.py").write_text("print('hi')\n")
 
-    assert sorted(dataset.status(with_submodule)) == [(" M", "sub"), ("??", "fit.py")]
+    assert dataset.status(repo) == [("??", "fit.py")]
 
 
 # ---- another git holding the index ----------------------------------------
@@ -600,19 +605,6 @@ def test_an_index_lock_that_stays_is_named(
 
     with pytest.raises(project.ProjectError, match=re.escape(str(repo / ".git" / "index.lock"))):
         dataset.require_free_index(repo)
-
-
-def test_a_project_that_has_never_been_committed_reads_as_itself(
-    tmp_path: Path, real_tools: None
-) -> None:
-    """git collapses a wholly untracked directory to its own name, which
-    the prefix strip then empties. `.` is what the refusal has to say."""
-    outer = tmp_path / "outer"
-    (outer / "project").mkdir(parents=True)
-    (outer / "project" / "astra.yaml").write_text("name: demo\n")
-    dataset.init_git(outer)
-
-    assert dataset.status(outer / "project") == [("??", ".")]
 
 
 def test_a_repository_that_cannot_commit_is_refused_before_anything_runs(
@@ -1078,6 +1070,35 @@ def test_the_store_is_known_by_its_declaration_before_it_is_ever_reached(
     assert dataset._remotes(repo)[its_id] == name
 
 
+def test_a_repository_beside_the_clone_is_a_remote_that_is_a_folder_here(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A store in a directory, by its declaration alone, and another clone
+    on the same disk. Not a remote at an address, nor one git-annex has no
+    id for, which it refuses to be asked in: a plain git repository."""
+    _store_in(tmp_path / "store")
+    dataset._git(
+        ["annex", "initremote", dataset.STORE, "type=git", f"location={tmp_path / 'store'}",
+         "autoenable=true"],
+        cwd=repo,
+    )  # fmt: skip
+    dataset._git(["init", "-q", "--bare", str(tmp_path / "plain")], cwd=tmp_path)
+    for name, url in (("plain", str(tmp_path / "plain")),
+                      ("origin", "https://github.com/a-lab/thermal-shift.git"),
+                      ("cluster", "login.example.org:/scratch/store")):
+        dataset._git(["remote", "add", name, url], cwd=repo)
+    assert dataset.beside(repo) == [tmp_path / "store"]
+
+    (repo / "data" / "catalog.fits").write_bytes(b"\x00" * 64)
+    dataset.save(repo, [repo / "data"], "input data")
+    key = dataset.annexed(repo)["data/catalog.fits"]
+    assert dataset.annexed(repo) == dataset.annexed(repo, dataset.head(repo))
+    assert dataset.locations(tmp_path / "store", [key]) == {}
+    dataset._git(["annex", "copy", "-q", "--to", dataset.STORE, "data/catalog.fits"], cwd=repo)
+    (there,) = dataset.locations(tmp_path / "store", [key]).values()
+    assert there.is_relative_to(tmp_path / "store") and there.read_bytes() == b"\x00" * 64
+
+
 def test_a_declared_store_is_enabled_only_where_one_waits(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1173,3 +1194,19 @@ def test_ghs_own_credentials_are_offered_where_it_is_installed(
     monkeypatch.setattr(github, "has_gh", lambda: True)
 
     assert "credential.https://github.com.helper=!gh auth git-credential" in dataset.reaching(repo)
+
+
+@pytest.mark.parametrize("backend", ["SHA256E", "MD5E"])
+def test_save_checks_staged_content_against_the_workers_digest(repo: Path, backend: str) -> None:
+    """A replacement between execution and add cannot acquire a false record."""
+    dataset._git(["config", "annex.backend", backend], cwd=repo)
+    path = repo / "results/made.txt"
+    path.write_text("the bytes actually staged\n")
+    before = dataset.head(repo)
+    with pytest.raises(project.ProjectError, match="bytes its record does not name"):
+        dataset.save(repo, [path], "must not commit", annexed=[path],
+                     named={path: ("sha256:" + "0" * 64, 1)})
+    assert dataset.head(repo) == before
+    assert not dataset._git(["diff", "--cached", "--name-only"], cwd=repo).strip()
+    assert dataset.save(repo, [path], "true digest", annexed=[path],
+                        named={path: content.digest_file(path)})

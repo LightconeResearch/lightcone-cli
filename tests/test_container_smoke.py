@@ -22,6 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from conftest import clone_of
 
 from lightcone.engine import container, content, dataset, identity, image
 from lightcone.engine import materialize as engine
@@ -32,13 +33,22 @@ REQUIRED_ENV = "LC_CONTAINER_TESTS_REQUIRED"
 
 _SPEC = """
 spec_version: "0.1.0"
-
+inputs:
+  seed: {path: data/catalog.fits}
 outputs:
+  catalog:
+    type: data
+    format: fits
+    inputs: [seed]
+    recipe:
+      command: test -L {inputs.seed} && cp {inputs.seed} {output}
   sums:
     type: metric
     format: txt
+    inputs: [catalog]
     recipe:
-      command: echo "2+2" | bc > {output}
+      command: >-
+        test -L {inputs.catalog} && cat {inputs.catalog} >/dev/null && echo "2+2" | bc > {output}
 """
 
 
@@ -175,6 +185,20 @@ def test_the_probe_and_its_boundary(runtime: str, cproject: Path, cluster_id: st
     assert outcome.attestation.network == "allowed"
     assert outcome.attestation.fs == "declared"
 
+    linked = engine_run.probe(
+        cproject, ["bash", "-c",
+                   "ln -s ../data/catalog.fits results/input; cat results/input"],
+        cluster_id=cluster_id,
+    )
+    assert linked.returncode == 0
+    denied_input = engine_run.probe(
+        cproject, ["bash", "-c",
+                   "ln -s ../data/catalog.fits results/input; echo corrupt > results/input"],
+        cluster_id=cluster_id,
+    )
+    assert denied_input.returncode != 0
+    assert (cproject / "data/catalog.fits").read_text() == "stars\n"
+
     outside = Path.home() / ".lc-smoke-outside.txt"
     outside.write_text("host secret\n")
     try:
@@ -202,6 +226,21 @@ def test_the_probe_and_its_boundary(runtime: str, cproject: Path, cluster_id: st
     )
     assert loopback.returncode == 0
 
+    # A file the project holds only a stand-in for is shown its bytes where
+    # another repository of this machine keeps them: mounted over it, with
+    # nothing fetched. The same read on the host is the stand-in's.
+    beside = clone_of(cproject, cproject.parent)
+    dataset._git(["annex", "get", "-q", "data/catalog.fits"], cwd=beside)
+    dataset._git(["remote", "add", "beside", str(beside)], cwd=cproject)
+    dataset._git(["annex", "drop", "-q", "--force", "data/catalog.fits"], cwd=cproject)
+    assert content.standin(cproject / "data/catalog.fits") == "git-annex"
+    shown = engine_run.probe(
+        cproject, ["bash", "-c", "test \"$(cat data/catalog.fits)\" = stars"],
+        cluster_id=cluster_id,
+    )
+    assert shown.returncode == 0, shown.notes
+    assert content.standin(cproject / "data/catalog.fits") == "git-annex"
+
 
 # ---- lc materialize ---------------------------------------------------------
 
@@ -214,13 +253,13 @@ def test_materialize_end_to_end_in_the_image(runtime: str, cproject: Path, clust
     report = engine.materialize(cproject, [], cluster_id=cluster_id)
 
     assert report.ok, report.warnings
-    assert report.made == ["sums"]
+    assert report.made == ["catalog", "sums"]
     assert (cproject / "results/sums.txt").read_text() == "4\n"
     assert not dataset.status(cproject)
 
     archive = image.archive_path(cproject, image.tag(cproject))
     assert archive.is_file()
-    made = json.loads((cproject / ".astra/records/sums.json").read_text())
+    made = json.loads((cproject / ".astra/records/sums.txt.json").read_text())
     assert made["generated_by"]["environment"]["iri"] == identity.environment(cproject)
 
     # The record lists the archive, so a rerun's `datalad get` fetches
@@ -235,7 +274,7 @@ def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(
     runtime: str,
     cproject: Path,
     tmp_path: Path,
-    engine_dist: tuple[str, Path],
+    engine_dist: Path,
     cluster_id: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -249,12 +288,13 @@ def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(
         # runtime for itself — a monkeypatch cannot reach it, so running
         # this under any other parameter would silently retest the first.
         pytest.skip("the rerun subprocess always uses the host's preferred runtime")
-    version, dist = engine_dist
-    monkeypatch.setattr(engine, "_engine_requirement", lambda: f"lightcone-cli=={version}")
+    monkeypatch.setattr(
+        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+    )
     report = engine.materialize(cproject, [], cluster_id=cluster_id)
     assert report.ok, report.warnings
     archive = image.archive_path(cproject, image.tag(cproject)).relative_to(cproject)
-    made = json.loads((cproject / ".astra/records/sums.json").read_text())
+    made = json.loads((cproject / ".astra/records/sums.txt.json").read_text())
 
     clone = tmp_path / "clone"
     dataset._git(["clone", "-q", str(cproject), str(clone)], cwd=tmp_path)
@@ -270,11 +310,11 @@ def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(
         cwd=clone,
         capture_output=True,
         text=True,
-        env={**child_env(), "UV_FIND_LINKS": str(dist)},
+        env=child_env(),
     )
 
     assert proc.returncode == 0, proc.stderr
-    rerun = json.loads((clone / ".astra/records/sums.json").read_text())
+    rerun = json.loads((clone / ".astra/records/sums.txt.json").read_text())
     assert rerun["content_hash"] == made["content_hash"]
     assert not dataset.status(clone)
 

@@ -243,9 +243,10 @@ def test_check_json_writes_nothing_and_exits_nonzero(
 
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A minimal project, with the CLI's cwd pointed at its root."""
+    """A minimal project, at the top of its repository, with the CLI's cwd
+    pointed at its root."""
     root = tmp_path / "proj"
-    root.mkdir()
+    (root / ".git").mkdir(parents=True)
     (root / "pyproject.toml").write_text('[project]\nname = "proj"\n')
     (root / "uv.lock").write_text("version = 1\n")
     (root / ".venv").mkdir()
@@ -1154,6 +1155,7 @@ def test_init_of_another_directory_says_where_to_publish_it_from(
         f"    cd -- {tmp_path.resolve()}/analysis && lc publish github.com/OWNER/analysis --public",
     ]
     assert f"    cd -- '{(tmp_path / 'my b').resolve()}' && lc publish" in beside
+    monkeypatch.chdir(tmp_path)
     dashed = runner.invoke(main, ["init", "./-analysis"]).output
     assert f"cd -- {Path.cwd() / '-analysis'} && lc publish" in dashed
 

@@ -58,6 +58,24 @@ def test_a_broken_symlink_that_is_not_annexed_is_not_called_unfetched(tmp_path: 
     content.require_fetched(stray)
 
 
+def test_a_locked_file_is_a_relative_link_into_the_annex_fetched_or_not(tmp_path: Path) -> None:
+    """Both ways: what git-annex makes, with its bytes there or not, and
+    what it does not make, whatever it leads to."""
+    target = ".git/annex/objects/2K/9P/SHA256E-s4--abcd.fits/SHA256E-s4--abcd.fits"
+    fetched, unfetched = tmp_path / "fetched.fits", tmp_path / "unfetched.fits"
+    (tmp_path / target).parent.mkdir(parents=True)
+    (tmp_path / target).write_text("x,y\n")
+    fetched.symlink_to(target)
+    unfetched.symlink_to(".git/annex/objects/Xx/Yy/SHA256E-s9--ef01.fits/SHA256E-s9--ef01.fits")
+    assert content.locked(fetched) and content.locked(unfetched)
+
+    absolute, elsewhere, plain = (tmp_path / name for name in ("abs.fits", "else.fits", "plain"))
+    absolute.symlink_to(tmp_path / target)
+    elsewhere.symlink_to("fetched.fits")
+    plain.write_text("/annex/objects/SHA256E-s4--abcd.fits\n")
+    assert not any(content.locked(path) for path in (absolute, elsewhere, plain, tmp_path / "no"))
+
+
 def test_a_git_lfs_pointer_is_refused_too(tmp_path: Path) -> None:
     """lc fetches nothing from LFS, and a recipe handed the pointer would
     read three lines of text for its data."""

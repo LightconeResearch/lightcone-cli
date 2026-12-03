@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 from conftest import CLUSTER_ID, FIRST, since
 
-from lightcone.engine import dataset, identity, plan, worker
+from lightcone.engine import dataset, identity, plan, staging, worker
 from lightcone.engine import materialize as engine
 from lightcone.engine.project import ProjectError
 
@@ -82,13 +82,13 @@ def _ignore_the_lock(root: Path) -> None:
 
 
 def test_unrecorded_result(root: Path, inline: None) -> None:
-    """Each result lc makes has its bytes at its default place and a record
-    at its place, naming that place's address — committed with the bytes,
+    """Each result lc makes has its bytes and record at its place, the record
+    naming that place's address — committed with the bytes,
     and kept in git, so a clone with no annex content can read it."""
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
 
     for name in ("fit", "summary"):
-        place = f".astra/records/baseline/{name}.json"
+        place = f".astra/records/baseline/{name}.txt.json"
         record = _record(root, place)
         assert record["address"] == f"{name}#baseline"
         assert record["content_hash"] == _sha256(root / f"results/baseline/{name}.txt")
@@ -113,7 +113,7 @@ def test_false_record(root: Path, inline: None) -> None:
 
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
 
-    fit = _record(root, ".astra/records/baseline/fit.json")
+    fit = _record(root, ".astra/records/baseline/fit.txt.json")
     assert fit["content_hash"] == _sha256(root / "results/baseline/fit.txt")
     assert fit["size"] == (root / "results/baseline/fit.txt").stat().st_size
     made = fit["generated_by"]
@@ -125,7 +125,7 @@ def test_false_record(root: Path, inline: None) -> None:
     assert made["runner"] == {"id": "lightcone-cli", "version": worker.lc_version()}
     assert made["started"] <= made["finished"]
     # What a result read of another is the bytes that one's run made.
-    summary = _record(root, ".astra/records/baseline/summary.json")
+    summary = _record(root, ".astra/records/baseline/summary.txt.json")
     assert summary["generated_by"]["inputs"] == [
         {"entry": "fit", "content_hash": fit["content_hash"], "size": fit["size"]}
     ]
@@ -148,20 +148,20 @@ def test_a_rerun_refuses_a_tree_its_record_would_not_describe(
     to be that commit's: all a rerun may have changed is the result's own
     files, which `datalad rerun` removes before running it."""
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    made = _record(root, ".astra/records/baseline/fit.json")
+    made = _record(root, ".astra/records/baseline/fit.txt.json")
     monkeypatch.chdir(root)
 
     (root / "notes.md").write_text("not committed\n")
     assert worker.main(["fit#baseline"]) == 2
     assert "uncommitted changes" in capsys.readouterr().err
-    assert _record(root, ".astra/records/baseline/fit.json") == made
+    assert _record(root, ".astra/records/baseline/fit.txt.json") == made
     (root / "notes.md").unlink()
 
     # The result's own files are the rerun's to replace.
-    for own in ("results/baseline/fit.txt", ".astra/records/baseline/fit.json"):
+    for own in ("results/baseline/fit.txt", ".astra/records/baseline/fit.txt.json"):
         (root / own).unlink()
     assert worker.main(["fit#baseline"]) == 0
-    again = _record(root, ".astra/records/baseline/fit.json")
+    again = _record(root, ".astra/records/baseline/fit.txt.json")
     assert again["content_hash"] == made["content_hash"]
     assert again["generated_by"]["commit"] == dataset.head(root)
 
@@ -206,21 +206,21 @@ def test_a_rerun_answers_for_its_environment_too(
     """The rerun entry point writes a record as a run does, naming the
     commit it is on, so it is refused where a run would be."""
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    made = _record(root, ".astra/records/baseline/fit.json")
+    made = _record(root, ".astra/records/baseline/fit.txt.json")
     _ignore_the_lock(root)
     monkeypatch.chdir(root)
 
     assert worker.main(["fit#baseline"]) == 2
 
     assert "UNRECREATABLE_ENVIRONMENT" in capsys.readouterr().err
-    assert _record(root, ".astra/records/baseline/fit.json") == made
+    assert _record(root, ".astra/records/baseline/fit.txt.json") == made
 
 
 def test_the_environment_a_record_names_is_in_its_commit(root: Path, inline: None) -> None:
     """The other half of `UNRECREATABLE_ENVIRONMENT`: checked out at the
     commit a record names, the project's files give the IRI it records."""
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    made = _record(root, ".astra/records/baseline/fit.json")["generated_by"]
+    made = _record(root, ".astra/records/baseline/fit.txt.json")["generated_by"]
 
     checkout = root.parent / "at-the-commit"
     dataset._git(["worktree", "add", "--quiet", str(checkout), made["commit"]], cwd=root)
@@ -268,30 +268,20 @@ universes:
 def test_wrong_working_directory(analysis: Callable[..., Path], inline: None) -> None:
     """Each recipe runs in its own analysis's folder, even when driven: the
     project's universe selects `stage`'s option, and `stage`'s recipe runs
-    in `stage`, writing to the project's place."""
+    in `stage`, writing to its own place."""
     root = analysis(_DRIVES % "{path: stage}", {"stage/astra.yaml": _DRIVEN})
+    with (root / ".gitattributes").open("a") as attributes:
+        attributes.write("stage/results/** annex.largefiles=anything\n")
+    dataset.save(root, [root / ".gitattributes"], "annex sub-analysis results")
     tasks = plan.build(root).tasks
 
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
 
-    assert tasks["stage.where#u1"].path.read_text().splitlines() == ["a", str(root / "stage")]
-    assert tasks["copy#u1"].path.read_text().splitlines()[-1] == str(root)
-
-
-def test_not_at_commit(analysis: Callable[..., Path], inline: None) -> None:
-    """Driving `stage` as a commit has it would run its recipe on that
-    commit's files, which lc does not do: the run is refused before
-    anything runs, naming the result."""
-    root = analysis(FIRST, {"stage/astra.yaml": _DRIVEN})
-    spec = root / "astra.yaml"
-    spec.write_text(_DRIVES % f'{{path: stage, commit: "{dataset.head(root)}"}}')
-    dataset.save(root, [spec], "drive stage as a commit has it")
-    head = dataset.head(root)
-
-    with pytest.raises(ProjectError, match="`stage.where#u1`.*NOT_AT_COMMIT"):
-        engine.materialize(root, [], cluster_id=CLUSTER_ID)
-
-    assert dataset.head(root) == head
+    lines = tasks["stage.where#u1"].path.read_text().splitlines()
+    workdir = Path(lines[1])
+    assert lines[0] == "a" and workdir.name == "stage"
+    assert workdir.is_relative_to(root / staging.RUNS)
+    assert tasks["copy#u1"].path.read_text().splitlines()[-1] == str(workdir.parent)
 
 
 def test_rebuilt_from_commit(analysis: Callable[..., Path], inline: None) -> None:
@@ -300,21 +290,22 @@ def test_rebuilt_from_commit(analysis: Callable[..., Path], inline: None) -> Non
     ASTRA's checker then finds unchanged."""
     root = analysis(FIRST)
     at = since(root)
-    assert "previous:fit" not in plan.build(root).tasks
+    assert "previous.fit" not in plan.build(root).tasks
 
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert sorted(report.made) == ["compare", "fit"], (report.failed, report.warnings)
     assert (root / "results/compare.txt").read_text().splitlines() == ["second", "first"]
-    recorded = plan.build(root).checked.statuses["previous:fit"].record
+    recorded = plan.build(root).checked.statuses["previous.fit"].record
     assert recorded is not None
-    read = _record(root, ".astra/records/compare.json")["generated_by"]["inputs"]
+    read = _record(root, ".astra/records/compare.txt.json")["generated_by"]["inputs"]
     assert {
         "entry": "previous.fit",
         "content_hash": recorded.content_hash,
         "size": recorded.size,
     } in read
-    assert recorded.content_hash == _sha256(root / plan.COMMITS / at / "results" / "fit.txt")
+    key = dataset.keys(root, [f"{at}:results/fit.txt"])[f"{at}:results/fit.txt"]
+    assert recorded.content_hash == _sha256(dataset.locations(root, [key])[key])
     assert engine.check(root, []).up_to_date
 
 
@@ -329,10 +320,10 @@ def test_stale_input(analysis: Callable[..., Path], inline: None) -> None:
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert (checked.blocked, list(checked.planned)) == (["compare"], ["fit"])
-    assert any("previous:fit" in w and "STALE_INPUT" in w for w in checked.warnings)
+    assert any("previous.fit" in w and "STALE_INPUT" in w for w in checked.warnings)
     assert (report.made, report.blocked) == (["fit"], ["compare"])
-    assert any("previous:fit" in w and "STALE_INPUT" in w for w in report.warnings)
-    assert not (root / ".astra/records/compare.json").exists()
+    assert any("previous.fit" in w and "STALE_INPUT" in w for w in report.warnings)
+    assert not (root / ".astra/records/compare.txt.json").exists()
     assert not dataset.status(root)
 
 
@@ -352,7 +343,7 @@ def test_stale_input_of_a_result_that_lacks_its_recorded_bytes(
     assert checked.blocked == ["compare"], (checked.planned, checked.warnings)
     assert report.blocked == ["compare"], (report.made, report.warnings)
     assert any("lacks its recorded bytes" in w and "STALE_INPUT" in w for w in report.warnings)
-    assert not (root / ".astra/records/compare.json").exists()
+    assert not (root / ".astra/records/compare.txt.json").exists()
 
 
 def test_stale_input_of_a_result_whose_stand_in_vouches_for_nothing(

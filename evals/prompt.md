@@ -45,7 +45,7 @@ This project is driven by two CLIs — use them rather than improvising:
       single quoted shell string; for shell syntax use
       `lc run <cluster_id> -- bash -c '...'`.
     - Results land in `results/baseline/<output_id>.<format>`, each with
-      its record at `.astra/records/baseline/<output_id>.json`, written
+      its record at `.astra/records/baseline/<output_id>.<format>.json`, written
       and committed by the engine. Never write into `results/` or
       `.astra/` yourself: a result is its recipe's, recorded as such, and
       bytes that are not the ones its record names are made again.

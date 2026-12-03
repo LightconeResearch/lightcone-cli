@@ -773,15 +773,15 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
 
     The files of the commit that git-annex keeps: results at each of their
     places, declared inputs, the image. With them, the results and inputs
-    the analysis reads at commits it declares in this repository: no
+    the analysis reads at other commits of the project's history: no
     branch's current version, and what a clone needs to make what reads
     them. An analysis that cannot be read is no reason to keep the commit
     offline: what it reads at other commits is then left out, and said.
 
     Returns:
         Each file → its key, and each file → ``result``, ``input`` or
-        ``file``. A file of the commit is named from the top of the
-        repository, one at another commit ``<commit>:<path>``.
+        ``file``. A file of the commit is named from the project root, one
+        at another commit ``<commit>:<path>``.
     """
     files = dataset.annexed(root, report.commit)
     kinds = dict.fromkeys(files, "file")
@@ -804,19 +804,17 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
             f"{unmade} result(s) of the working tree are stale or missing, and are "
             "published as the commit has them — `lc materialize` makes them"
         )
-    prefix = dataset._git(["rev-parse", "--show-prefix"], cwd=root).strip()
     for _, declared in graph.inputs.values():
-        if prefix + declared in kinds:
-            kinds[prefix + declared] = "input"
+        if declared in kinds:
+            kinds[declared] = "input"
     elsewhere = {}
     for task in graph.tasks.values():
-        for path in task.paths:
-            if (name := prefix + plan.declared_path(root, path)) in kinds:
-                kinds[name] = "result"
-        for source in task.result.inputs:
-            at = plan.at_commit(root, task.inputs[source.entry])
-            if at is not None and graph.commits.get(at[0]) is None:
-                elsewhere[f"{at[0]}:{at[1]}"] = "result" if source.result else "input"
+        if (name := plan.declared_path(root, task.path)) in kinds:
+            kinds[name] = "result"
+        for source, file in task.sources:
+            if file.commit is not None:
+                name = f"{file.commit.id}:{file.path}"
+                elsewhere[name] = "result" if source.result else "input"
     for name, key in dataset.keys(root, sorted(elsewhere)).items():
         files[name], kinds[name] = key, elsewhere[name]
     return files, kinds

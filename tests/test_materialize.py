@@ -16,7 +16,7 @@ import json
 import pickle
 import subprocess
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -25,7 +25,7 @@ import pytest
 from astra.api import Bytes
 from conftest import CLUSTER_ID, _Inline, clone_of, locked_version, with_idna
 
-from lightcone.engine import content, dataset, identity, plan
+from lightcone.engine import content, dataset, identity, plan, staging
 from lightcone.engine import materialize as engine
 from lightcone.engine.project import ProjectError, child_env
 from lightcone.engine.worker import TaskOutcome
@@ -65,7 +65,7 @@ def root(analysis: Callable[..., Path]) -> Path:
     return analysis(_SPEC)
 
 
-_FIRST_RECORD = ".astra/records/baseline/first.json"
+_FIRST_RECORD = ".astra/records/baseline/first.txt.json"
 
 
 def _switch_method(root: Path) -> None:
@@ -113,7 +113,7 @@ def test_a_result_and_its_record_land_in_one_commit(root: Path, inline: None) ->
         ["show", "--name-only", "--format=", "HEAD"], cwd=root
     ).split()
     assert sorted(committed) == [
-        ".astra/records/baseline/first.json",
+        ".astra/records/baseline/first.txt.json",
         "results/baseline/first.txt",
     ]
 
@@ -127,7 +127,7 @@ def test_the_bytes_go_to_the_annex_and_the_record_to_git(root: Path, inline: Non
         return dataset._git(["cat-file", "-p", f"HEAD:{rel}"], cwd=root)
 
     assert blob("results/baseline/first.txt").startswith("/annex/objects/")
-    assert blob(".astra/records/baseline/first.json").startswith("{")
+    assert blob(".astra/records/baseline/first.txt.json").startswith("{")
 
 
 def test_a_second_run_does_nothing_and_commits_nothing(root: Path, inline: None) -> None:
@@ -192,7 +192,7 @@ def test_refresh_remakes_what_is_behind_and_commits_it(root: Path, inline: None)
     assert set(report.made) == {"first#baseline", "second#baseline"}
     assert report.behind == {}
     assert _commits(root) == before + 2
-    record = json.loads((root / ".astra/records/baseline/first.json").read_text())
+    record = json.loads((root / ".astra/records/baseline/first.txt.json").read_text())
     assert record["generated_by"]["environment"]["iri"] == identity.environment(root)
 
 
@@ -589,34 +589,8 @@ def test_a_dirty_tree_refuses_and_says_what_to_do_about_each_path(
 
     message = str(raised.value)
     assert "commit these" in message and "notes.md" in message
-    assert "discard these" in message and "results/baseline/stray.txt" in message
-    assert message.index("lc compute down") < message.index("git clean -fd results/")
-    # Nothing git knows of changed there, and `git restore` refuses a
-    # folder it knows no file of.
-    assert "git restore" not in message
-
-
-def test_the_discard_command_undoes_what_an_interrupted_run_left(
-    root: Path, inline: None
-) -> None:
-    """A task removes its record before its recipe runs, so an interrupted
-    one leaves that deletion beside part of its result — all of it lc's
-    to discard, none of it the researcher's to commit."""
-    engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    (root / ".astra/records/baseline/second.json").unlink()
-    (root / "results/baseline/second.txt").unlink()
-    (root / "results/baseline/second.txt").write_text("hal")
-    (root / "results/baseline/second.tmp").write_text("partial\n")
-
-    with pytest.raises(ProjectError) as raised:
-        engine.materialize(root, [], cluster_id=CLUSTER_ID)
-
-    message = str(raised.value)
-    assert "commit these" not in message
-    [command] = [line.strip() for line in message.splitlines() if "git restore" in line]
-    subprocess.run(command, shell=True, cwd=root, check=True, capture_output=True)
-    assert not dataset.status(root)
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).up_to_date
+    assert "results/baseline/stray.txt" in message
+    assert "discard" not in message and "git clean" not in message
 
 
 def test_an_index_lock_that_never_goes_away_refuses_before_anything_runs(
@@ -700,8 +674,9 @@ def test_a_failed_commit_says_whether_remote_tasks_may_still_run(
     monkeypatch.setattr(dataset, "save", fail)
     with pytest.raises(ProjectError, match="git commit failed") as raised:
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    # Only the first output leaves another one outstanding.
-    assert ("did not stop the allocation" in str(raised.value)) == (failing == "first#baseline")
+    # Collection starts only once every remote task has reported.
+    assert "did not stop the allocation" not in str(raised.value)
+    assert "Run files retained" in str(raised.value)
 
 def test_an_input_more_than_one_task_reads_is_hashed_once(
     analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch,
@@ -729,14 +704,14 @@ def test_an_input_more_than_one_task_reads_is_hashed_once(
     _cluster(monkeypatch, _Copied())
     first = engine.materialize(root, [], cluster_id=CLUSTER_ID)
     assert len(first.made) == 2
-    assert hashed.count(root / "data/catalog.fits") == 1
+    assert sum(path.name == "catalog.fits" for path in hashed) == 1
     for name in ("first", "second"):
-        made = json.loads((root / f".astra/records/baseline/{name}.json").read_text())
+        made = json.loads((root / f".astra/records/baseline/{name}.txt.json").read_text())
         [catalog] = [i for i in made["generated_by"]["inputs"] if i["entry"] == "catalog"]
         assert (catalog["content_hash"], catalog["size"]) == real(root / "data/catalog.fits")
     second = engine.materialize(root, [], cluster_id=CLUSTER_ID)
     assert len(second.unchanged) == 2
-    assert hashed.count(root / "data/catalog.fits") == 1
+    assert sum(path.name == "catalog.fits" for path in hashed) == 1
 
 
 def _consuming(path: str) -> str:
@@ -803,7 +778,7 @@ def test_ambient_uv_settings_are_scrubbed_and_reported(
     assert any("UV_NO_BINARY" in w for w in report.warnings)
 
 
-def test_an_edit_while_the_graph_runs_is_reported(
+def test_an_edit_while_the_graph_runs_is_preserved(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The dirty check runs at start of run and records are written
@@ -821,7 +796,8 @@ def test_an_edit_while_the_graph_runs_is_reported(
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert report.ok
-    assert any("notes.md" in w and "in flight" in w for w in report.warnings)
+    assert not report.warnings
+    assert (root / "notes.md").read_text() == "scribbled while the graph ran\n"
 
 
 def test_a_mid_run_stage_is_not_swept_into_lcs_commits(
@@ -843,7 +819,7 @@ def test_a_mid_run_stage_is_not_swept_into_lcs_commits(
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert report.ok
-    assert any("notes.py" in w and "in flight" in w for w in report.warnings)
+    assert not report.warnings
     staged = dataset._git(["diff", "--cached", "--name-only"], cwd=root).split()
     assert staged == ["notes.py"]
     ever_committed = dataset._git(["log", "--name-only", "--format="], cwd=root).split()
@@ -949,8 +925,8 @@ def test_a_rebuild_that_fails_puts_the_previous_result_back(
 def test_an_interrupted_run_retains_what_never_reported(
     root: Path, inline: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A sibling that already saved keeps its commit; the output still in
-    flight may still have a writer, so its partial files are retained."""
+    """What had reported is committed before the run stops; the output
+    still in flight may still have a writer, so its files are retained."""
     engine.materialize(root, [], cluster_id=CLUSTER_ID)
     (root / "astra.yaml").write_text(_SPEC.replace("echo {decisions.method}", "echo changed"))
     dataset.save(root, [root], "edit both recipes")
@@ -965,8 +941,11 @@ def test_an_interrupted_run_retains_what_never_reported(
     with pytest.raises(KeyboardInterrupt):
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
-    assert dataset.status(root)
-    assert (root / "results/baseline/second.txt").read_text() == "changed\n"
+    assert not dataset.status(root)
+    assert (root / "results/baseline/first.txt").read_text() == "changed\n"
+    assert (root / "results/baseline/second.txt").read_text() == "alpha\n"
+    (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
+    assert (retained / "results/baseline/second.txt").read_text() == "changed\n"
 
 
 # ---- where git stores what a run commits ----------------------------------
@@ -1019,7 +998,7 @@ def test_a_record_a_line_would_annex_is_refused(root: Path, inline: None) -> Non
 
     with pytest.raises(ProjectError, match="a record has to stay in git") as raised:
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    assert ".astra/records/baseline/first.json would be annexed" in str(raised.value)
+    assert ".astra/records/baseline/first.txt.json would be annexed" in str(raised.value)
 
 
 def test_a_record_another_filter_takes_is_refused(root: Path, inline: None) -> None:
@@ -1027,7 +1006,7 @@ def test_a_record_another_filter_takes_is_refused(root: Path, inline: None) -> N
 
     with pytest.raises(ProjectError, match="a record has to stay in git") as raised:
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    assert ".astra/records/baseline/first.json would be stored by `filter=lfs`" in str(
+    assert ".astra/records/baseline/first.txt.json would be stored by `filter=lfs`" in str(
         raised.value
     )
 
@@ -1049,7 +1028,7 @@ def test_a_record_an_expression_annexes_is_refused_and_the_tree_left_as_it_was(
     with pytest.raises(ProjectError, match="staged in the annex") as raised:
         engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
 
-    assert ".astra/records/baseline/first.json" in str(raised.value)
+    assert ".astra/records/baseline/first.txt.json" in str(raised.value)
     assert dataset.head(root) == head
     assert (root / _FIRST_RECORD).read_text() == record
     assert (root / "results/baseline/first.txt").read_text() == "alpha\n"
@@ -1166,10 +1145,10 @@ def test_a_file_a_recipe_writes_beside_its_result_is_not_the_results(
 
     assert report.made == ["fit"], (report.failed, report.warnings)
     committed = dataset._git(["show", "--name-only", "--format=", "HEAD"], cwd=root).split()
-    assert sorted(committed) == [".astra/records/fit.json", "results/fit.txt"]
-    assert (root / "results/fit.txt.idx").read_text() == "index\n"
+    assert sorted(committed) == [".astra/records/fit.txt.json", "results/fit.txt"]
+    assert not (root / "results/fit.txt.idx").exists()
     assert any(
-        "results/fit.txt.idx" in w and "left uncommitted" in w for w in report.warnings
+        "results/fit.txt.idx" in w and "discarded undeclared" in w for w in report.warnings
     ), report.warnings
 
 
@@ -1203,7 +1182,7 @@ def test_the_run_record_is_what_datalad_reads(
     assert info["inputs"] == ["results/baseline/first.txt"]
     assert info["outputs"] == [
         "results/baseline/second.txt",
-        ".astra/records/baseline/second.json",
+        ".astra/records/baseline/second.txt.json",
     ]
     assert info["dsid"] == "4b7b5c1e-0000-4000-8000-000000000000"
     assert info["chain"] == [] and info["pwd"] == "."
@@ -1270,7 +1249,7 @@ def test_every_record_of_one_run_names_the_commit_it_started_from(
     engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     commits = {
-        json.loads((root / f".astra/records/baseline/{name}.json").read_text())[
+        json.loads((root / f".astra/records/baseline/{name}.txt.json").read_text())[
             "generated_by"
         ]["commit"]
         for name in ("first", "second")
@@ -1294,31 +1273,31 @@ outputs:
 """
 
 
-def test_a_bytes_free_clone_fetches_the_inputs_a_remade_result_reads(
+def test_an_unfetched_input_whose_key_gives_no_sha256_is_fetched_and_its_result_made_again(
     analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
-    """lc fetches declared inputs rather than telling anyone to — a clone
-    holding only pointers makes what is stale from the bytes the origin
-    had. Without the fetch the worker's hash refuses the pointer file."""
-    root = analysis(_FETCH_SPEC, files={"data/catalog.fits": "stars\n"})
+    """ASTRA compares an input by its content. An MD5E key, DataLad's
+    default, does not give it, so a clone that lacks the catalog cannot
+    tell its result is current: `--check` says why, and a run fetches the
+    catalog and makes the result again from its bytes."""
+    root = analysis(_FETCH_SPEC)
+    dataset._git(["config", "annex.backend", "MD5E"], cwd=root)
+    catalog = root / "data/catalog.fits"
+    catalog.write_text("stars\n")
+    dataset.save(root, [catalog], "add the catalog")
+    key, = dataset.keys(root, ["HEAD:data/catalog.fits"]).values()
+    assert key.startswith("MD5E-")
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
-    spec = clone / "astra.yaml"
-    spec.write_text(
-        spec.read_text().replace(
-            "cat {inputs.catalog} > {output}", "cat {inputs.catalog} > {output} && true"
-        )
-    )
-    dataset.save(clone, [spec], "change the recipe")
-    with pytest.raises(content.ContentNotFetchedError):
-        content.require_fetched(clone / "data" / "catalog.fits")
 
+    assert "no SHA-256" in engine.check(clone, []).planned["copy"]
     report = engine.materialize(clone, [], cluster_id=CLUSTER_ID)
 
     assert report.made == ["copy"], (report.failed, report.warnings)
     content.require_fetched(clone / "data" / "catalog.fits")
     assert (clone / "results/copy.txt").read_text() == "stars\n"
     assert not dataset.status(clone)
+    assert engine.check(clone, []).up_to_date
 
 
 def test_a_bytes_free_clone_fetches_a_result_a_remade_one_reads(
@@ -1408,7 +1387,7 @@ def test_a_result_that_reads_as_a_stand_in_is_not_recorded(
 
     assert report.failed == ["pointer"]
     assert any("Git LFS stand-in" in w for w in report.warnings), report.warnings
-    assert not (root / ".astra/records/pointer.json").exists()
+    assert not (root / ".astra/records/pointer.txt.json").exists()
     assert not dataset.status(root)
 
 
@@ -1545,23 +1524,25 @@ def test_a_clone_fetches_only_results_a_rebuild_might_leave_standing(
     )
     dataset.save(clone, [spec], "the same bytes upstream, another recipe downstream")
 
+    from lightcone.engine import project
+
     fetched: list[str] = []
-    get = dataset.get
+    run = project._run
+    expected = ["data/catalog.txt"] if refresh else ["data/catalog.txt", "results/second.txt"]
 
-    def fetch(directory: Path, paths: Sequence[str]) -> dict[str, str]:
-        fetched.extend(paths)
-        return get(directory, paths)
+    def fetch(argv: list[str], **kwargs: Any) -> Any:
+        if "get" in argv:
+            fetched.extend(kwargs["stdin"].splitlines())
+        return run(argv, **kwargs)
 
-    monkeypatch.setattr(dataset, "get", fetch)
+    monkeypatch.setattr(project, "_run", fetch)
     report = engine.materialize(clone, [], refresh=refresh, cluster_id=CLUSTER_ID)
 
     assert report.ok, report.warnings
     assert (report.made, report.unchanged) == (
         (["first", "second", "third"], []) if refresh else (["first", "third"], ["second"])
     )
-    assert fetched == (
-        ["data/catalog.txt"] if refresh else ["data/catalog.txt", "results/second.txt"]
-    )
+    assert fetched == expected
     assert (clone / "results/third.txt").read_text() == "1\n"
     assert not dataset.status(clone)
 
@@ -1824,6 +1805,73 @@ def test_a_result_its_remote_lost_is_missing_once_a_fetch_finds_out(
     assert states == [("first#baseline", "missing"), ("second#baseline", "ok")]
 
 
+def test_a_run_finds_out_what_a_remote_lost_and_the_next_makes_it_again(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """A run fetches what its recipes read as `lc fetch` does. Fetched any
+    other way, the log would go on naming the remote: `first` would stay
+    ok, and every run would fail on it again."""
+    root = analysis(_TWO)
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    clone = clone_of(root, tmp_path)
+    key = dataset._git(["annex", "lookupkey", _FIRST], cwd=root).strip()
+    stored = root / dataset._git(["annex", "contentlocation", key], cwd=root).strip()
+    stored.parent.chmod(0o755)
+    stored.unlink()  # behind git-annex's back: its log still says root holds it
+
+    report = engine.materialize(clone, ["second"], refresh=True, cluster_id=CLUSTER_ID)
+
+    assert report.failed == ["second#baseline"]
+    assert any(_FIRST in w and dataset.NO_REMOTE in w for w in report.warnings)
+    assert engine.status(clone).results[0].state == "missing"
+    again = engine.materialize(clone, ["second"], refresh=True, cluster_id=CLUSTER_ID)
+    assert again.made == ["first#baseline", "second#baseline"]
+    assert not dataset.status(clone)
+
+
+def test_a_rerun_says_which_file_it_could_not_fetch(
+    analysis: Callable[..., Path],
+    inline: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """What `datalad rerun` invokes prepares its checkout as a run does,
+    and says what that found: without it, all a reader is told is that a
+    file is not there. Nothing ran, so no checkout is kept."""
+    root = analysis(_TWO)
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    clone = clone_of(root, tmp_path)
+    key = dataset._git(["annex", "lookupkey", _FIRST], cwd=root).strip()
+    stored = root / dataset._git(["annex", "contentlocation", key], cwd=root).strip()
+    stored.parent.chmod(0o755)
+    stored.unlink()
+    monkeypatch.chdir(clone)
+
+    assert engine.worker.main(["second#baseline"]) == 2
+    err = capsys.readouterr().err
+    assert f"warning: {_FIRST}: could not be fetched" in err
+    assert "`first#baseline`, which `second#baseline` reads, cannot be read" in err
+    assert not [path for path in (clone / staging.RUNS).iterdir() if path.is_dir()]
+
+
+def test_a_result_made_with_the_bytes_of_one_not_fetched_leaves_the_tree_clean(
+    root: Path, inline: None, tmp_path: Path
+) -> None:
+    """`second` is `first`'s bytes. Committing `first` in a clone that has
+    neither brings them in, and git-annex gives them to `second`'s
+    stand-in while git holds the index: git itself then calls `second`
+    modified, until asked otherwise."""
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    clone = clone_of(root, tmp_path)
+
+    report = engine.materialize(clone, ["first"], refresh=True, cluster_id=CLUSTER_ID)
+
+    assert report.made == ["first#baseline"]
+    assert (clone / "results/baseline/second.txt").read_text() == "alpha\n"
+    assert dataset._git(["status", "--porcelain"], cwd=clone) == ""
+
+
 def test_a_remote_that_cannot_be_reached_is_left_as_the_log_has_it(
     root: Path, inline: None, tmp_path: Path
 ) -> None:
@@ -1878,13 +1926,14 @@ def test_a_drifted_environment_is_made_to_match_before_anything_runs(
     report = engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
 
     assert report.ok
-    assert project_mod._env_is_current(root)
+    assert not project_mod._env_is_current(root)  # the researcher's environment is untouched
+    assert any((root / ".lightcone/envs").iterdir())
 
 
 def test_the_recorded_command_reproduces_the_result(
     root: Path,
     inline: None,
-    engine_dist: tuple[str, Path],
+    engine_dist: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The claim the record makes, run literally. `datalad rerun` removes
@@ -1892,11 +1941,12 @@ def test_the_recorded_command_reproduces_the_result(
     back — so the record is written again inside the same commit, by the
     pinned engine resolved into an ephemeral environment."""
     pytest.importorskip("datalad")
-    version, dist = engine_dist
     # The requirement seam, not `lc_version`: a git pin can only ever
     # build committed code, so the suite pins the wheel built from the
     # working tree — the code actually under test.
-    monkeypatch.setattr(engine, "_engine_requirement", lambda: f"lightcone-cli=={version}")
+    monkeypatch.setattr(
+        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+    )
     engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
     original = json.loads((root / _FIRST_RECORD).read_text())
     made_at = dataset.head(root)
@@ -1906,7 +1956,7 @@ def test_the_recorded_command_reproduces_the_result(
         cwd=root,
         capture_output=True,
         text=True,
-        env={**child_env(), "UV_FIND_LINKS": str(dist)},
+        env=child_env(),
     )
 
     assert proc.returncode == 0, proc.stderr
@@ -1940,7 +1990,7 @@ def test_the_recorded_command_holds_on_a_fresh_clone(
     analysis: Callable[..., Path],
     inline: None,
     tmp_path: Path,
-    engine_dist: tuple[str, Path],
+    engine_dist: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A clone checks out the lock but never `.venv`, and `uv run --no-sync`
@@ -1950,11 +2000,12 @@ def test_the_recorded_command_holds_on_a_fresh_clone(
     sync; this is the test that does. The recipe imports what the lock
     pins and writes its version, which no empty environment holds."""
     pytest.importorskip("datalad")
-    version, dist = engine_dist
-    monkeypatch.setattr(engine, "_engine_requirement", lambda: f"lightcone-cli=={version}")
+    monkeypatch.setattr(
+        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+    )
     root = with_idna(analysis(_IMPORTS))
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    original = json.loads((root / ".astra/records/version.json").read_text())
+    original = json.loads((root / ".astra/records/version.txt.json").read_text())
 
     clone = clone_of(root, tmp_path)
     assert not (clone / ".venv").exists()
@@ -1964,11 +2015,11 @@ def test_the_recorded_command_holds_on_a_fresh_clone(
         cwd=clone,
         capture_output=True,
         text=True,
-        env={**child_env(), "UV_FIND_LINKS": str(dist)},
+        env=child_env(),
     )
 
     assert proc.returncode == 0, proc.stderr
-    rerun = json.loads((clone / ".astra/records/version.json").read_text())
+    rerun = json.loads((clone / ".astra/records/version.txt.json").read_text())
     assert rerun["content_hash"] == original["content_hash"]
     made = (clone / "results/version.txt").read_text().strip()
     assert made == locked_version(clone, "idna")
@@ -2009,7 +2060,7 @@ def test_resource_refusal_precedes_preparation_and_all_recipes(
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("preparation began before all resource requests were validated")
 
-    monkeypatch.setattr(engine, "_fetch_inputs", unexpected)
+    monkeypatch.setattr(staging, "fill", unexpected)
     monkeypatch.setattr(engine.container, "runtime_for_run", unexpected)
     with pytest.raises(ProjectError, match="second#baseline:.*no worker"):
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
@@ -2036,7 +2087,7 @@ def test_execution_only_resources_do_not_block_read_only_commands(
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("preparation began before execution requirements were validated")
 
-    monkeypatch.setattr(engine, "_fetch_inputs", unexpected)
+    monkeypatch.setattr(staging, "fill", unexpected)
     with pytest.raises(ProjectError, match="second#baseline"):
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
     assert not dataset.status(root)
@@ -2074,7 +2125,7 @@ def test_empty_cluster_refuses_before_project_preparation(
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("preparation began without an available worker")
 
-    monkeypatch.setattr(engine, "_fetch_inputs", unexpected)
+    monkeypatch.setattr(staging, "fill", unexpected)
     with pytest.raises(ProjectError, match="no workers"):
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
     assert not dataset.status(root)
@@ -2178,6 +2229,28 @@ def test_a_real_cluster_still_fits_through_the_seam(root: Path, cluster_id: str)
 
     assert report.made == ["first#baseline", "second#baseline"]
     assert not dataset.status(root)
+
+
+def test_a_task_the_cluster_has_no_outcome_for_does_not_end_the_wait(cluster_id: str) -> None:
+    """Dask hands back one future that errored, and goes on with the rest:
+    their outcomes are given first, and the failure raised after them."""
+    import time
+
+    def task(name: str, *, output: Any) -> TaskOutcome:
+        if name == "lost":
+            raise RuntimeError("its worker went")
+        time.sleep(0.3)
+        return TaskOutcome(name, "ok")
+
+    reported = []
+    with engine.cluster_for_run(CLUSTER_ID) as scheduler:
+        handles = [scheduler.submit(task, name, key=name, resources={})
+                   for name in ("lost", "kept")]
+        with pytest.raises(ProjectError, match="cluster execution failed: its worker went"):
+            for outcome in scheduler.completed(handles):
+                reported.append(outcome.id)
+
+    assert reported == ["kept"]
 
 
 def test_a_processes_cluster_fits_through_the_seam(
