@@ -234,7 +234,11 @@ def _render(root: Path, declared: Declaration) -> str:
         # be world-readable — and a chmod layer of its own would
         # copy-on-write every byte it touches, doubling the interpreter
         # in every archive.
-        f"RUN UV_PYTHON_INSTALL_DIR={PYTHON_INSTALL_DIR} uv python install "
+        # The install names its own download policy: a base image may
+        # already set `UV_PYTHON_DOWNLOADS=never` (sp_validation's CI image
+        # does), which this one line must override.
+        f"RUN UV_PYTHON_DOWNLOADS=automatic UV_PYTHON_INSTALL_DIR={PYTHON_INSTALL_DIR} "
+        "uv python install "
         + version
         + " && chmod -R a+rX /opt",
     ]
