@@ -768,15 +768,25 @@ def child_env() -> dict[str, str]:
     sync installs without moving ``env_version``, which is the identity
     hole the scrub closes.
 
+    Minus ``BASH_ENV`` too: a non-interactive bash sources the file it
+    names before its ``-c`` string, and a site with environment-modules
+    exports one from its login init, so that host code would run before
+    every recipe, undeclared, free to rewrite ``PATH`` or
+    ``LD_LIBRARY_PATH``.
+
     ``GIT_TERMINAL_PROMPT`` is off for every tool: nothing lc runs waits
     on anyone, so a credential git lacks is its refusal, never a prompt.
 
     Returns:
-        The current environment without ``VIRTUAL_ENV`` or scrubbed
-        ``UV_*``, and with git's prompts off.
+        The current environment without ``VIRTUAL_ENV``, ``BASH_ENV`` or
+        scrubbed ``UV_*``, and with git's prompts off.
     """
     return {
-        **{k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV" and not _uv_scrubbed(k)},
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("VIRTUAL_ENV", "BASH_ENV") and not _uv_scrubbed(k)
+        },
         "GIT_TERMINAL_PROMPT": "0",
     }
 
