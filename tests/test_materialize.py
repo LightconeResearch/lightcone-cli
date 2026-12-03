@@ -1273,12 +1273,13 @@ outputs:
 """
 
 
-def test_a_bytes_free_clone_fetches_the_inputs_a_remade_result_reads(
+def test_an_unfetched_input_whose_key_gives_no_sha256_is_fetched_and_its_result_made_again(
     analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
-    """An unfetched input can be compared through git even with an MD5E key.
-    A current result needs no transfer. Changing its recipe fetches the
-    catalog, and the worker reads the original bytes."""
+    """ASTRA compares an input by its content. An MD5E key, DataLad's
+    default, does not give it, so a clone that lacks the catalog cannot
+    tell its result is current: `--check` says why, and a run fetches the
+    catalog and makes the result again from its bytes."""
     root = analysis(_FETCH_SPEC)
     dataset._git(["config", "annex.backend", "MD5E"], cwd=root)
     catalog = root / "data/catalog.fits"
@@ -1288,23 +1289,15 @@ def test_a_bytes_free_clone_fetches_the_inputs_a_remade_result_reads(
     assert key.startswith("MD5E-")
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
-    assert engine.check(clone, []).up_to_date
-    spec = clone / "astra.yaml"
-    spec.write_text(
-        spec.read_text().replace(
-            "cat {inputs.catalog} > {output}", "cat {inputs.catalog} > {output} && true"
-        )
-    )
-    dataset.save(clone, [spec], "change the recipe")
-    with pytest.raises(content.ContentNotFetchedError):
-        content.require_fetched(clone / "data" / "catalog.fits")
 
+    assert "no SHA-256" in engine.check(clone, []).planned["copy"]
     report = engine.materialize(clone, [], cluster_id=CLUSTER_ID)
 
     assert report.made == ["copy"], (report.failed, report.warnings)
     content.require_fetched(clone / "data" / "catalog.fits")
     assert (clone / "results/copy.txt").read_text() == "stars\n"
     assert not dataset.status(clone)
+    assert engine.check(clone, []).up_to_date
 
 
 def test_a_bytes_free_clone_fetches_a_result_a_remade_one_reads(

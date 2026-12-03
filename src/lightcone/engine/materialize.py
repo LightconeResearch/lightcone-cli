@@ -896,7 +896,7 @@ def cluster_for_run(cluster_id: str) -> Iterator[Scheduler]:
 
 #: The command that fetches content another tool keeps, by the name ASTRA's
 #: checker gives the tool.
-_FETCHED_BY = {"Git LFS": "git lfs pull", "DVC": "dvc pull"}
+_FETCHED_BY = {"Git LFS": "git lfs pull"}
 
 
 def _to_fetch(

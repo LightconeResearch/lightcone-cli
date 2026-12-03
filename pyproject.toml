@@ -25,7 +25,7 @@ classifiers = [
 
 # Pin the runner API and matching specification for wheel installs and DataLad reruns.
 dependencies = [
-    "astra-tools @ git+https://github.com/astra-project/astra-tools@a987d8b24c4215f1a4dec05c0873019d6302ff8b",
+    "astra-tools==0.3.0rc5",
     "astra-spec==0.1.0rc3",
     "click>=8.0",
     "rich>=13.0",
@@ -73,9 +73,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.version]
 source = "vcs"
-
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lightcone"]
