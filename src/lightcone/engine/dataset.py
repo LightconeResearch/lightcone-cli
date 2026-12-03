@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -356,6 +357,14 @@ def save(
     `git add` and whose tools very much do open files for update, so it is
     passed per-add and never written to the repository's config.
 
+    A command of the researcher's does write a result in place, in the
+    project or in a probe, which shows it the same file. So what *annexed*
+    names is left read-only once committed: writing it in place is
+    refused, and removing it to write it again leaves the object as it
+    was. The file and its object are one, so this is the mode git-annex
+    gives any object it keeps. Nothing lc runs makes it writable again;
+    of git-annex's own commands a ``fsck`` of the clone does (measured).
+
     ``annex.dotfiles`` is set for the same reason ``annex.thin`` is:
     without it, git-annex routes any file under a dot-directory to git
     *regardless* of what ``annex.largefiles`` says — so the image archive
@@ -458,6 +467,8 @@ def save(
     if committed.returncode != 0:
         _git(["reset", "-q", "--", *relative], cwd=directory)
         raise project.ProjectError(f"git could not commit the result: {committed.stderr.strip()}")
+    for kept in (directory / name for name in to_annex):
+        kept.chmod(stat.S_IMODE(kept.stat().st_mode) & ~0o222)
     _git(
         ["annex", "sync", "-q", "--only-annex", "--no-pull", "--no-push", "--no-content",
          "--no-commit"],
@@ -851,21 +862,24 @@ def confirm(directory: Path, remote: str, declared: dict[str, str]) -> None:
     _git(["annex", "verifyremote", remote, "--safe", code[1]], cwd=directory)
 
 
-def annexed(directory: Path, commit: str) -> dict[str, str]:
-    """List the files of *commit* that git-annex keeps the bytes of.
+def annexed(directory: Path, commit: str | None = None) -> dict[str, str]:
+    """List the files git-annex keeps the bytes of.
 
-    Asked of the commit, not of the working tree: what is published is
-    what the commit names, whatever has been edited since.
+    Those of *commit*, whatever has been edited since: what is published
+    is what the commit names. With none, those of the working tree, as
+    its index has them, which a repository with no commit yet answers
+    too (measured).
 
     Args:
         directory: The repository root.
-        commit: The commit.
+        commit: The commit, or None for the working tree.
 
     Returns:
         Each such file, from the top of the repository → the key
         git-annex keeps its bytes under.
     """
-    listed = _git(["annex", "find", f"--branch={commit}", "--anything", "--json"], cwd=directory)
+    where = [f"--branch={commit}"] if commit else []
+    listed = _git(["annex", "find", *where, "--anything", "--json"], cwd=directory)
     return {
         entry["file"]: entry["key"]
         for entry in map(json.loads, filter(None, listed.splitlines()))
@@ -1288,12 +1302,42 @@ def plain_env(ambient: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+def beside(directory: Path) -> list[Path]:
+    """Name the repositories on this machine that this clone has as remotes.
+
+    A store in a directory of a cluster's filesystem is one, and so is
+    another clone on the same disk. What one holds can be read where it
+    is (:func:`locations`, asked there), with nothing transferred. Only a
+    remote git-annex has an id for counts: asked in a repository it was
+    never set up in, it refuses (measured). A remote at an address, ssh
+    or https, is no folder here, and a special remote has no address in a
+    clone's configuration at all.
+
+    Args:
+        directory: The repository root.
+
+    Returns:
+        Each such repository's folder, resolved, in the order of its
+        remote's name.
+    """
+    here = _configured(directory)
+    return [
+        (directory / url).resolve()
+        for name in sorted(_remotes(directory).values())
+        if (url := here[name].get("url", "").removeprefix("file://"))
+        and (directory / url).is_dir()
+    ]
+
+
 def locations(directory: Path, keys: Sequence[str]) -> dict[str, Path]:
     """Ask git-annex for the local filename of each exact content key.
 
+    Asked in a repository this clone only reads, it answers the same and
+    writes nothing there (measured, in one it may not write to).
+
     Args:
         directory: The repository owning the object store.
-        keys: Keys obtained from the pinned commit, deduplicated by the caller.
+        keys: Keys, deduplicated by the caller.
 
     Returns:
         Existing content files by key. Absent objects have no local filename.

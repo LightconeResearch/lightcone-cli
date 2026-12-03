@@ -288,7 +288,9 @@ def runtime_name(root: Path) -> str:
     return name
 
 
-def backend(runtime: Runtime, *, workdir: Path) -> sandbox.Backend:
+def backend(
+    runtime: Runtime, *, workdir: Path, over: tuple[tuple[Path, Path], ...] = ()
+) -> sandbox.Backend:
     """Pick the exec boundary for a resolved runtime.
 
     The only *mode* branch above the sandbox seam, mirroring
@@ -301,6 +303,9 @@ def backend(runtime: Runtime, *, workdir: Path) -> sandbox.Backend:
         workdir: The folder the command runs in. A host mechanism runs it
             where the process is; a container is told, since the runtime
             decides where its command starts.
+        over: Files to show at other places, as ``OCIBackend.over``
+            takes them. Only a container can, so only a containerized
+            runtime is given any.
 
     Returns:
         The backend the exec goes through.
@@ -319,6 +324,7 @@ def backend(runtime: Runtime, *, workdir: Path) -> sandbox.Backend:
         image_id=runtime.store_id,
         workdir=workdir,
         user_flags=(*uid_flags(runtime.runtime), *pull),
+        over=over,
     )
 
 

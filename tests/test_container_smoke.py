@@ -22,6 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from conftest import clone_of
 
 from lightcone.engine import container, content, dataset, identity, image
 from lightcone.engine import materialize as engine
@@ -224,6 +225,21 @@ def test_the_probe_and_its_boundary(runtime: str, cproject: Path, cluster_id: st
         cluster_id=cluster_id,
     )
     assert loopback.returncode == 0
+
+    # A file the project holds only a stand-in for is shown its bytes where
+    # another repository of this machine keeps them: mounted over it, with
+    # nothing fetched. The same read on the host is the stand-in's.
+    beside = clone_of(cproject, cproject.parent)
+    dataset._git(["annex", "get", "-q", "data/catalog.fits"], cwd=beside)
+    dataset._git(["remote", "add", "beside", str(beside)], cwd=cproject)
+    dataset._git(["annex", "drop", "-q", "--force", "data/catalog.fits"], cwd=cproject)
+    assert content.standin(cproject / "data/catalog.fits") == "git-annex"
+    shown = engine_run.probe(
+        cproject, ["bash", "-c", "test \"$(cat data/catalog.fits)\" = stars"],
+        cluster_id=cluster_id,
+    )
+    assert shown.returncode == 0, shown.notes
+    assert content.standin(cproject / "data/catalog.fits") == "git-annex"
 
 
 # ---- lc materialize ---------------------------------------------------------

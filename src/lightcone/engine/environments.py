@@ -5,8 +5,9 @@ uv finishes do we atomically publish a symlink under the identity. Readers
 resolve it once, check with uv, and never sync a published directory. Two
 builders may finish independently; neither sees the other's partial build.
 
-Editable projects get a private environment in their pinned checkout, so
-imports never reach another run's code. Old environments are retained:
+Editable projects get a private environment in the tree they run in, a
+run's pinned checkout or a probe's view, so imports never reach another
+run's code. Old environments are retained:
 a time-based sweep cannot prove a remote worker has finished using one.
 """
 

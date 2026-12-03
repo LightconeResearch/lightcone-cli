@@ -57,7 +57,7 @@ def test_pinned_annex_key_is_a_symlink_even_after_the_working_file_changes(root:
         tree.close()
 
 
-def test_probe_never_fetches_but_recipe_fetches_one_exact_key(
+def test_a_recipe_fetches_one_exact_key(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clone = clone_of(root, tmp_path)
@@ -71,9 +71,6 @@ def test_probe_never_fetches_but_recipe_fetches_one_exact_key(
 
     monkeypatch.setattr(project, "_run", capture)
     try:
-        staging.probe_files(tree)
-        assert not (tree.root / "data/catalog.txt").exists()
-        assert not any("get" in argv for argv, _ in calls)
         warnings = staging.fill(tree, ["data/catalog.txt", "data/catalog.txt"])
         assert not warnings
         linked = tree.root / "data/catalog.txt"
@@ -85,7 +82,9 @@ def test_probe_never_fetches_but_recipe_fetches_one_exact_key(
         tree.close()
 
 
-def test_probe_keeps_fetched_lfs_inputs_available(analysis: Callable[..., Path]) -> None:
+def test_a_recipe_reads_a_fetched_git_lfs_input_and_never_its_pointer(
+    analysis: Callable[..., Path],
+) -> None:
     import hashlib
     import shlex
 
@@ -109,10 +108,9 @@ def test_probe_keeps_fetched_lfs_inputs_available(analysis: Callable[..., Path])
     tree = staging.take(root, dataset.head(root))
     try:
         assert (tree.root / "data/catalog.txt").read_text() == pointer
-        paths = staging.probe_files(tree)
+        staging.fill(tree, ["data/catalog.txt"])
         linked = tree.root / "data/catalog.txt"
         assert linked.is_symlink() and linked.read_text() == payload
-        assert source in paths
     finally:
         tree.close()
 
@@ -271,7 +269,7 @@ def test_oci_mounts_the_exact_link_target_and_shared_environment_only(root: Path
         tree.close()
 
 
-def test_cli_probe_and_materialize_use_staging_on_a_real_cluster(
+def test_cli_materialize_uses_staging_on_a_real_cluster(
     root: Path, cluster_id: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from click.testing import CliRunner
@@ -279,35 +277,11 @@ def test_cli_probe_and_materialize_use_staging_on_a_real_cluster(
     from lightcone.cli.commands import main
 
     monkeypatch.chdir(root)
-    runner = CliRunner()
-    probe = runner.invoke(main, ["run", cluster_id, "--", "bash", "-c",
-                                 "test -L data/catalog.txt && cat data/catalog.txt && pwd"])
-    assert probe.exit_code == 0, probe.output
-    assert "original" in probe.output and staging.RUNS in probe.output
-    assert not dataset.status(root)
-    result = runner.invoke(main, ["materialize", cluster_id, "--json"])
+    result = CliRunner().invoke(main, ["materialize", cluster_id, "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["made"] == ["first", "second"]
     assert not dataset.status(root)
     assert not [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
-
-
-def test_probe_sees_edits_and_collects_regular_outputs_even_on_failure(
-    root: Path, cluster_id: str, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from click.testing import CliRunner
-
-    from lightcone.cli.commands import main
-
-    (root / "code.py").write_text("under development\n")
-    monkeypatch.chdir(root)
-    result = CliRunner().invoke(main, [
-        "run", cluster_id, "--", "bash", "-c",
-        "cat code.py > results/probe.txt; exit 7",
-    ])
-    assert result.exit_code == 7, result.output
-    assert (root / "results/probe.txt").read_text() == "under development\n"
-    assert (root / "code.py").read_text() == "under development\n"
 
 
 def test_a_resubmitted_task_reuses_its_completed_attempt(

@@ -181,6 +181,32 @@ def test_a_saved_result_is_hard_linked_to_its_annex_object(repo: Path) -> None:
     assert result.stat().st_nlink == 2
 
 
+def test_a_committed_result_is_read_only_and_made_again_once_removed(repo: Path) -> None:
+    """The result and its object are one file, so writing the result in
+    place would rewrite the bytes its commit names. Read-only, that is
+    refused, where removing it and writing it again leaves the object as
+    it was. A record stays in git, and writable."""
+    result = repo / "results" / "fit.csv"
+    record = repo / ".astra" / "records" / "fit.csv.json"
+    record.parent.mkdir(parents=True)
+    result.write_text("a,b\n1,2\n")
+    record.write_text("{}\n")
+
+    dataset.save(repo, [result, record], "materialize fit", annexed=[result], in_git=[record])
+
+    kept = _content_object(repo, result)
+    assert result.stat().st_ino == kept.stat().st_ino
+    assert not dataset.status(repo)
+    with pytest.raises(PermissionError):
+        result.write_text("clobbered\n")
+    record.write_text('{"edited": true}\n')
+    result.unlink()
+    result.write_text("made again\n")
+    assert kept.read_text() == "a,b\n1,2\n"
+    assert dataset.status(repo) == [(" M", ".astra/records/fit.csv.json"),
+                                    (" M", "results/fit.csv")]
+
+
 def test_a_researchers_own_add_is_left_as_a_copy(repo: Path) -> None:
     """Thin is set for lc's add alone, never in the repository's config —
     a declared input is added by the researcher, whose tools do open files
@@ -991,6 +1017,35 @@ def test_the_store_is_known_by_its_declaration_before_it_is_ever_reached(
     # git-annex has yet to look in the store, and has noted nothing of it.
     assert not dataset._git_ok(["config", f"remote.{name}.annex-uuid"], cwd=repo)
     assert dataset._remotes(repo)[its_id] == name
+
+
+def test_a_repository_beside_the_clone_is_a_remote_that_is_a_folder_here(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A store in a directory, by its declaration alone, and another clone
+    on the same disk. Not a remote at an address, nor one git-annex has no
+    id for, which it refuses to be asked in: a plain git repository."""
+    _store_in(tmp_path / "store")
+    dataset._git(
+        ["annex", "initremote", dataset.STORE, "type=git", f"location={tmp_path / 'store'}",
+         "autoenable=true"],
+        cwd=repo,
+    )  # fmt: skip
+    dataset._git(["init", "-q", "--bare", str(tmp_path / "plain")], cwd=tmp_path)
+    for name, url in (("plain", str(tmp_path / "plain")),
+                      ("origin", "https://github.com/a-lab/thermal-shift.git"),
+                      ("cluster", "login.example.org:/scratch/store")):
+        dataset._git(["remote", "add", name, url], cwd=repo)
+    assert dataset.beside(repo) == [tmp_path / "store"]
+
+    (repo / "data" / "catalog.fits").write_bytes(b"\x00" * 64)
+    dataset.save(repo, [repo / "data"], "input data")
+    key = dataset.annexed(repo)["data/catalog.fits"]
+    assert dataset.annexed(repo) == dataset.annexed(repo, dataset.head(repo))
+    assert dataset.locations(tmp_path / "store", [key]) == {}
+    dataset._git(["annex", "copy", "-q", "--to", dataset.STORE, "data/catalog.fits"], cwd=repo)
+    (there,) = dataset.locations(tmp_path / "store", [key]).values()
+    assert there.is_relative_to(tmp_path / "store") and there.read_bytes() == b"\x00" * 64
 
 
 def test_a_declared_store_is_enabled_only_where_one_waits(

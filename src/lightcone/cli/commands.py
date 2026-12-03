@@ -231,10 +231,12 @@ def run(cluster_id: str, command: tuple[str, ...]) -> None:
     """Run COMMAND on CLUSTER in the project's sandboxed environment.
 
     Use `lc run CLUSTER -- COMMAND...` with a cluster name or ID; the allocation
-    remains available after the command finishes. The probe uses a private
-    checkout with local edits readable. It downloads no input data. New or
-    replaced regular files in results/ return to the project when it finishes;
-    deletions stay in the private checkout.
+    remains available after the command finishes. The command sees the project
+    as it stands, uncommitted edits included, and needs no commit. It downloads
+    no data: a file whose bytes this clone lacks is read where a repository on
+    this machine holds them. Files the command makes in results/ return to the
+    project when it finishes, and one it removes there stays in the project. A
+    committed result is read-only: remove it to write it again.
     """
     from lightcone.engine import run as engine_run
     from lightcone.engine.project import declared_project

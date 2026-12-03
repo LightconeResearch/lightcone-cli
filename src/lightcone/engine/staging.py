@@ -34,7 +34,7 @@ import hashlib
 import os
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -86,6 +86,28 @@ class Stage:
                      cwd=self.project)
 
 
+def fresh(root: Path) -> Path:
+    """Name a folder of its own for one execution, under :data:`RUNS`.
+
+    Args:
+        root: The researcher's project root.
+
+    Returns:
+        A path nothing is at yet, for the caller to make.
+
+    Raises:
+        ProjectError: If git does not ignore :data:`RUNS`: what an execution
+            puts there would count as the researcher's changes.
+    """
+    if dataset.ignore_rule(root, RUNS + "/") is None:
+        raise ProjectError(".lightcone/runs/ must be ignored before execution; run `lc init`")
+    base = root / RUNS
+    base.mkdir(parents=True, exist_ok=True)
+    # Stop uv's config discovery before it reaches the researcher's live tree.
+    (base / "uv.toml").touch()
+    return base / uuid4().hex
+
+
 def take(root: Path, commit: str) -> Stage:
     """Make one detached checkout of the project's repository.
 
@@ -96,13 +118,7 @@ def take(root: Path, commit: str) -> Stage:
     Returns:
         The private checkout. The caller owns its lifetime.
     """
-    if dataset.ignore_rule(root, RUNS + "/") is None:
-        raise ProjectError(".lightcone/runs/ must be ignored before execution; run `lc init`")
-    base = root / RUNS
-    base.mkdir(parents=True, exist_ok=True)
-    # Stop uv's config discovery before it reaches the researcher's live tree.
-    (base / "uv.toml").touch()
-    tree = base / uuid4().hex
+    tree = fresh(root)
     branch = dataset._git(["rev-parse", "--symbolic-full-name", "HEAD"], cwd=root).strip()
     dataset._git(
         [*dataset.PLAIN, "worktree", "add", "-q", "--detach", "--lock", str(tree), commit],
@@ -111,14 +127,13 @@ def take(root: Path, commit: str) -> Stage:
     return Stage(root, tree, commit, branch)
 
 
-def fill(stage: Stage, paths: Sequence[str], *, probe: bool = False) -> list[str]:
+def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
     """Expose selected content using pinned annex keys and read-only symlink targets.
 
     Args:
         stage: The run's checkout.
-        paths: Declared files to make readable, from the project root.
-        probe: Expose every annexed file whose content is here, and fetch
-            nothing; otherwise absent objects of *paths* are fetched.
+        paths: Declared files to make readable, from the project root. Those
+            whose objects this clone lacks are fetched.
 
     Returns:
         Fetch failures, for the driver to report while independent tasks run.
@@ -126,9 +141,9 @@ def fill(stage: Stage, paths: Sequence[str], *, probe: bool = False) -> list[str
     annexed = (
         dataset.annexed(stage.project, stage.commit) if dataset.is_annexed(stage.project) else {}
     )
-    wanted = set(paths) | (annexed.keys() if probe else set())
+    wanted = set(paths)
     locations, warnings = _objects(
-        stage.project, {path: annexed[path] for path in wanted & annexed.keys()}, fetch=not probe
+        stage.project, {path: annexed[path] for path in wanted & annexed.keys()}
     )
     for path, key in annexed.items():
         here = stage.root / path
@@ -190,7 +205,7 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
     )
     annexed = {path: key for path in paths if (key := named.get(f"{commit}:{path}"))}
     locations, warnings = _objects(
-        stage.project, {f"{commit}:{path}": key for path, key in annexed.items()}, fetch=True
+        stage.project, {f"{commit}:{path}": key for path, key in annexed.items()}
     )
     for path, key in annexed.items():
         if key in locations:
@@ -208,15 +223,12 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
     return warnings
 
 
-def _objects(
-    root: Path, wanted: Mapping[str, str], *, fetch: bool
-) -> tuple[dict[str, Path], list[str]]:
+def _objects(root: Path, wanted: Mapping[str, str]) -> tuple[dict[str, Path], list[str]]:
     """Find the object of each file in the project's annex, fetching what is absent.
 
     Args:
         root: The researcher's project.
         wanted: Each file, as a failure names it → its key.
-        fetch: Fetch absent objects; a probe fetches nothing.
 
     Returns:
         Each key's object file, and a failure for each file not fetched.
@@ -224,7 +236,7 @@ def _objects(
     keys = sorted(set(wanted.values()))
     locations = dataset.locations(root, keys)
     warnings = []
-    if fetch and (absent := [key for key in keys if key not in locations]):
+    if absent := [key for key in keys if key not in locations]:
         # Let get ask its configured remotes even if a log is out of date.
         got = project._run(
             ["git", *dataset.reaching(root), "annex", "get", "--json", "--batch-keys"],
@@ -344,37 +356,3 @@ def collect(task: plan.Task, destination: plan.Task) -> Iterator[None]:
                 target.replace(source)
         dataset.restore(destination.root, destination.pathspecs)
         raise
-
-
-def probe_files(stage: Stage) -> list[Path]:
-    """Expose local files and uncommitted work for a development probe, without downloads.
-
-    Args:
-        stage: The pinned base checkout.
-
-    Returns:
-        Exact file targets the probe needs granted outside the checkout.
-    """
-    # Keep locally fetched inputs of other tools available too. A probe must
-    # still work while its analysis is missing or being repaired.
-    from astra import api
-
-    inputs: list[str] = []
-    with suppress(ProjectError):
-        with plan.asking_astra(stage.project):
-            analysis = api.resolve(stage.project, offline=True)
-        inputs = [declared.path for each in analysis.analyses if each.commit is None
-                  for declared in each.inputs]
-    fill(stage, inputs, probe=True)
-    # Probes intentionally see edits. Links avoid copying large uncommitted data;
-    # their targets are readable, never writable, under the normal boundary.
-    for _, name in dataset.status(stage.project, untracked_files=True):
-        source, target = stage.project / name, stage.root / name
-        if target.is_file() or target.is_symlink():
-            target.unlink()
-        if source.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.symlink_to(source.resolve())
-    (stage.root / "results").mkdir(exist_ok=True)
-    return [path.resolve() for path in stage.root.rglob("*")
-            if path.is_symlink() and path.is_file()]
