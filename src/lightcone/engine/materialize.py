@@ -4,10 +4,12 @@ The driver refuses uncommitted inputs, prepares one tree and complete uv
 environment, then submits the graph. Workers execute and record without git.
 Finished payloads remain in the run tree, readable by downstream tasks.
 
-Once every task reports, the driver collects successes and commits each
-result with its record, in graph order. Failures never touch the researcher's
-tree. Interruption keeps the checkout because a remote subprocess may still
-be writing; collection conflicts keep it because it holds uncollected work.
+Once it stops waiting for tasks, the driver collects successes and commits
+each result with its record, in graph order: every task has reported, or
+the wait was cut short, and what did report is collected before the run
+ends. Failures never touch the researcher's tree. Interruption keeps the
+checkout because a remote subprocess may still be writing; collection
+conflicts keep it because it holds uncollected work.
 """
 
 from __future__ import annotations
@@ -27,7 +29,6 @@ from lightcone.engine import (
     container,
     content,
     dataset,
-    environments,
     identity,
     plan,
     project,
@@ -536,6 +537,7 @@ def materialize(
     if warning := project.uv_scrub_warning():
         report.warnings.append(warning)
     dataset.require_free_index(root)
+    staging.require_no_collector(root)
     # The graph — and with it the spec validation and the lock scan —
     # before the image: a refusal here must not cost a minutes-long
     # build, and must not leave an archive commit behind a run that
@@ -559,7 +561,7 @@ def materialize(
     # fetch: one that may run only because something it reads may is
     # left alone when that comes out as recorded, and its readers then
     # read its bytes.
-    read, wanted, trees = _to_fetch(
+    files, wanted = _to_fetch(
         graph,
         running,
         {found.task.id for found in classified if found.certain()},
@@ -582,12 +584,9 @@ def materialize(
         with staging.take(root, commit) as stage:
             prepared = replace(graph, tasks={key: task.at(stage.root)
                                              for key, task in graph.tasks.items()})
-            report.warnings.extend(staging.fill(stage, read))
+            runtime, warnings = staging.prepare(stage, runtime, environment, files)
+            report.warnings.extend(warnings)
             unreadable = _not_as_recorded(stage.root, prepared, wanted)
-            for pinned, paths in trees.items():
-                report.warnings.extend(staging.give(stage, pinned, paths))
-            runtime, warnings = environments.prepare(root, runtime.at(stage.root), environment)
-            report.warnings.extend(f"uv: {w}" for w in warnings)
             # A declared input more than one task reads is hashed here, once:
             # each task would otherwise read all of it to name it in its
             # record, and a multiverse reads one catalog in every universe.
@@ -657,40 +656,64 @@ def materialize(
                     resources=requirements[task.id],
                 )
                 handles.append(pending[task.id])
-            outcomes = {outcome.id: outcome for outcome in scheduler.completed(handles)}
+            # A wait cut short, by an interrupt or by the cluster, ends the run
+            # once what did report is collected: those results are finished,
+            # and nothing reads them in a checkout that is kept.
+            outcomes: dict[ResultId, worker.TaskOutcome] = {}
+            stopped: BaseException | None = None
+            try:
+                for reported in scheduler.completed(handles):
+                    outcomes[reported.id] = reported
+            except (ProjectError, KeyboardInterrupt) as error:
+                stopped = error
+            # Dask's delivery order need not be dependency order: collection
+            # follows ASTRA's, one result at a time, so another run's can land
+            # between two of this one's.
+            for key, original in graph.tasks.items():
+                if (outcome := outcomes.get(key)) is None:
+                    continue
+                if outcome.status == "made":
+                    with (
+                        staging.collecting(stage, [original.path, original.record_path]),
+                        staging.collect(prepared.tasks[key], original),
+                    ):
+                        _consume(root, original, outcome, dsid, runtime, report)
+                else:
+                    _consume(root, original, outcome, dsid, runtime, report)
+            if report.made:
+                dataset.restage(root)
+            if isinstance(stopped, ProjectError):
+                raise ProjectError(f"{stopped}. What had reported is committed") from stopped
+            if stopped is not None:
+                raise stopped
             if any(not (attempt / "outcome.json").is_file()
                    for attempt in (stage.root / staging.TASKS).glob("*")):
                 # A resubmission can report failure while its original worker
                 # still writes. Its claim, unlike that reply, proves no completion.
-                raise ProjectError("a task attempt may still be running; no results were collected")
-            # Dask's delivery order need not be dependency order. All readers have
-            # finished, so collection follows ASTRA's order, including partial success.
-            made = [graph.tasks[key] for key, outcome in outcomes.items()
-                    if outcome.status == "made"]
-            destinations = [path for task in made for path in (task.path, task.record_path)]
-            # Until collection ends, the run tree holds results nowhere else has.
-            stage.busy = True
-            with staging.collecting(stage, destinations):
-                for key, original in graph.tasks.items():
-                    if (outcome := outcomes.get(key)) is None:
-                        continue
-                    if outcome.status == "made":
-                        with staging.collect(prepared.tasks[key], original):
-                            _consume(root, original, outcome, dsid, runtime, report)
-                    else:
-                        _consume(root, original, outcome, dsid, runtime, report)
-            stage.busy = False
-            # Extra files remain private to this run and are discarded with it.
-            owned = {task.path for task in prepared.tasks.values()}
-            extras = [str(path.relative_to(stage.root))
-                      for folder in {task.path.parent for task in prepared.tasks.values()}
-                      for path in folder.rglob("*")
-                      if path.is_file() and not path.is_symlink() and path not in owned]
-            if extras:
                 report.warnings.append(
-                    "discarded undeclared files from the run: " + ", ".join(extras)
+                    f"a task attempt may still be running, so the run's files are kept at "
+                    f"{stage.root}; remove them once its tasks have stopped"
                 )
-            return report
+            else:
+                stage.busy = False
+                # Extra files remain private to this run and are discarded with it.
+                owned = {task.path for task in prepared.tasks.values()}
+                extras = sorted({
+                    str(path.relative_to(stage.root))
+                    for folder in {task.path.parent for task in prepared.tasks.values()}
+                    for path in folder.rglob("*")
+                    if path.is_file() and not path.is_symlink() and path not in owned
+                })
+                if extras:
+                    report.warnings.append(
+                        "discarded undeclared files from the run: " + ", ".join(extras)
+                    )
+        if not stage.busy and stage.root.exists():
+            report.warnings.append(
+                f"the run's checkout could not be removed and stays at {stage.root}; "
+                f"`git worktree remove --force --force {stage.root}` removes it"
+            )
+    return report
 
 
 def _left_alone(found: _Classified, report: MaterializeReport) -> worker.TaskOutcome:
@@ -782,6 +805,10 @@ class Scheduler(Protocol):
 
         Yields:
             Each task's result, in completion order.
+
+        Raises:
+            ProjectError: Once every result there is has been given, if a
+                task has none to give: what reported is collected first.
         """
         ...
 
@@ -816,13 +843,25 @@ class _Dask:
         )
 
     def completed(self, handles: list[Any]) -> Iterator[worker.TaskOutcome]:
-        """Yield each task's outcome as Dask completes it."""
+        """Yield each task's outcome as Dask completes it.
+
+        A task never raises, so a future with no outcome is the cluster's
+        doing: a worker that died under it each time it was tried, a
+        scheduler that went, which ends every future left (measured). The
+        others are still waited for, and the failure is raised after them.
+        """
         from distributed import as_completed
 
+        from lightcone.engine.compute import UNSTOPPED
+
+        failure: Exception | None = None
         try:
-            for _, outcome in as_completed(  # type: ignore[no-untyped-call]
-                handles, with_results=True, loop=self.client.loop
-            ):
+            for future in as_completed(handles, loop=self.client.loop):  # type: ignore[no-untyped-call]
+                try:
+                    outcome = future.result()
+                except Exception as exc:
+                    failure = failure or exc
+                    continue
                 if not self.output.wait(outcome.id):
                     outcome = replace(
                         outcome,
@@ -830,12 +869,10 @@ class _Dask:
                                "remote output forwarding did not finish before its deadline"),
                     )
                 yield outcome
-        except ProjectError:
-            raise
         except Exception as exc:
-            from lightcone.engine.compute import UNSTOPPED
-
-            raise ProjectError(f"cluster execution failed: {exc}. {UNSTOPPED}") from exc
+            failure = failure or exc
+        if failure is not None:
+            raise ProjectError(f"cluster execution failed: {failure}. {UNSTOPPED}") from failure
 
 
 @contextmanager
@@ -864,15 +901,15 @@ _FETCHED_BY = {"Git LFS": "git lfs pull", "DVC": "dvc pull"}
 
 def _to_fetch(
     graph: Graph, running: Sequence[Task], certain: set[ResultId]
-) -> tuple[list[str], list[str], dict[str, list[str]]]:
+) -> tuple[list[plan.SourceFile], list[str]]:
     """What a run has to give its recipes before they read it.
 
     Every file a task that may run reads, bar a result certain to be
     remade: its declared inputs, and each result it reads that may be
     left alone, whose bytes are then what the recipe reads. A file of the
     working tree is fetched where git-annex keeps it and this clone lacks
-    it; a file at another commit is placed where ASTRA names it
-    (:func:`staging.give`), whether git or git-annex keeps it. Which tool keeps
+    it; a file at another commit is placed where ASTRA names it, whether
+    git or git-annex keeps it (:func:`staging.prepare`). Which tool keeps
     each is ASTRA's checker's answer, and what another tool keeps is
     refused, before anything runs, since a recipe handed its stand-in
     would read a few lines of text for its data.
@@ -883,17 +920,15 @@ def _to_fetch(
         certain: The ids of those certain to be remade.
 
     Returns:
-        The files of the working tree read, from the project root; those of
-        them git-annex has to fetch; and the files to give at each other
-        commit, by commit, from the top of its tree.
+        Each file read, at the commit that owns it; and those of the
+        working tree git-annex has to fetch, from the project root.
 
     Raises:
         ProjectError: Naming each file another tool keeps, and the
             command that fetches it.
     """
-    read: set[str] = set()
+    files: list[plan.SourceFile] = []
     wanted: set[str] = set()
-    trees: dict[str, set[str]] = {}
     elsewhere: set[str] = set()
     for task in running:
         for source, file in task.sources:
@@ -915,20 +950,16 @@ def _to_fetch(
                 command = _FETCHED_BY.get(keeper) if file.commit is None else None
                 how = f"; `{command}` fetches it" if command else ""
                 elsewhere.add(f"{file.run_path} — kept by {keeper}{how}")
-            elif file.commit is not None:
-                trees.setdefault(file.commit.id, set()).add(file.path)
-            else:
-                read.add(file.path)
-                if keeper:
-                    wanted.add(file.path)
+                continue
+            files.append(file)
+            if keeper and file.commit is None:
+                wanted.add(file.path)
     if elsewhere:
         raise ProjectError(
             "this clone holds only a stand-in for what this run's recipes read, and lc "
             "fetches only what git-annex keeps:\n  " + "\n  ".join(sorted(elsewhere))
         )
-    return (
-        sorted(read), sorted(wanted), {commit: sorted(paths) for commit, paths in trees.items()}
-    )
+    return files, sorted(wanted)
 
 
 def _not_as_recorded(root: Path, graph: Graph, fetched: Sequence[str]) -> dict[ResultId, str]:

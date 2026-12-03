@@ -84,20 +84,15 @@ class Runtime:
     def at(self, root: Path) -> Runtime:
         """Enter the resolved world from a run's pinned checkout.
 
+        The checkout is the commit the world was resolved at, whose tree
+        its owner found clean: it declares the same image.
+
         Args:
             root: Project root in the checkout.
 
         Returns:
             The runtime, with a private environment until one is prepared.
-
-        Raises:
-            ProjectError: If the checkout declares another image.
         """
-        mode = project.mode(root)
-        if (mode, image.tag(root) if mode == "containerized" else "") != (
-            self.mode, self.image_tag,
-        ):
-            raise ProjectError("the image declaration changed while the run was preparing")
         gitdir = Path(dataset._git(
             [*dataset.PLAIN, "rev-parse", "--absolute-git-dir"], cwd=root,
         ).strip())

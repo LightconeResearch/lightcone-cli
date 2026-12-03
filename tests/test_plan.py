@@ -188,6 +188,14 @@ def test_what_astra_notes_is_kept_for_the_run_to_report(tmp_path: Path) -> None:
     assert any("elsewhere" in note for note in notes)
 
 
+def test_an_output_nothing_plans_is_kept_for_the_run_to_report(tmp_path: Path) -> None:
+    """An output with a result per universe, in an analysis that declares
+    no universe, is no task: a run makes nothing of it, and has to say so."""
+    graph = _build(_project(tmp_path, _SPEC.split("  summary:")[0]))
+    assert not graph.tasks
+    assert any("`fit` has no result" in note for note in graph.notes)
+
+
 # ---- ordering, closure, targets --------------------------------------------
 
 

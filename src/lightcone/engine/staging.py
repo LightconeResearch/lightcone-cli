@@ -14,14 +14,22 @@ under :data:`plan.COMMITS` in the checkout, and only that: no recipe runs
 on a commit's files, so nothing else of the commit is checked out.
 
 Each task keeps its claim, its outcome and its finished result in a folder
-of its own (:func:`folder`). Fresh results stay there until every submitted
-task reports, outside every writable result directory, with symlinks at
-their places for their readers, so a downstream recipe cannot write
-through an input. Collection then renames them into the researcher's
-tree, with per-result commits in graph order. An optimistic check refuses
-changed destinations; a short directory lock serializes collectors, not
-execution. A crashed collector's lock must be removed only after its
-driver has stopped.
+of its own (:func:`folder`). Fresh results stay there until the driver
+stops waiting for tasks, outside every writable result directory, with
+symlinks at their places for their readers, so a downstream recipe cannot
+write through an input. Collection then renames each into the researcher's
+tree and commits it, in graph order. A rename, because git-annex copies a
+file that has a second link into its annex instead of keeping the file as
+its object (measured); and at the end, because a rename takes the file from
+under whatever still reads it.
+
+A directory lock serializes collectors, not execution, and is made anew
+for each result (:func:`collecting`): a check that the result's place is
+as the run's commit had it, the rename and the commit. So a lock that
+changes is a collector at work, which is waited for, and one that stays
+the same was left by a collector that was killed: it is refused, before a
+run starts as well (:func:`require_no_collector`), and removed by hand,
+once its driver has stopped.
 
 Successful runs remove their checkout. Interrupted or uncollected runs are
 kept, locked in git, since an unreported worker may still be writing. We do
@@ -33,20 +41,24 @@ from __future__ import annotations
 import hashlib
 import os
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from uuid import uuid4
 
-from lightcone.engine import content, dataset, plan, project
+from lightcone.engine import container, content, dataset, environments, plan, project
 from lightcone.engine.project import ProjectError
 
 RUNS = ".lightcone/runs"
 
 #: Where a run's tasks keep their claims, outcomes and results, from its root.
 TASKS = ".lightcone/tasks"
+
+#: The collectors' lock, a directory in the repository's git metadata: made
+#: atomically on every filesystem, and no file of the working tree.
+_LOCK = "lc-collecting"
 
 
 @dataclass
@@ -81,9 +93,16 @@ class Stage:
             ) from error
 
     def close(self) -> None:
-        """Remove the checkout only once no task can still be using it."""
-        dataset._git([*dataset.PLAIN, "worktree", "remove", "--force", "--force", str(self.root)],
-                     cwd=self.project)
+        """Remove the checkout, once no task can still be using it.
+
+        A checkout git could not remove stays where it is, for whoever
+        closed it to say: its results are committed by then, and failing
+        the run for a folder would lose the report of them.
+        """
+        dataset._git_ok(
+            [*dataset.PLAIN, "worktree", "remove", "--force", "--force", str(self.root)],
+            cwd=self.project,
+        )
 
 
 def fresh(root: Path) -> Path:
@@ -127,13 +146,50 @@ def take(root: Path, commit: str) -> Stage:
     return Stage(root, tree, commit, branch)
 
 
+def prepare(
+    stage: Stage,
+    runtime: container.Runtime,
+    environment: str,
+    files: Iterable[plan.SourceFile],
+) -> tuple[container.Runtime, list[str]]:
+    """Give a run's checkout what its recipes read, and its environment.
+
+    The one sequence for whoever owns a run, the driver and the rerun
+    entry point: both place the same files, and both say which could not
+    be fetched.
+
+    Args:
+        stage: The run's checkout.
+        runtime: The execution world, as resolved in the project.
+        environment: The IRI of the run's environment.
+        files: Each file a recipe of the run reads, at the commit that owns it.
+
+    Returns:
+        The runtime in the checkout, with its complete environment, and
+        what to tell the researcher: each file that could not be fetched,
+        which the task that reads it then fails on, and what
+        :func:`environments.prepare` warns of.
+    """
+    read: set[str] = set()
+    trees: dict[str, set[str]] = {}
+    for file in files:
+        (read if file.commit is None else trees.setdefault(file.commit.id, set())).add(file.path)
+    warnings = fill(stage, sorted(read))
+    for commit, paths in trees.items():
+        warnings += give(stage, commit, sorted(paths))
+    runtime, more = environments.prepare(stage.project, runtime.at(stage.root), environment)
+    return runtime, warnings + more
+
+
 def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
     """Expose selected content using pinned annex keys and read-only symlink targets.
 
     Args:
         stage: The run's checkout.
         paths: Declared files to make readable, from the project root. Those
-            whose objects this clone lacks are fetched.
+            whose objects this clone lacks are fetched, as ``lc fetch``
+            fetches them: a copy a remote lost leaves git-annex's log, so
+            the result is ``missing`` from then on, and made again.
 
     Returns:
         Fetch failures, for the driver to report while independent tasks run.
@@ -142,9 +198,14 @@ def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
         dataset.annexed(stage.project, stage.commit) if dataset.is_annexed(stage.project) else {}
     )
     wanted = set(paths)
-    locations, warnings = _objects(
-        stage.project, {path: annexed[path] for path in wanted & annexed.keys()}
-    )
+    keys = sorted({annexed[path] for path in wanted & annexed.keys()})
+    locations = dataset.locations(stage.project, keys)
+    # The tree is the commit's, so a path names the same key in both.
+    absent = sorted(path for path in wanted & annexed.keys() if annexed[path] not in locations)
+    failed = dataset.get(stage.project, absent)
+    locations.update(dataset.locations(stage.project, sorted({annexed[path] for path in absent})))
+    warnings = [f"{path}: could not be fetched — {why}" for path, why in failed.items()
+                if annexed[path] not in locations]
     for path, key in annexed.items():
         here = stage.root / path
         here.unlink(missing_ok=True)
@@ -213,8 +274,9 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
             (tree / path).symlink_to(locations[key])
     if kept := sorted(set(paths) - annexed.keys()):
         tree.mkdir(parents=True, exist_ok=True)
-        written = project._run(
-            ["git", *dataset.PLAIN, "--literal-pathspecs", f"--work-tree={tree}", "restore",
+        # `restore` takes the index's lock even to leave the index alone (measured).
+        written = dataset._run(
+            [*dataset.PLAIN, "--literal-pathspecs", f"--work-tree={tree}", "restore",
              f"--source={commit}", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"],
             cwd=stage.project, stdin="".join(f"{path}\0" for path in kept),
         )  # fmt: skip
@@ -225,6 +287,9 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
 
 def _objects(root: Path, wanted: Mapping[str, str]) -> tuple[dict[str, Path], list[str]]:
     """Find the object of each file in the project's annex, fetching what is absent.
+
+    By key, for a file at another commit: the working tree has no such
+    file to ask git-annex for.
 
     Args:
         root: The researcher's project.
@@ -273,34 +338,81 @@ def seal(task: plan.Task) -> None:
     task.path.symlink_to(payload)
 
 
+def _lock(root: Path) -> Path:
+    """The directory whose making reserves collection into *root*'s repository."""
+    return Path(dataset._git(["rev-parse", "--absolute-git-dir"], cwd=root).strip()) / _LOCK
+
+
+def _held(lock: Path) -> tuple[int, int] | None:
+    """Which making of the lock is there, if any: a collector makes it anew
+    for each result."""
+    try:
+        status = lock.stat()
+    except FileNotFoundError:
+        return None
+    return status.st_ino, status.st_mtime_ns
+
+
+def require_no_collector(root: Path) -> None:
+    """Refuse a run while a collector's lock stays in the repository.
+
+    One that is the same for :data:`dataset._PATIENCE` seconds was left by
+    a driver that was killed while it committed a result. Asked before
+    anything runs: every result of the run would otherwise be made, and
+    then refused its place.
+
+    Args:
+        root: The researcher's project root.
+
+    Raises:
+        ProjectError: If the lock is still there, unchanged.
+    """
+    lock = _lock(root)
+    found = _held(lock)
+    deadline = time.monotonic() + dataset._PATIENCE
+    while found is not None and _held(lock) == found:
+        if time.monotonic() >= deadline:
+            raise ProjectError(
+                f"another run holds the project's collection lock ({lock}), so nothing "
+                "could be committed. Wait for it to end; if none is running, a run that "
+                "was killed left that empty directory, and removing it is the remedy."
+            )
+        time.sleep(0.1)
+
+
 @contextmanager
 def collecting(stage: Stage, paths: Sequence[Path]) -> Iterator[None]:
-    """Serialize collection and refuse destinations changed since this run started.
+    """Reserve collection for one result, and refuse a place changed since the run started.
 
     Args:
         stage: The execution to collect.
-        paths: Destination paths, in the researcher's tree.
+        paths: The result's destination paths, in the researcher's tree.
 
     Yields:
-        With collection reserved and all destinations checked.
+        With collection reserved and the destinations checked.
 
     Raises:
         ProjectError: A competing collector, changed history, or changed destination.
     """
-    folder = Path(dataset._git(["rev-parse", "--absolute-git-dir"], cwd=stage.project).strip())
-    lock = folder / "lc-collecting"
+    lock = _lock(stage.project)
+    folder = lock.parent
+    found = None
     deadline = time.monotonic() + dataset._PATIENCE
     while True:
         try:
             lock.mkdir()
             break
         except FileExistsError:
-            if time.monotonic() >= deadline:
+            if (now := _held(lock)) != found:
+                # Another collector at work: its turn is not counted against it.
+                found, deadline = now, time.monotonic() + dataset._PATIENCE
+            elif time.monotonic() >= deadline:
                 raise ProjectError(
                     f"another collector holds {lock}; results remain in {stage.root}. "
-                    "If its driver has stopped, remove that empty lock directory and retry."
+                    "If its driver has stopped, remove that empty lock directory."
                 ) from None
             time.sleep(0.1)
+    mine = _held(lock)
     try:
         branch = dataset._git(["rev-parse", "--symbolic-full-name", "HEAD"],
                               cwd=stage.project).strip()
@@ -316,18 +428,23 @@ def collecting(stage: Stage, paths: Sequence[Path]) -> Iterator[None]:
         if any(path.parent.resolve() != canonical / path.parent.relative_to(stage.project)
                for path in paths):
             raise ProjectError("a result destination has a symlinked parent; nothing was collected")
-        names = {path.relative_to(stage.project).as_posix() for path in paths}
-        changed = {path for _, path in dataset.status(stage.project, untracked_files=True)}
-        changed.update(dataset._git(
-            ["diff", "--name-only", "-z", stage.commit, "HEAD"], cwd=stage.project,
-        ).split("\0"))
-        if conflicts := sorted(names & changed):
+        names = [path.relative_to(stage.project).as_posix() for path in paths]
+        changed = {path for _, path in dataset.status(stage.project, names, untracked_files=True)}
+        changed.update(filter(None, dataset._git(
+            ["--literal-pathspecs", "diff", "--name-only", "-z", stage.commit, "HEAD", "--",
+             *names],
+            cwd=stage.project,
+        ).split("\0")))  # fmt: skip
+        if changed:
             raise ProjectError(
-                "result destinations changed during the run: " + ", ".join(conflicts)
+                "result destinations changed during the run: " + ", ".join(sorted(changed))
             )
         yield
     finally:
-        lock.rmdir()
+        # Removed by hand while this collector was alive, the lock there
+        # now is another's.
+        if _held(lock) == mine:
+            lock.rmdir()
 
 
 @contextmanager
@@ -343,12 +460,13 @@ def collect(task: plan.Task, destination: plan.Task) -> Iterator[None]:
     """
     moved: list[tuple[Path, Path]] = []
     try:
-        for source, target in zip((task.path, task.record_path),
-                                  (destination.path, destination.record_path), strict=True):
+        # The sealed payload, by its place: the link to it is in a folder
+        # that recipes write.
+        for source, target in ((folder(task) / "result", destination.path),
+                               (task.record_path, destination.record_path)):
             target.parent.mkdir(parents=True, exist_ok=True)
-            payload = source.resolve() if source == task.path else source
-            payload.replace(target)
-            moved.append((payload, target))
+            source.replace(target)
+            moved.append((source, target))
         yield
     except BaseException:
         for source, target in reversed(moved):

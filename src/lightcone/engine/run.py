@@ -122,7 +122,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
             runtime, warnings = environments.prepare(
                 project, runtime, identity.environment(project),
             )
-            notes.extend(f"uv: {warning}" for warning in warnings)
+            notes.extend(warnings)
             # A mount covers a file that is there. A locked stand-in is a link,
             # which a runtime follows into the annex to make the file it lacks.
             over = tuple((file, project / name) for name, file in held.items()
@@ -134,7 +134,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                     project, replace(runtime, root=shown.root, env_dir=env_dir(shown.root)),
                     identity.environment(shown.root),
                 )
-                notes.extend(f"uv: {warning}" for warning in warnings)
+                notes.extend(warnings)
                 shown.busy = True
                 outcome = submit(runtime, shown.read, ())
                 shown.collect()

@@ -459,6 +459,57 @@ def test_status_reports_uncommitted_changes(repo: Path) -> None:
     assert ("??", "src/") in dataset.status(repo)
 
 
+def test_status_of_named_paths_is_of_those_alone(repo: Path) -> None:
+    """Each taken literally: a result's name is no pattern."""
+    for name in ("a.txt", "b.txt", "[ab].txt"):
+        (repo / name).write_text("new\n")
+
+    assert dataset.status(repo, ["a.txt"]) == [("??", "a.txt")]
+    assert dataset.status(repo, ["[ab].txt"]) == [("??", "[ab].txt")]
+    assert len(dataset.status(repo)) == 3
+
+
+def test_a_stand_in_git_annex_filled_in_under_an_add_is_no_change(
+    repo: Path, tmp_path: Path
+) -> None:
+    """git calls a file modified by its size alone, without reading it:
+    a stand-in whose bytes arrived while a `git add` held the index.
+    git-annex puts that right. A file that did change is one still, and
+    is not read to find out: asked of `git diff`, an annexed file that
+    changed is hashed and copied into the annex."""
+    import hashlib
+
+    from conftest import clone_of
+
+    for name in ("results/one.csv", "results/twin.csv"):
+        (repo / name).write_text("a,b\n1,2\n")
+    (repo / "fit.py").write_text("x = 1\n")
+    dataset.save(repo, [repo], "two results of the same bytes")
+    clone = clone_of(repo, tmp_path)
+    (clone / "results/one.csv").unlink()
+    (clone / "results/one.csv").write_text("a,b\n1,2\n")
+    (clone / "fit.py").write_text("x = 2\n")
+
+    assert not dataset.save(clone, [clone / "results/one.csv"], "the same bytes again")
+
+    assert (clone / "results/twin.csv").read_text() == "a,b\n1,2\n"
+    raw = dataset._git(["status", "--porcelain"], cwd=clone).splitlines()
+    assert raw == [" M fit.py", " M results/twin.csv"]
+    assert dataset.status(clone, ["results/twin.csv"]) == []
+    assert dataset._git(["status", "--porcelain"], cwd=clone).splitlines() == [" M fit.py"]
+
+    def key(data: bytes) -> str:
+        return f"SHA256E-s{len(data)}--{hashlib.sha256(data).hexdigest()}.csv"
+
+    changed = b"a,b\n3,4\n5,6\n"
+    (clone / "results/one.csv").unlink()
+    (clone / "results/one.csv").write_bytes(changed)
+    assert dataset.status(clone) == [(" M", "fit.py"), (" M", "results/one.csv")]
+    # The committed bytes are in the annex under such a key; the changed ones are not.
+    assert dataset.locations(clone, [key(b"a,b\n1,2\n")])
+    assert not dataset.locations(clone, [key(changed)])
+
+
 def test_status_honours_gitignore(repo: Path) -> None:
     """`.venv/` must never dirty a tree — a materialize would refuse to run
     in any project that had been synced."""

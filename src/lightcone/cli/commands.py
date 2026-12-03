@@ -447,7 +447,9 @@ def materialize(
             report = engine.materialize(root, targets, cluster_id=cluster_id, refresh=refresh)
         except KeyboardInterrupt:
             _interrupted(
-                cluster_id, "remote recipes may still be writing results",
+                cluster_id,
+                "results committed so far are kept, and remote recipes may still be "
+                "writing others",
                 " and confirm they have stopped before removing retained "
                 ".lightcone/runs/ checkouts",
             )

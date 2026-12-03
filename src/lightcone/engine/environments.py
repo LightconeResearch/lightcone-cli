@@ -33,12 +33,13 @@ def prepare(
         environment: The existing environment IRI recorded with results.
 
     Returns:
-        The runtime with its complete environment, and uv's warnings.
+        The runtime with its complete environment, and what to tell the
+        researcher of it: uv's warnings, named as uv's, and lc's own.
     """
     declared = identity._pyproject(runtime.root)
     package = declared.get("tool", {}).get("uv", {}).get("package", "build-system" in declared)
     if package:
-        return runtime, container.converge(runtime)
+        return runtime, [f"uv: {warning}" for warning in container.converge(runtime)]
     envs = project / ".lightcone/envs"
     envs.mkdir(parents=True, exist_ok=True)
     name = environment.rsplit(":", 1)[-1]
@@ -52,7 +53,7 @@ def prepare(
     made = envs / f"{name}.{uuid4().hex}"
     prepared = replace(runtime, env_dir=made)
     try:
-        warnings.extend(container.converge(prepared))
+        warnings.extend(f"uv: {warning}" for warning in container.converge(prepared))
     except BaseException:
         shutil.rmtree(made, ignore_errors=True)
         raise

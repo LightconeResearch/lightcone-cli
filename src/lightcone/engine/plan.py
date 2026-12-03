@@ -55,6 +55,11 @@ ResultId = str
 #: its path in that commit.
 COMMITS = ".lightcone/commits"
 
+#: Of what ASTRA notes for an author, the two a run would silently live
+#: with: an output nothing plans, and a command that runs code from outside
+#: its analysis.
+_NOTED = ("UNPLANNED_OUTPUT", "CODE_OUTSIDE_ANALYSIS")
+
 
 @dataclass(frozen=True)
 class SourceFile:
@@ -333,8 +338,7 @@ def build(root: Path) -> Graph:
             for each in analysis.analyses if each.commit is None
             for item in each.inputs
         },
-        notes=tuple(note.message for note in analysis.notes
-                    if note.code == "CODE_OUTSIDE_ANALYSIS"),
+        notes=tuple(note.message for note in analysis.notes if note.code in _NOTED),
     )
 
 

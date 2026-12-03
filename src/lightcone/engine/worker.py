@@ -40,7 +40,6 @@ from lightcone.engine import (
     container,
     content,
     dataset,
-    environments,
     identity,
     plan,
     sandbox,
@@ -589,23 +588,17 @@ def main(argv: list[str]) -> int:
         )
         with staging.take(root, dataset.head(root)) as stage:
             task = task.at(stage.root)
-            trees: dict[str, list[str]] = {}
-            paths = []
-            for _, file in task.sources:
-                if file.commit is not None:
-                    trees.setdefault(file.commit.id, []).append(file.path)
-                else:
-                    paths.append(file.path)
-            staging.fill(stage, paths)
-            for commit, paths in trees.items():
-                staging.give(stage, commit, paths)
             environment = identity.environment(stage.root)
-            runtime, _ = environments.prepare(root, runtime.at(stage.root), environment)
+            runtime, warnings = staging.prepare(
+                stage, runtime, environment, [file for _, file in task.sources]
+            )
+            for warning in warnings:
+                print(f"warning: {warning}", file=sys.stderr)
+            upstream = _from_disk(stage.root, graph, task)
             # This entry point is a one-task driver; DataLad owns the final commit.
             stage.busy = True
             made = execute(
-                stage.root, task, _from_disk(stage.root, graph, task),
-                RunContext(environment, stage.commit, runtime),
+                stage.root, task, upstream, RunContext(environment, stage.commit, runtime)
             )
             if made.status == "made":
                 # DataLad removed/unlocked this task's destinations before calling us.

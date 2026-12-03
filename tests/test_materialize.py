@@ -925,8 +925,8 @@ def test_a_rebuild_that_fails_puts_the_previous_result_back(
 def test_an_interrupted_run_retains_what_never_reported(
     root: Path, inline: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A sibling that already saved keeps its commit; the output still in
-    flight may still have a writer, so its partial files are retained."""
+    """What had reported is committed before the run stops; the output
+    still in flight may still have a writer, so its files are retained."""
     engine.materialize(root, [], cluster_id=CLUSTER_ID)
     (root / "astra.yaml").write_text(_SPEC.replace("echo {decisions.method}", "echo changed"))
     dataset.save(root, [root], "edit both recipes")
@@ -942,6 +942,7 @@ def test_an_interrupted_run_retains_what_never_reported(
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert not dataset.status(root)
+    assert (root / "results/baseline/first.txt").read_text() == "changed\n"
     assert (root / "results/baseline/second.txt").read_text() == "alpha\n"
     (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
     assert (retained / "results/baseline/second.txt").read_text() == "changed\n"
@@ -1534,12 +1535,10 @@ def test_a_clone_fetches_only_results_a_rebuild_might_leave_standing(
 
     fetched: list[str] = []
     run = project._run
-    expected_paths = ["data/catalog.txt"] if refresh else ["data/catalog.txt", "results/second.txt"]
-    commit = dataset.head(clone)
-    expected_keys = dataset.keys(clone, [f"{commit}:{path}" for path in expected_paths])
+    expected = ["data/catalog.txt"] if refresh else ["data/catalog.txt", "results/second.txt"]
 
     def fetch(argv: list[str], **kwargs: Any) -> Any:
-        if "get" in argv and "--batch-keys" in argv:
+        if "get" in argv:
             fetched.extend(kwargs["stdin"].splitlines())
         return run(argv, **kwargs)
 
@@ -1550,7 +1549,7 @@ def test_a_clone_fetches_only_results_a_rebuild_might_leave_standing(
     assert (report.made, report.unchanged) == (
         (["first", "second", "third"], []) if refresh else (["first", "third"], ["second"])
     )
-    assert sorted(fetched) == sorted(set(expected_keys.values()))
+    assert fetched == expected
     assert (clone / "results/third.txt").read_text() == "1\n"
     assert not dataset.status(clone)
 
@@ -1811,6 +1810,73 @@ def test_a_result_its_remote_lost_is_missing_once_a_fetch_finds_out(
     assert "lc materialize" in report.failed["first#baseline"]
     states = [(r.result, r.state) for r in engine.status(clone).results]
     assert states == [("first#baseline", "missing"), ("second#baseline", "ok")]
+
+
+def test_a_run_finds_out_what_a_remote_lost_and_the_next_makes_it_again(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """A run fetches what its recipes read as `lc fetch` does. Fetched any
+    other way, the log would go on naming the remote: `first` would stay
+    ok, and every run would fail on it again."""
+    root = analysis(_TWO)
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    clone = clone_of(root, tmp_path)
+    key = dataset._git(["annex", "lookupkey", _FIRST], cwd=root).strip()
+    stored = root / dataset._git(["annex", "contentlocation", key], cwd=root).strip()
+    stored.parent.chmod(0o755)
+    stored.unlink()  # behind git-annex's back: its log still says root holds it
+
+    report = engine.materialize(clone, ["second"], refresh=True, cluster_id=CLUSTER_ID)
+
+    assert report.failed == ["second#baseline"]
+    assert any(_FIRST in w and dataset.NO_REMOTE in w for w in report.warnings)
+    assert engine.status(clone).results[0].state == "missing"
+    again = engine.materialize(clone, ["second"], refresh=True, cluster_id=CLUSTER_ID)
+    assert again.made == ["first#baseline", "second#baseline"]
+    assert not dataset.status(clone)
+
+
+def test_a_rerun_says_which_file_it_could_not_fetch(
+    analysis: Callable[..., Path],
+    inline: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """What `datalad rerun` invokes prepares its checkout as a run does,
+    and says what that found: without it, all a reader is told is that a
+    file is not there. Nothing ran, so no checkout is kept."""
+    root = analysis(_TWO)
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    clone = clone_of(root, tmp_path)
+    key = dataset._git(["annex", "lookupkey", _FIRST], cwd=root).strip()
+    stored = root / dataset._git(["annex", "contentlocation", key], cwd=root).strip()
+    stored.parent.chmod(0o755)
+    stored.unlink()
+    monkeypatch.chdir(clone)
+
+    assert engine.worker.main(["second#baseline"]) == 2
+    err = capsys.readouterr().err
+    assert f"warning: {_FIRST}: could not be fetched" in err
+    assert "`first#baseline`, which `second#baseline` reads, cannot be read" in err
+    assert not [path for path in (clone / staging.RUNS).iterdir() if path.is_dir()]
+
+
+def test_a_result_made_with_the_bytes_of_one_not_fetched_leaves_the_tree_clean(
+    root: Path, inline: None, tmp_path: Path
+) -> None:
+    """`second` is `first`'s bytes. Committing `first` in a clone that has
+    neither brings them in, and git-annex gives them to `second`'s
+    stand-in while git holds the index: git itself then calls `second`
+    modified, until asked otherwise."""
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    clone = clone_of(root, tmp_path)
+
+    report = engine.materialize(clone, ["first"], refresh=True, cluster_id=CLUSTER_ID)
+
+    assert report.made == ["first#baseline"]
+    assert (clone / "results/baseline/second.txt").read_text() == "alpha\n"
+    assert dataset._git(["status", "--porcelain"], cwd=clone) == ""
 
 
 def test_a_remote_that_cannot_be_reached_is_left_as_the_log_has_it(
@@ -2170,6 +2236,28 @@ def test_a_real_cluster_still_fits_through_the_seam(root: Path, cluster_id: str)
 
     assert report.made == ["first#baseline", "second#baseline"]
     assert not dataset.status(root)
+
+
+def test_a_task_the_cluster_has_no_outcome_for_does_not_end_the_wait(cluster_id: str) -> None:
+    """Dask hands back one future that errored, and goes on with the rest:
+    their outcomes are given first, and the failure raised after them."""
+    import time
+
+    def task(name: str, *, output: Any) -> TaskOutcome:
+        if name == "lost":
+            raise RuntimeError("its worker went")
+        time.sleep(0.3)
+        return TaskOutcome(name, "ok")
+
+    reported = []
+    with engine.cluster_for_run(CLUSTER_ID) as scheduler:
+        handles = [scheduler.submit(task, name, key=name, resources={})
+                   for name in ("lost", "kept")]
+        with pytest.raises(ProjectError, match="cluster execution failed: its worker went"):
+            for outcome in scheduler.completed(handles):
+                reported.append(outcome.id)
+
+    assert reported == ["kept"]
 
 
 def test_a_processes_cluster_fits_through_the_seam(

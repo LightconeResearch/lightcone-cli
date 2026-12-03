@@ -57,7 +57,7 @@ def test_pinned_annex_key_is_a_symlink_even_after_the_working_file_changes(root:
         tree.close()
 
 
-def test_a_recipe_fetches_one_exact_key(
+def test_a_file_a_recipe_reads_is_fetched_once(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clone = clone_of(root, tmp_path)
@@ -202,6 +202,77 @@ def test_competing_runs_have_separate_trees_and_changed_outputs_are_refused(root
         second.close()
 
 
+def _lock(root: Path) -> Path:
+    return root / ".git" / staging._LOCK
+
+
+def test_a_lock_a_killed_collector_left_is_refused_before_anything_runs(
+    root: Path, inline: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every result of the run would otherwise be made, then refused its place."""
+    monkeypatch.setattr(dataset, "_PATIENCE", 0.3)
+    _lock(root).mkdir()
+
+    with pytest.raises(project.ProjectError, match="collection lock.*removing it is the remedy"):
+        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert not (root / staging.RUNS).exists()
+    _lock(root).rmdir()
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+
+
+def test_a_collector_at_work_is_waited_for_and_one_that_stays_is_refused(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A collector makes the lock anew for each result, so a lock that
+    changes is one at work, however long all its results take; the same
+    lock for as long as a commit is given was left by one that was killed."""
+    import os
+    import time
+    from threading import Thread
+
+    monkeypatch.setattr(dataset, "_PATIENCE", 0.4)
+    stage = staging.take(root, dataset.head(root))
+    lock, target = _lock(root), root / "results/first.txt"
+
+    def at_work() -> None:
+        # Replaced, never absent: the wait has no gap to slip through.
+        for _ in range(12):
+            time.sleep(0.1)
+            lock.with_name("next").mkdir()
+            os.replace(lock.with_name("next"), lock)
+        lock.rmdir()
+
+    try:
+        lock.mkdir()
+        other = Thread(target=at_work)
+        other.start()
+        started = time.monotonic()
+        with staging.collecting(stage, [target]):
+            assert time.monotonic() - started > 1.0
+        other.join()
+        assert not lock.exists()
+
+        # Taken for one a killed collector left and removed by hand, the
+        # lock there at the end is another collector's.
+        with staging.collecting(stage, [target]):
+            lock.rmdir()
+            lock.mkdir()
+        lock.rmdir()
+
+        lock.mkdir()
+        with pytest.raises(project.ProjectError, match="another collector holds"):
+            with staging.collecting(stage, [target]):
+                pytest.fail("took a lock another collector holds")
+        assert lock.is_dir()
+        with pytest.raises(project.ProjectError, match="collection lock"):
+            staging.require_no_collector(root)
+        lock.rmdir()
+        staging.require_no_collector(root)
+    finally:
+        stage.close()
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_concurrent_collectors_preserve_disjoint_results_and_refuse_overlaps(
     analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, overlap: bool,
@@ -328,8 +399,15 @@ def test_a_second_attempt_never_races_an_attempt_without_a_report(root: Path) ->
 
 
 def test_a_rejected_resubmission_cannot_clean_up_a_possibly_live_worker(
-    root: Path, monkeypatch: pytest.MonkeyPatch,
+    analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The attempt that never reported may still be writing in the run's
+    files, so they are kept. What the other tasks made is theirs, sealed
+    where no recipe writes, and is collected all the same."""
+    root = analysis(_SPEC.replace("inputs: [first]", "inputs: [catalog]").replace(
+        "{inputs.first}", "{inputs.catalog}",
+    ), {"data/catalog.txt": "original\n"})
+
     class Resubmit(_Inline):
         def submit(self, fn: Any, *args: Any, key: str, resources: dict[str, float]) -> Any:
             task = args[1]
@@ -342,11 +420,64 @@ def test_a_rejected_resubmission_cannot_clean_up_a_possibly_live_worker(
         yield Resubmit()
 
     monkeypatch.setattr(engine, "cluster_for_run", cluster)
-    with pytest.raises(project.ProjectError, match="may still be running.*Run files retained"):
-        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert (report.failed, report.made) == (["first"], ["second"])
     (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
+    assert any("may still be running" in w and str(retained) in w for w in report.warnings)
     assert (retained / staging.TASKS).is_dir()
+    assert (root / "results/second.txt").read_text() == "original\n"
     assert not dataset.status(root)
+
+
+def test_a_wait_the_cluster_cuts_short_still_collects_what_reported(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A finished result nobody commits is one nobody can read: the run's
+    files are kept for the tasks that may still be running, and nothing
+    collects from them later."""
+    class Lost(_Inline):
+        def completed(self, handles: list[object]) -> Iterator[object]:
+            yield handles[0]
+            raise project.ProjectError("cluster execution failed: the scheduler went")
+
+    @contextmanager
+    def cluster(cluster_id: str) -> Iterator[_Inline]:
+        yield Lost()
+
+    monkeypatch.setattr(engine, "cluster_for_run", cluster)
+    with pytest.raises(
+        project.ProjectError,
+        match="the scheduler went. What had reported is committed. Run files retained",
+    ):
+        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert (root / "results/first.txt").read_text() == "original\n"
+    assert not (root / "results/second.txt").exists()
+    assert not dataset.status(root)
+    (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
+    assert (retained / "results/second.txt").read_text() == "original\n"
+
+
+def test_a_result_is_collected_from_where_it_was_sealed_whatever_a_recipe_left_at_its_place(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A result's place in the run's files is in a folder later recipes
+    write: the link there is for them to read, not for collection to trust."""
+    class Replace(_Inline):
+        def completed(self, handles: list[object]) -> Iterator[object]:
+            (stage,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
+            (stage / "results/first.txt").unlink()
+            (stage / "results/first.txt").write_text("written over\n")
+            yield from handles
+
+    @contextmanager
+    def cluster(cluster_id: str) -> Iterator[_Inline]:
+        yield Replace()
+
+    monkeypatch.setattr(engine, "cluster_for_run", cluster)
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).made == ["first", "second"]
+    assert (root / "results/first.txt").read_text() == "original\n"
 
 
 def test_a_failed_landing_keeps_user_edits_and_the_uncollected_payload(

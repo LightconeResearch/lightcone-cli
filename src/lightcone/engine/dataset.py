@@ -155,7 +155,9 @@ def annex_filter_required(directory: Path) -> bool:
 # =============================================================================
 
 
-def status(directory: Path, *, untracked_files: bool = False) -> list[tuple[str, str]]:
+def status(
+    directory: Path, paths: Sequence[str] = (), *, untracked_files: bool = False
+) -> list[tuple[str, str]]:
     """List *directory*'s uncommitted changes.
 
     Honours ``.gitignore``, so ``.venv/`` never counts; ``data/`` and
@@ -171,8 +173,19 @@ def status(directory: Path, *, untracked_files: bool = False) -> list[tuple[str,
     it is on disk: git otherwise quotes a name holding a space or an
     accent, and pairs a renamed file with where it came from.
 
+    git calls a file modified without reading it when its size is not the
+    one its index has (measured). A stand-in is in that state once
+    git-annex has filled it in while another git command held the index,
+    as a ``git add`` of the same bytes elsewhere does, and stays in it
+    until :func:`restage`. So where git calls a file modified, git-annex
+    is asked to put the index right, and git is asked again. Never ``git
+    diff``: it runs the clean filter on a file that did change, which
+    hashes it and copies it into the annex (measured).
+
     Args:
         directory: The project, the top of its repository.
+        paths: The files to ask about, from the project root, each taken
+            literally; all of them when empty.
         untracked_files: List each untracked file, where git otherwise
             names only the outermost untracked folder — for a caller that
             sorts changes by whose files they are.
@@ -181,13 +194,16 @@ def status(directory: Path, *, untracked_files: bool = False) -> list[tuple[str,
         ``(status code, path)`` for each change, from the project root,
         empty when clean. An untracked folder is one entry ending in ``/``.
     """
-    listed = _git(
-        [
-            "-c", f"status.showUntrackedFiles={'all' if untracked_files else 'normal'}",
-            "status", "--porcelain", "-z", "--no-renames",
-        ],
-        cwd=directory,
-    )  # fmt: skip
+    argv = [
+        "--literal-pathspecs",
+        "-c", f"status.showUntrackedFiles={'all' if untracked_files else 'normal'}",
+        "status", "--porcelain", "-z", "--no-renames", "--", *paths,
+    ]  # fmt: skip
+    listed = _git(argv, cwd=directory)
+    # Asked of git-annex only where it is set up: asking sets it up.
+    if "\0 M " in f"\0{listed}" and is_annexed(directory):
+        restage(directory)
+        listed = _git(argv, cwd=directory)
     return [(entry[:2], entry[3:]) for entry in filter(None, listed.split("\0"))]
 
 
@@ -475,6 +491,25 @@ def save(
         cwd=directory,
     )  # fmt: skip
     return True
+
+
+def restage(directory: Path) -> None:
+    """Have git see as unchanged each stand-in git-annex filled in under a ``git add``.
+
+    The add of a result brings its bytes into the annex, and git-annex
+    gives them to every other stand-in for the same bytes, a result that
+    came out identical in another universe say. The add holds the index,
+    so git-annex leaves it as it was, and ``git status`` shows those files
+    modified until git-annex is asked to put it right: neither its sync
+    nor ``smudge --update`` does (measured). A file that did change stays
+    modified, unread. While another git command holds the index this does
+    nothing, and says nothing (measured): :func:`status` asks again
+    whenever it matters.
+
+    Args:
+        directory: The repository root.
+    """
+    project._run(["git", "annex", "restage"], cwd=directory)
 
 
 def restore(directory: Path, paths: Iterable[Path | str]) -> None:
@@ -1196,7 +1231,9 @@ _MANY = 1000
 _PATIENCE = 60.0
 
 
-def _run(argv: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run(
+    argv: list[str], *, cwd: Path, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run git, waiting out another git command's hold on the index.
 
     git refuses a second writer of the index at once, and the project's
@@ -1206,7 +1243,7 @@ def _run(argv: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
     """
     deadline = time.monotonic() + _PATIENCE
     while True:
-        proc = project._run(["git", *argv], cwd=cwd)
+        proc = project._run(["git", *argv], cwd=cwd, stdin=stdin)
         if (
             proc.returncode == 0
             or "index.lock" not in (proc.stderr or "")
