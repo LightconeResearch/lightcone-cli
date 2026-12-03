@@ -177,7 +177,9 @@ def prepare(
     warnings = fill(stage, sorted(read))
     for commit, paths in trees.items():
         warnings += give(stage, commit, sorted(paths))
-    runtime, more = environments.prepare(stage.project, runtime.at(stage.root), environment)
+    runtime, more = environments.prepare(
+        stage.project, runtime.at(stage.root), environment, stage.root
+    )
     return runtime, warnings + more
 
 

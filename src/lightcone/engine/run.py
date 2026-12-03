@@ -119,20 +119,27 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
             return outcome
 
         if runtime.mode == "containerized":
-            runtime, warnings = environments.prepare(
-                project, runtime, identity.environment(project),
-            )
-            notes.extend(warnings)
-            # A mount covers a file that is there. A locked stand-in is a link,
-            # which a runtime follows into the annex to make the file it lacks.
-            over = tuple((file, project / name) for name, file in held.items()
-                         if file is not None and not (project / name).is_symlink())
-            outcome = submit(runtime, [], over)
+            # The project itself is mounted: a folder of the probe's own
+            # names its environment, for as long as the probe uses it.
+            holder = staging.fresh(project)
+            holder.mkdir()
+            try:
+                runtime, warnings = environments.prepare(
+                    project, runtime, identity.environment(project), holder,
+                )
+                notes.extend(warnings)
+                # A mount covers a file that is there. A locked stand-in is a link,
+                # which a runtime follows into the annex to make the file it lacks.
+                over = tuple((file, project / name) for name, file in held.items()
+                             if file is not None and not (project / name).is_symlink())
+                outcome = submit(runtime, [], over)
+            finally:
+                shutil.rmtree(holder, ignore_errors=True)
         else:
             with view(project, held, places) as shown:
                 runtime, warnings = environments.prepare(
                     project, replace(runtime, root=shown.root, env_dir=env_dir(shown.root)),
-                    identity.environment(shown.root),
+                    identity.environment(shown.root), shown.root,
                 )
                 notes.extend(warnings)
                 shown.busy = True

@@ -7,9 +7,11 @@ no stub answers.
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from conftest import CLUSTER_ID
@@ -58,6 +60,33 @@ def _envs(root: Path) -> Path:
 def _named(root: Path) -> str:
     """What the project's environment is called among them: its hash."""
     return identity.environment(root).rsplit(":", 1)[-1]
+
+
+def _holder(root: Path, named: str | None = None) -> Path:
+    """A run's folder, naming *named* as one does once it takes its environment."""
+    folder = staging.fresh(root)
+    folder.mkdir()
+    if named is not None:
+        (folder / environments.USED).parent.mkdir()
+        (folder / environments.USED).write_text(f"urn:lightcone:env:sha256:{named}")
+    return folder
+
+
+def _taken(root: Path, runtime: container.Runtime) -> Path:
+    """The environment a run takes, which then ends and removes its folder."""
+    holder = _holder(root)
+    try:
+        return environments.prepare(root, runtime, identity.environment(root), holder)[0].env_dir
+    finally:
+        shutil.rmtree(holder)
+
+
+def _forged(root: Path, named: str) -> Path:
+    """An environment of *named*, published as a run that built it leaves it."""
+    build = _envs(root) / f"{named}.{uuid4().hex}"
+    (build / "bin").mkdir(parents=True)
+    (_envs(root) / named).symlink_to(build.name)
+    return build
 
 
 def _syncs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
@@ -174,12 +203,12 @@ def test_two_runs_that_build_one_environment_at_once_each_finish_theirs(
     def and_another_meanwhile(world: container.Runtime) -> list[str]:
         if not inner:
             inner.append(Path())
-            inner[0] = environments.prepare(root, runtime, name)[0].env_dir
+            inner[0] = environments.prepare(root, runtime, name, _holder(root))[0].env_dir
         return converge(world)
 
     monkeypatch.setattr(container, "converge", and_another_meanwhile)
 
-    outer = environments.prepare(root, runtime, name)[0].env_dir
+    outer = environments.prepare(root, runtime, name, _holder(root))[0].env_dir
 
     assert outer != inner[0]
     assert (outer / "pyvenv.cfg").is_file() and (inner[0] / "pyvenv.cfg").is_file()
@@ -199,9 +228,87 @@ def test_a_build_cut_short_leaves_nothing_to_be_taken_for_an_environment(
     monkeypatch.setattr(container, "converge", interrupted)
 
     with pytest.raises(KeyboardInterrupt):
-        environments.prepare(root, runtime, identity.environment(root))
+        environments.prepare(root, runtime, identity.environment(root), _holder(root))
 
     assert list(_envs(root).iterdir()) == []
+
+
+def test_an_environment_no_run_names_is_removed_when_a_run_takes_one(
+    root: Path, inline: None
+) -> None:
+    """One the project moved away from, or a run cut short left: made again
+    from uv's cache, it is cheap. The run's own stays, for the next."""
+    _envs(root).mkdir(parents=True)
+    gone = _forged(root, "0" * 64)
+
+    assert engine.materialize(root, ["prefix"], cluster_id=CLUSTER_ID).made == ["prefix"]
+
+    assert not gone.exists() and not (_envs(root) / ("0" * 64)).is_symlink()
+    assert sorted(_envs(root).iterdir()) == sorted(
+        [_envs(root) / _named(root), _ran_in(root, "prefix")]
+    )
+
+
+def test_a_run_that_is_kept_keeps_the_environment_it_names(root: Path) -> None:
+    """A retained run's tasks may still be running on a cluster: what they
+    run in stays until its folder is removed."""
+    _envs(root).mkdir(parents=True)
+    kept = _forged(root, "0" * 64)
+    retained = _holder(root, "0" * 64)
+    runtime = container.runtime_for_run(root, build=False)
+
+    _taken(root, runtime)
+    assert kept.is_dir() and (_envs(root) / ("0" * 64)).resolve() == kept
+
+    shutil.rmtree(retained)
+    _taken(root, runtime)
+    assert not kept.exists()
+
+
+def test_a_spare_build_goes_once_no_other_run_names_its_environment(root: Path) -> None:
+    """Runs that start at once each build their own, and the name leads to
+    one: the others are another run's while it names their identity, and
+    nobody's after."""
+    runtime = container.runtime_for_run(root, build=False)
+    published = _taken(root, runtime)
+    spare = _envs(root) / f"{_named(root)}.{uuid4().hex}"
+    (spare / "bin").mkdir(parents=True)
+    other = _holder(root, _named(root))
+
+    assert _taken(root, runtime) == published
+    assert spare.is_dir()
+
+    shutil.rmtree(other)
+    assert _taken(root, runtime) == published
+    assert not spare.exists()
+
+
+def test_a_run_that_names_its_environment_while_another_sweeps_keeps_it(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It names its environment before it looks for one. Named after the
+    sweep read the runs, it may have found the environment before its name
+    was taken away: the sweep reads the runs again before it removes any."""
+    _envs(root).mkdir(parents=True)
+    held = _forged(root, "0" * 64)
+    named = environments._named
+    reads: list[set[str]] = []
+
+    def and_a_run_names_it_meanwhile(runs: Path, besides: Path | None = None) -> set[str]:
+        found = named(runs, besides)
+        if not reads:
+            _holder(root, "0" * 64)
+        reads.append(found)
+        return found
+
+    monkeypatch.setattr(environments, "_named", and_a_run_names_it_meanwhile)
+    runtime = container.runtime_for_run(root, build=False)
+
+    environments.prepare(root, runtime, identity.environment(root), _holder(root))
+
+    assert "0" * 64 not in reads[0]
+    assert not (_envs(root) / ("0" * 64)).is_symlink()
+    assert held.is_dir()
 
 
 def test_an_editable_package_imports_the_pinned_code(

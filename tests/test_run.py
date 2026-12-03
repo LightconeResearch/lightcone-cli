@@ -652,7 +652,13 @@ def test_a_container_is_shown_the_bytes_over_each_standin_that_is_a_file(
     resolved = container.Runtime(clone, "containerized", clone / ".lightcone/venv", "podman",
                                  store_id="image")
     monkeypatch.setattr(container, "runtime_for_run", lambda root, **_: resolved)
-    monkeypatch.setattr(environments, "prepare", lambda project, runtime, env: (runtime, []))
+    def prepare(project: Path, runtime: Any, env: str, holder: Path) -> Any:
+        # The project is mounted, so the probe holds a folder of its own to
+        # name its environment in.
+        seen.update(holder=holder, held=holder.is_dir())
+        return runtime, []
+
+    monkeypatch.setattr(environments, "prepare", prepare)
     monkeypatch.setattr(container, "uid_flags", lambda runtime: [])
     monkeypatch.setattr(sandbox, "run", run)
 
@@ -665,4 +671,5 @@ def test_a_container_is_shown_the_bytes_over_each_standin_that_is_a_file(
     # refuses.
     assert seen["cwd"] == clone and clone in seen["read"]
     assert clone / "data/local.csv" not in seen["read"]
+    assert seen["held"] and seen["holder"].parent == clone / staging.RUNS
     assert not [path for path in (clone / ".lightcone").glob("runs/*") if path.is_dir()]
