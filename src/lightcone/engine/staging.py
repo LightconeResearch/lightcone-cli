@@ -56,6 +56,10 @@ RUNS = ".lightcone/runs"
 #: Where a run's tasks keep their claims, outcomes and results, from its root.
 TASKS = ".lightcone/tasks"
 
+#: Where a run keeps each result git holds that its recipes read, out of
+#: every folder a recipe writes, from its root.
+GIVEN = ".lightcone/given"
+
 #: The collectors' lock, a directory in the repository's git metadata: made
 #: atomically on every filesystem, and no file of the working tree.
 _LOCK = "lc-collecting"
@@ -171,10 +175,13 @@ def prepare(
         :func:`environments.prepare` warns of.
     """
     read: set[str] = set()
+    results: set[str] = set()
     trees: dict[str, set[str]] = {}
     for file in files:
         (read if file.commit is None else trees.setdefault(file.commit.id, set())).add(file.path)
-    warnings = fill(stage, sorted(read))
+        if file.result and file.commit is None:
+            results.add(file.path)
+    warnings = fill(stage, sorted(read), sorted(results))
     for commit, paths in trees.items():
         warnings += give(stage, commit, sorted(paths))
     runtime, more = environments.prepare(
@@ -183,7 +190,7 @@ def prepare(
     return runtime, warnings + more
 
 
-def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
+def fill(stage: Stage, paths: Sequence[str], results: Sequence[str] = ()) -> list[str]:
     """Expose selected content using pinned annex keys and read-only symlink targets.
 
     Args:
@@ -192,6 +199,10 @@ def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
             whose objects this clone lacks are fetched, as ``lc fetch``
             fetches them: a copy a remote lost leaves git-annex's log, so
             the result is ``missing`` from then on, and made again.
+        results: Those of *paths* that are results. One git holds is a
+            file of the checkout at its place, in a folder the recipes
+            beside it write, so it is moved under :data:`GIVEN` and
+            linked back, as an annexed one is a link to its object.
 
     Returns:
         Fetch failures, for the driver to report while independent tasks run.
@@ -227,6 +238,13 @@ def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
         elif not os.path.lexists(here) and there.is_file():
             here.parent.mkdir(parents=True, exist_ok=True)
             here.symlink_to(there.resolve())
+    for name in sorted(set(results) & wanted - annexed.keys()):
+        here = stage.root / name
+        if here.is_file() and not here.is_symlink():
+            kept = stage.root / GIVEN / name
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            here.rename(kept)
+            here.symlink_to(kept)
     # Build backends may ask git for a version. These link substitutions are
     # execution plumbing, not edits to the commit they should describe.
     tracked = dataset._git([*dataset.PLAIN, "ls-files", "-z"], cwd=stage.root).split("\0")

@@ -754,8 +754,7 @@ def _consume(
     if outcome.status == "made":
         dataset.save(
             root, task.pathspecs, run_record(root, task, dsid, runtime),
-            annexed=[task.path], in_git=[task.record_path],
-            named={task.path: outcome.digest},
+            in_git=[task.record_path], named={task.path: outcome.digest},
         )
         report.made.append(name)
         return
@@ -1007,17 +1006,13 @@ def _require_storable(root: Path, graph: Graph) -> None:
 
     Asked of git for the very paths a run would commit, because the
     rules are files the researcher owns and convergence only appends to:
-    an ignored result is committed by nobody and reported made; one that
-    no line sends to the annex lands in git itself, in every clone
-    forever; one another filter takes (Git LFS) is stored where lc reads
-    and fetches nothing; and a record that leaves git cannot be read on a
-    clone that holds no content. In a clone where git-annex was never set
-    up, no line sends anything to the annex.
-
-    What the attributes settle is refused here, before anything runs. An
-    ``annex.largefiles`` expression can turn on the bytes themselves, so
-    where one decides, what git staged is the answer, and every save
-    checks it (``dataset.save``).
+    an ignored result is committed by nobody and reported made; one
+    another filter takes (Git LFS) is stored where lc reads and fetches
+    nothing; and a record that leaves git cannot be read on a clone that
+    holds no content. Whether a result's bytes go to git or to the annex
+    is the researcher's to say, line by line, and lc stores either. In a
+    clone where git-annex was never set up, though, no line sends
+    anything to the annex, whatever it says.
 
     Raises:
         ProjectError: Naming each such path.
@@ -1025,7 +1020,7 @@ def _require_storable(root: Path, graph: Graph) -> None:
     if not dataset.is_annexed(root):
         raise ProjectError(
             "git-annex is not set up in this clone, so git would commit every result "
-            "to git itself — `lc init` sets it up."
+            "to git itself, whatever .gitattributes says — `lc init` sets it up."
         )
     files = [plan.declared_path(root, task.path) for task in graph.tasks.values()]
     records = [plan.declared_path(root, task.record_path) for task in graph.tasks.values()]
@@ -1050,7 +1045,6 @@ def _require_storable(root: Path, graph: Graph) -> None:
         for path, name, value in zip(listed[::3], listed[1::3], listed[2::3], strict=False)
     }
 
-    unannexed: set[str] = set()
     refusals = [
         f"{path} is git-ignored, so it would never be committed — remove the "
         ".gitignore rule that covers it"
@@ -1060,15 +1054,9 @@ def _require_storable(root: Path, graph: Graph) -> None:
         taken_by = attributes.get((path, "filter"), "unspecified")
         if taken_by not in ("annex", "unspecified", "unset"):
             refusals.append(
-                f"{path} would be stored by `filter={taken_by}`, not git-annex — a "
+                f"{path} would be stored by `filter={taken_by}`, not git or git-annex — a "
                 ".gitattributes line below lightcone's sets its filter"
             )
-        elif taken_by != "annex" or attributes.get((path, "annex.largefiles")) == "nothing":
-            refusals.append(
-                f"{path} would be committed to git itself — the last .gitattributes line "
-                "that matches it does not send it to the annex"
-            )
-            unannexed.add(path)
     for path in records:
         taken_by = attributes.get((path, "filter"), "unspecified")
         if taken_by not in ("annex", "unspecified", "unset"):
@@ -1082,27 +1070,12 @@ def _require_storable(root: Path, graph: Graph) -> None:
             "so, and a record has to stay in git, where a clone with no content can read it"
         )
     if refusals:
-        # Each sub-analysis keeps results in its own folder, which needs
-        # an annex rule just as the project's results do.
-        elsewhere = sorted(
-            {
-                plan.declared_path(root, task.workdir)
-                for task in graph.tasks.values()
-                if task.place.file_path in unannexed and task.workdir != root
-            }
-        )
         raise ProjectError(
             "this project's results would not be stored as lc stores them:\n  "
             + "\n  ".join(refusals)
             + "\n`lc init` adds any of lightcone's .gitattributes lines that is missing. "
             "Where it adds none, a later line overrides them: remove it, or move "
             "lightcone's lines below it."
-            + "".join(
-                f"\nThe analysis in {folder} keeps its results in {folder}/results/: add "
-                f"`{folder}/results/** annex.largefiles=anything` at the end of the "
-                "project's .gitattributes."
-                for folder in elsewhere
-            )
         )
 
 

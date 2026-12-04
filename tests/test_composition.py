@@ -220,42 +220,19 @@ def test_a_file_left_beside_a_declared_analysiss_result_is_not_called_an_edit(
     assert not any("edited while the run was in flight" in w for w in report.warnings)
 
 
-def test_a_declared_analysis_whose_results_nothing_annexes_is_refused(
-    analysis: Callable[..., Path],
+def test_a_declared_analysis_whose_results_nothing_annexes_keeps_them_in_git(
+    analysis: Callable[..., Path], inline: None
 ) -> None:
-    """Lightcone's `.gitattributes` lines annex the project's own
-    `results/`, not `stage`'s: the refusal names the line that does."""
+    """`stage` keeps its results in its own `results/`: where no line
+    sends them to the annex, they are committed to git, as the project's
+    own would be."""
     root = analysis(_DRIVES, {"stage/astra.yaml": _STAGE})
 
-    with pytest.raises(ProjectError) as raised:
-        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    report = engine.materialize(root, ["stage.out#u1"], cluster_id=CLUSTER_ID)
 
-    assert "stage/results/u1/out.txt would be committed to git itself" in str(raised.value)
-    assert "add `stage/results/** annex.largefiles=anything`" in str(raised.value)
-
-
-def test_root_and_sub_analysis_results_each_need_an_annex_rule(
-    analysis: Callable[..., Path],
-) -> None:
-    """A rule for the sub-analysis does not annex the root's results."""
-    attributes = templates.read("gitattributes.tmpl").replace(
-        "results/** annex.largefiles=anything\n", ""
-    )
-    root = analysis(
-        _DRIVES,
-        {
-            "stage/astra.yaml": _STAGE,
-            ".gitattributes": attributes + "stage/results/** annex.largefiles=anything\n",
-        },
-    )
-    result = plan.declared_path(root, plan.build(root).tasks["both#u1"].path)
-
-    with pytest.raises(ProjectError) as raised:
-        engine.materialize(root, [], cluster_id=CLUSTER_ID)
-
-    assert f"{result} would be committed to git itself" in str(raised.value)
-    assert "stage/results/v1" not in str(raised.value)
-    assert "add `" not in str(raised.value)
+    assert report.made == ["stage.out#u1"], (report.failed, report.warnings)
+    stored = dataset._git(["cat-file", "-p", "HEAD:stage/results/u1/out.txt"], cwd=root)
+    assert not stored.startswith("/annex/objects/")
 
 
 def test_a_declared_analysis_git_does_not_hold_is_refused(

@@ -67,6 +67,8 @@ class SourceFile:
 
     path: str
     commit: Commit | None
+    #: It is another result, at its place in a folder the recipes beside it write.
+    result: bool = False
 
     @property
     def run_path(self) -> str:
@@ -295,7 +297,7 @@ def build(root: Path) -> Graph:
         for each in analysis.analyses for item in each.inputs
     }
     result_files = {
-        result.id: SourceFile(result.places[0].file_path, result.commit)
+        result.id: SourceFile(result.places[0].file_path, result.commit, result=True)
         for result in analysis.results
     }
     tasks: dict[ResultId, Task] = {}

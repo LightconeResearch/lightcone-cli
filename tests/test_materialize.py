@@ -957,19 +957,25 @@ def _rules(root: Path, name: str, rewrite: Callable[[str], str]) -> None:
     dataset.save(root, [path], f"rewrite {name}")
 
 
-def test_a_result_no_line_sends_to_the_annex_is_refused(root: Path, inline: None) -> None:
-    """Committed anyway, its bytes would be in git itself, in every clone,
-    for good — and the run would have reported it made."""
+def test_a_result_no_line_sends_to_the_annex_is_committed_to_git(
+    root: Path, inline: None
+) -> None:
+    """Whether a result's bytes go to git or to the annex is the
+    researcher's to say in `.gitattributes`: one no line sends to the
+    annex is committed to git itself, and checked as any other."""
     _rules(
         root,
         ".gitattributes",
         lambda text: "\n".join(line for line in text.splitlines() if "results/" not in line) + "\n",
     )
 
-    with pytest.raises(ProjectError, match="committed to git itself") as raised:
-        engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    assert "results/baseline/first.txt" in str(raised.value)
-    assert "lc init" in str(raised.value)
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["first#baseline", "second#baseline"], report
+    stored = dataset._git(["cat-file", "-p", "HEAD:results/baseline/second.txt"], cwd=root)
+    assert stored == "alpha\n"
+    assert not dataset.status(root)
+    assert engine.check(root, []).up_to_date
 
 
 def test_a_result_git_ignores_is_refused(root: Path, inline: None) -> None:

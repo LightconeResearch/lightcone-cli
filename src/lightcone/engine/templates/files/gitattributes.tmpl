@@ -6,11 +6,16 @@
 # and declared inputs opt out. Last matching line wins.
 #
 # ASTRA's records are exempted back out because they must be readable on
-# a clone that has fetched no annex content. Their line comes last, so no
-# line above it reaches one.
+# a clone that has fetched no annex content. Their line comes after
+# lightcone's other routing lines, so none of them reaches a record.
+#
+# A record names a result's bytes, so git keeps a result as it was made:
+# `-text` stops git converting its line endings, which `core.autocrlf` or a
+# `text` attribute would otherwise do to a result git holds.
 * annex.largefiles=nothing
 * filter=annex
 results/** annex.largefiles=anything
 data/** annex.largefiles=anything
 .datalad/environments/*/image annex.largefiles=anything
 .astra/** annex.largefiles=nothing
+**/results/** -text

@@ -3,9 +3,10 @@
 Storage follows the DataLad model — git carries the pointers and the
 history, git-annex carries the bytes — reached through ordinary ``git``
 and ``git annex`` commands. ``.gitattributes`` routes content: the default
-is ``annex.largefiles=nothing``, and results and declared inputs opt out
-of it, so records and analysis code stay in git while results and data
-go to the annex.
+is ``annex.largefiles=nothing``, so records and analysis code stay in git,
+and results and inputs in ``data/`` go to the annex once they are large
+enough to be worth it. The lines are the researcher's to change, and lc
+stores a result wherever they send it.
 
 Every command goes through :func:`~lightcone.engine.project._run`, the
 same seam convergence uses, so there is one place to monkeypatch and every
@@ -347,7 +348,6 @@ def save(
     paths: Iterable[Path | str],
     message: str,
     *,
-    annexed: Iterable[Path] = (),
     in_git: Iterable[Path] = (),
     named: Mapping[Path, tuple[str, int]] | None = None,
 ) -> bool:
@@ -356,12 +356,12 @@ def save(
     A plain ``git add``: ``.gitattributes`` sets ``filter=annex``, so git's
     own add routes content to the annex and everything else into git.
 
-    What *annexed* and *in_git* name is checked where git staged it before
+    What *in_git* and *named* name is checked where git staged it before
     anything is committed, since that is the one answer to where its bytes
-    go: the lines that route it are the researcher's to edit, an
-    ``annex.largefiles`` expression can turn on the very bytes, and a
-    clone where git-annex was never set up takes no filter at all. Each is
-    asked of git-annex's own lookup in the index.
+    went: the lines that route it are the researcher's to edit, and an
+    ``annex.largefiles`` expression can turn on the very bytes. Each is
+    asked of git-annex's own lookup in the index. A file *named* may have
+    gone to either; its bytes are checked wherever they are.
 
     ``annex.thin`` is set for this add alone, so a result is hard-linked to
     its annex object rather than copied — one copy on disk instead of two.
@@ -374,8 +374,8 @@ def save(
     passed per-add and never written to the repository's config.
 
     A command of the researcher's does write a result in place, in the
-    project or in a probe, which shows it the same file. So what *annexed*
-    names is left read-only once committed: writing it in place is
+    project or in a probe, which shows it the same file. So what *named*
+    names is left read-only once committed to the annex: writing it in place is
     refused, and removing it to write it again leaves the object as it
     was. The file and its object are one, so this is the mode git-annex
     gives any object it keeps. Nothing lc runs makes it writable again;
@@ -417,7 +417,6 @@ def save(
         directory: The repository root.
         paths: What to stage — a path, or a git pathspec.
         message: The commit message.
-        annexed: Files among *paths* whose bytes have to go to the annex.
         in_git: Files among *paths* that have to stay in git.
         named: Expected result hashes and sizes, checked against what was staged.
 
@@ -425,57 +424,90 @@ def save(
         False if there was nothing to commit.
 
     Raises:
-        ProjectError: Naming each file staged where it must not go, with
-            nothing committed and nothing left staged.
+        ProjectError: Naming each file staged where it must not go, or
+            with bytes it was not named by, with nothing committed and
+            nothing left staged.
     """
     relative = [_rel(directory, p) for p in paths]
     annex = ["-c", "annex.thin=true", "-c", "annex.dotfiles=true"]
-    _git([*annex, "add", "-A", "--", *relative], cwd=directory)
-    # Scoped like the commit: foreign staged content must neither count
-    # as "something to commit" here nor be committed below.
-    if _git_ok(["diff", "--cached", "--quiet", "--", *relative], cwd=directory):
-        return False
-    to_annex = [_rel(directory, path) for path in annexed]
     to_git = [_rel(directory, path) for path in in_git]
-    if asked := [*to_annex, *to_git]:
-        looked = project._run(
-            ["git", "annex", "lookupkey", "--batch"],
-            cwd=directory,
-            stdin="".join(f"{path}\n" for path in asked),
-        )
-        if looked.returncode != 0:
-            raise project.ProjectError(
-                f"`git annex lookupkey` failed:\n{looked.stderr.strip()}"
-            )
-        # One line out per path in: its key, or empty for one git holds.
-        key = dict(zip(asked, looked.stdout.split("\n"), strict=False))
-        wrong = [f"{path} was staged in git itself, not the annex"
-                 for path in to_annex if not key.get(path)]
-        wrong += [f"{path} was staged in the annex, where a clone with no content cannot read it"
-                  for path in to_git if key.get(path)]
-        for path, expected in (named or {}).items():
-            stored = key.get(_rel(directory, path), "")
-            if not stored:
-                continue  # already named by the storage routing check
-            sha = re.match(r"SHA256E?-s([0-9]+)--([0-9a-f]{64})(?:\.|$)", stored)
-            if sha:
-                actual = (f"sha256:{sha[2]}", int(sha[1]))
-            else:
-                from lightcone.engine.content import digest_file
+    results = {_rel(directory, path): expected for path, expected in (named or {}).items()}
+    key: dict[str, str] = {}
+    try:
+        # An add that fails may have staged some of the paths already.
+        _git([*annex, "add", "-A", "--", *relative], cwd=directory)
+        # Scoped like the commit: foreign staged content must neither count
+        # as "something to commit" here nor be committed below.
+        if _git_ok(["diff", "--cached", "--quiet", "--", *relative], cwd=directory):
+            return False
+        if asked := [*results, *to_git]:
+            from lightcone.engine.content import digest_file
 
-                actual = digest_file(locations(directory, [stored])[stored])
-            if actual != expected:
-                wrong.append(
-                    f"{_rel(directory, path)} was staged with bytes its record does not name"
-                )
-        if wrong:
-            _git(["reset", "-q", "--", *relative], cwd=directory)
-            raise project.ProjectError(
-                "git would not store these as lc stores them, so nothing was "
-                "committed:\n  " + "\n  ".join(wrong) + "\nThe last .gitattributes line "
-                "that matches each decides, and `lc init` sets up git-annex in a clone "
-                "where it is not."
+            looked = project._run(
+                ["git", "annex", "lookupkey", "--batch"],
+                cwd=directory,
+                stdin="".join(f"{path}\n" for path in asked),
             )
+            if looked.returncode != 0:
+                raise project.ProjectError(
+                    f"`git annex lookupkey` failed:\n{looked.stderr.strip()}"
+                )
+            # One line out per path in: its key, or empty for one git holds.
+            key = dict(zip(asked, looked.stdout.split("\n"), strict=False))
+            wrong = [
+                f"{path} was staged in the annex, where a clone with no content cannot read it"
+                for path in to_git if key.get(path)
+            ]
+            # A file git holds is the blob its index names, which is the
+            # file's own bytes only where hashing the file gives that blob:
+            # a `text` attribute, or core.autocrlf, converts line endings.
+            held = [path for path in results if not key.get(path)]
+            indexed: dict[str, str] = {}
+            hashed: dict[str, str] = {}
+            if held:
+                listed = _git(["ls-files", "-s", "-z", "--", *held], cwd=directory)
+                for entry in filter(None, listed.split("\0")):
+                    stage, name = entry.split("\t", 1)
+                    indexed[name] = stage.split()[1]
+                files = project._run(
+                    ["git", "hash-object", "--no-filters", "--stdin-paths"],
+                    cwd=directory,
+                    stdin="".join(f"{path}\n" for path in held),
+                )
+                if files.returncode != 0:
+                    raise project.ProjectError(
+                        f"`git hash-object` failed:\n{files.stderr.strip()}"
+                    )
+                hashed = dict(zip(held, files.stdout.split(), strict=False))
+            for path, expected in results.items():
+                stored = key.get(path)
+                if not stored and indexed.get(path) != hashed.get(path):
+                    wrong.append(
+                        f"{path} is not, in the index, the file it was staged from: git "
+                        "converts what it holds where a `text`, `eol` or other attribute, or "
+                        "core.autocrlf, says to, so git would hold other bytes than its record "
+                        "names (lightcone's `**/results/** -text` line keeps line endings as "
+                        "they are)"
+                    )
+                    continue
+                if not stored:
+                    actual = digest_file(directory / path)
+                elif sha := re.match(r"SHA256E?-s([0-9]+)--([0-9a-f]{64})(?:\.|$)", stored):
+                    actual = (f"sha256:{sha[2]}", int(sha[1]))
+                else:
+                    actual = digest_file(locations(directory, [stored])[stored])
+                if actual != expected:
+                    wrong.append(f"{path} was staged with bytes its record does not name")
+            if wrong:
+                raise project.ProjectError(
+                    "git would not store these as lc stores them, so nothing was "
+                    "committed:\n  " + "\n  ".join(wrong) + "\nThe last .gitattributes line "
+                    "that matches each decides, and `lc init` sets up git-annex in a clone "
+                    "where it is not."
+                )
+    except BaseException:
+        _git(["reset", "-q", "--", *relative], cwd=directory)
+        raise
     # The annex config rides on the commit too: a partial commit takes
     # the paths' content through the clean filter again, and without the
     # flags that pass would route the bytes by stock rules.
@@ -483,7 +515,7 @@ def save(
     if committed.returncode != 0:
         _git(["reset", "-q", "--", *relative], cwd=directory)
         raise project.ProjectError(f"git could not commit the result: {committed.stderr.strip()}")
-    for kept in (directory / name for name in to_annex):
+    for kept in (directory / name for name in results if key.get(name)):
         kept.chmod(stat.S_IMODE(kept.stat().st_mode) & ~0o222)
     _git(
         ["annex", "sync", "-q", "--only-annex", "--no-pull", "--no-push", "--no-content",

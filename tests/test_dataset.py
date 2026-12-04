@@ -192,7 +192,10 @@ def test_a_committed_result_is_read_only_and_made_again_once_removed(repo: Path)
     result.write_text("a,b\n1,2\n")
     record.write_text("{}\n")
 
-    dataset.save(repo, [result, record], "materialize fit", annexed=[result], in_git=[record])
+    dataset.save(
+        repo, [result, record], "materialize fit",
+        in_git=[record], named={result: content.digest_file(result)},
+    )
 
     kept = _content_object(repo, result)
     assert result.stat().st_ino == kept.stat().st_ino
@@ -292,10 +295,11 @@ def test_save_sees_nothing_to_commit_past_foreign_staged_work(repo: Path) -> Non
     assert not dataset.save(repo, [repo / "results"], "nothing here")
 
 
-def test_a_save_refuses_what_git_staged_where_it_must_not_go(repo: Path) -> None:
+def test_a_save_refuses_a_record_git_staged_in_the_annex(repo: Path) -> None:
     """Where bytes go is what git staged, whatever the attributes seem to
-    say: an expression can turn on the bytes. Refused, nothing is committed
-    and nothing is left staged."""
+    say: an expression can turn on the bytes. A result may go to git or
+    to the annex, but a record has to stay in git. Refused, nothing is
+    committed and nothing is left staged."""
     (repo / ".gitattributes").write_text(
         (repo / ".gitattributes").read_text()
         + "results/** annex.largefiles=largerthan=1kb\n"
@@ -310,10 +314,13 @@ def test_a_save_refuses_what_git_staged_where_it_must_not_go(repo: Path) -> None
     head = dataset.head(repo)
 
     with pytest.raises(project.ProjectError) as raised:
-        dataset.save(repo, [result, record], "fit", annexed=[result], in_git=[record])
+        dataset.save(
+            repo, [result, record], "fit",
+            in_git=[record], named={result: content.digest_file(result)},
+        )
 
-    assert "results/fit.csv was staged in git itself" in str(raised.value)
     assert ".astra/records/fit.json was staged in the annex" in str(raised.value)
+    assert "results/fit.csv" not in str(raised.value)
     assert dataset.head(repo) == head
     assert not dataset._git(["diff", "--cached", "--name-only"], cwd=repo).strip()
 
@@ -1196,17 +1203,113 @@ def test_ghs_own_credentials_are_offered_where_it_is_installed(
     assert "credential.https://github.com.helper=!gh auth git-credential" in dataset.reaching(repo)
 
 
-@pytest.mark.parametrize("backend", ["SHA256E", "MD5E"])
+def _results_in_git(repo: Path, *more: str) -> None:
+    attributes = repo / ".gitattributes"
+    lines = ("results/** annex.largefiles=nothing", *more)
+    attributes.write_text(attributes.read_text() + "".join(f"{line}\n" for line in lines))
+    dataset.save(repo, [attributes], "keep results in git")
+
+
+def test_a_result_git_holds_keeps_its_line_endings(repo: Path) -> None:
+    """A record names the bytes the recipe wrote. `core.autocrlf` would
+    have git store a CRLF table with LF, which no clone could match with
+    its record, and lightcone's `-text` line stops it."""
+    _results_in_git(repo)
+    dataset._git(["config", "core.autocrlf", "input"], cwd=repo)
+    path = repo / "results" / "table.csv"
+    path.write_bytes(b"a,b\r\n1,2\r\n")
+
+    assert dataset.save(repo, [path], "table", named={path: content.digest_file(path)})
+
+    stored = subprocess.run(
+        ["git", "cat-file", "blob", "HEAD:results/table.csv"],
+        cwd=repo, capture_output=True, check=True,
+    ).stdout
+    assert stored == b"a,b\r\n1,2\r\n"
+
+
+def test_a_line_that_converts_a_results_line_endings_is_refused_by_name(repo: Path) -> None:
+    """A researcher's `text` line below lightcone's converts them anyway:
+    the bytes are the record's, but not the ones git would hold."""
+    _results_in_git(repo, "*.csv text")
+    path = repo / "results" / "table.csv"
+    path.write_bytes(b"a,b\r\n1,2\r\n")
+    head = dataset.head(repo)
+
+    with pytest.raises(project.ProjectError, match="not, in the index, the file it was staged"):
+        dataset.save(repo, [path], "table", named={path: content.digest_file(path)})
+
+    assert dataset.head(repo) == head
+    assert not dataset._git(["diff", "--cached", "--name-only"], cwd=repo).strip()
+
+
+def test_a_result_git_holds_stays_writable(repo: Path) -> None:
+    """Read-only guards an annex object that is the result's own file; a
+    file git holds is a copy of its blob, and writing it changes no commit."""
+    _results_in_git(repo)
+    path = repo / "results" / "fit.csv"
+    path.write_text("a,b\n")
+
+    dataset.save(repo, [path], "fit", named={path: content.digest_file(path)})
+
+    path.write_text("a,b\n1,2\n")
+    assert dataset._git(["cat-file", "-p", "HEAD:results/fit.csv"], cwd=repo) == "a,b\n"
+
+
+def test_an_add_that_fails_leaves_nothing_staged(repo: Path) -> None:
+    """git stages what it can of an add it then fails: an ignored path among
+    others is refused only once the others are in the index."""
+    (repo / ".gitignore").write_text("results/ignored.txt\n")
+    dataset.save(repo, [repo / ".gitignore"], "ignore one")
+    kept, ignored = repo / "results" / "kept.txt", repo / "results" / "ignored.txt"
+    kept.write_text("a\n")
+    ignored.write_text("b\n")
+
+    with pytest.raises(project.ProjectError):
+        dataset.save(repo, [kept, ignored], "both")
+
+    assert not dataset._git(["diff", "--cached", "--name-only"], cwd=repo).strip()
+
+
+def test_a_check_that_fails_leaves_nothing_staged(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever stops a save between its add and its commit, the index is
+    as the save found it."""
+    _results_in_git(repo)
+    path = repo / "results" / "fit.csv"
+    path.write_text("a,b\n")
+    real = project._run
+
+    def failing(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[:2] == ["git", "hash-object"]:
+            return subprocess.CompletedProcess(argv, 1, "", "no such object")
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(project, "_run", failing)
+
+    with pytest.raises(project.ProjectError, match="hash-object"):
+        dataset.save(repo, [path], "fit", named={path: content.digest_file(path)})
+
+    assert not dataset._git(["diff", "--cached", "--name-only"], cwd=repo).strip()
+
+
+@pytest.mark.parametrize("backend", ["SHA256E", "MD5E", "git"])
 def test_save_checks_staged_content_against_the_workers_digest(repo: Path, backend: str) -> None:
-    """A replacement between execution and add cannot acquire a false record."""
-    dataset._git(["config", "annex.backend", backend], cwd=repo)
+    """A replacement between execution and add cannot acquire a false
+    record, whether the annex holds the result, under either kind of
+    key, or git does."""
+    if backend == "git":
+        _results_in_git(repo)
+    else:
+        dataset._git(["config", "annex.backend", backend], cwd=repo)
     path = repo / "results/made.txt"
     path.write_text("the bytes actually staged\n")
     before = dataset.head(repo)
     with pytest.raises(project.ProjectError, match="bytes its record does not name"):
-        dataset.save(repo, [path], "must not commit", annexed=[path],
-                     named={path: ("sha256:" + "0" * 64, 1)})
+        dataset.save(repo, [path], "must not commit", named={path: ("sha256:" + "0" * 64, 1)})
     assert dataset.head(repo) == before
     assert not dataset._git(["diff", "--cached", "--name-only"], cwd=repo).strip()
-    assert dataset.save(repo, [path], "true digest", annexed=[path],
-                        named={path: content.digest_file(path)})
+    assert dataset.save(repo, [path], "true digest", named={path: content.digest_file(path)})
+    stored = dataset._git(["cat-file", "-p", "HEAD:results/made.txt"], cwd=repo)
+    assert (stored == "the bytes actually staged\n") == (backend == "git")
