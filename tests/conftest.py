@@ -216,7 +216,7 @@ def tools(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     hermetic — no network, no real resolution, no subprocesses.
 
     Models each tool's observable effect: ``uv lock`` writes ``uv.lock``,
-    ``uv sync`` materializes ``.venv``, ``git init`` makes ``.git``,
+    ``uv sync`` materializes ``.venv``, ``git init`` makes a repository,
     ``git annex init`` marks the repository annexed. The ``--check``
     probes and ``git config --get annex.uuid`` answer from what those
     left behind — enough for the convergence tests; drift is exercised by
@@ -249,7 +249,9 @@ def tools(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
         elif argv[:2] == ["uv", "sync"]:
             (project / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
         elif argv[:2] == ["git", "init"]:
-            (cwd / ".git").mkdir(exist_ok=True)
+            # A real one: convergence asks ASTRA to read the analysis, and
+            # ASTRA reads it only in the working tree of a repository.
+            _must(_real_run(["git", "init", "-q"], cwd=cwd), argv)
         elif argv[:3] == ["git", "annex", "init"]:
             annexed.add(_repo(cwd))
         elif argv[:2] == ["git", "config"] and argv[-1] == "annex.uuid":
@@ -385,7 +387,7 @@ def analysis(tmp_path: Path, real_tools: None) -> Callable[..., Path]:
             'requires-python = ">=3.11"\ndependencies = []\n'
         )
         (root / ".python-version").write_text(templates.python_version())
-        (root / ".gitattributes").write_text(templates.read("gitattributes.tmpl"))
+        (root / ".gitattributes").write_text(annexed_attributes())
         (root / ".gitignore").write_text(templates.read("gitignore.tmpl"))
         (root / "astra.yaml").write_text(textwrap.dedent(spec))
         for name, text in (files or {}).items():
@@ -407,6 +409,18 @@ def analysis(tmp_path: Path, real_tools: None) -> Callable[..., Path]:
         return root
 
     return build
+
+
+def annexed_attributes() -> str:
+    """lightcone's `.gitattributes`, with every result and input in `data/` sent to the annex.
+
+    Most of the suite is about bytes the annex holds, and its files are a
+    few bytes long, which lightcone's own limits keep in git. A researcher
+    can send them to the annex with the same change.
+    """
+    return templates.read("gitattributes.tmpl").replace(
+        "annex.largefiles=largerthan=100kb", "annex.largefiles=anything"
+    )
 
 
 def clone_of(root: Path, into: Path) -> Path:

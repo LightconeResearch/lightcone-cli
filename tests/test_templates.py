@@ -118,13 +118,15 @@ def test_a_pattern_inside_a_comment_does_not_count_as_present() -> None:
 def test_gitattributes_routes_content_to_the_annex_and_everything_else_to_git() -> None:
     """The whole storage policy. The default line is the load-bearing one:
     `git annex add` annexes whatever it is handed, so without it the
-    documented save turns analysis code into read-only symlinks."""
+    documented save turns analysis code into read-only symlinks. Results
+    and data go to the annex only once the annex is worth it."""
     entries = templates.entries("gitattributes.tmpl")
     assert entries[0] == "* annex.largefiles=nothing"
-    assert "results/** annex.largefiles=anything" in entries
-    assert "data/** annex.largefiles=anything" in entries
+    assert "**/results/** annex.largefiles=largerthan=100kb" in entries
+    assert "**/data/** annex.largefiles=largerthan=100kb" in entries
     assert ".astra/** annex.largefiles=nothing" in entries
-    assert entries[-1] == "**/results/** -text"
+    assert "**/results/** -text" in entries
+    assert entries[-1] == "**/README.md annex.largefiles=nothing"
 
 
 def test_gitattributes_exceptions_come_after_the_default() -> None:
@@ -132,8 +134,64 @@ def test_gitattributes_exceptions_come_after_the_default() -> None:
     would silently take the annex back out of the picture."""
     entries = templates.entries("gitattributes.tmpl")
     assert entries.index("* annex.largefiles=nothing") < entries.index(
-        "results/** annex.largefiles=anything"
+        "**/results/** annex.largefiles=largerthan=100kb"
     )
+
+
+def test_a_value_the_researcher_changed_is_left_as_it_is() -> None:
+    """Where results go is theirs to say: a line with lightcone's pattern
+    and attributes is lightcone's line, whatever its value, and appending
+    the template's below it would undo the change."""
+    changed = templates.read("gitattributes.tmpl").replace(
+        "**/results/** annex.largefiles=largerthan=100kb", "**/results/** annex.largefiles=nothing"
+    )
+    assert templates.missing("gitattributes.tmpl", changed) == []
+    assert templates.gitattributes_repair(changed) is None
+    assert templates.gitattributes_disorder(changed) == ""
+
+
+def test_a_value_changed_beside_another_attribute_is_left_as_it_is() -> None:
+    """A line is lightcone's where its pattern sets the attribute lightcone's
+    sets, whatever else it sets beside it."""
+    changed = templates.read("gitattributes.tmpl").replace(
+        "**/results/** annex.largefiles=largerthan=100kb",
+        "**/results/** annex.largefiles=nothing diff=csv",
+    )
+    assert templates.gitattributes_repair(changed) is None
+
+
+def test_a_sub_analysis_outputs_line_above_lightcones_is_disorder() -> None:
+    """lightcone's `**/results/**` reaches every analysis's results, so it
+    would take a sub-analysis output's back too."""
+    line = templates.output_line('"my stage/results/**/fit.png"', "figure")
+    text = line + "\n" + templates.read("gitattributes.tmpl")
+    assert templates.gitattributes_disorder(text, [line]) != ""
+    data = templates.output_line("data/results/**/fit.png", "figure")
+    assert templates.gitattributes_disorder(templates.gitattributes([data]), [data]) == ""
+
+
+def test_a_line_lightcone_appends_below_the_outputs_is_in_order() -> None:
+    """A line lightcone's template gains later lands below every output's,
+    which it does not narrow."""
+    line = templates.output_line("results/**/fit.png", "figure")
+    latest = templates.entries("gitattributes.tmpl")[-1]
+    text = templates.gitattributes([line]).replace(latest + "\n", "")
+    repaired = templates.gitattributes_repair(text, [line])
+    assert repaired is not None
+    assert repaired.splitlines()[-1] == latest
+    assert templates.gitattributes_disorder(text, [line]) == ""
+
+
+def test_a_changed_pattern_is_another_line() -> None:
+    """A line with another pattern covers other files, so lightcone's own
+    is still missing, and is appended."""
+    changed = templates.read("gitattributes.tmpl").replace(
+        "**/results/** annex.largefiles=largerthan=100kb\n",
+        "results/*.csv annex.largefiles=nothing\n",
+    )
+    assert templates.missing("gitattributes.tmpl", changed) == [
+        "**/results/** annex.largefiles=largerthan=100kb"
+    ]
 
 
 def test_gitattributes_repair_appends_what_a_users_own_file_lacks() -> None:
@@ -144,6 +202,43 @@ def test_gitattributes_repair_appends_what_a_users_own_file_lacks() -> None:
     assert repaired.startswith("*.fits filter=lfs\n\n")
     assert templates.missing("gitattributes.tmpl", repaired) == []
     assert templates.gitattributes_repair(templates.read("gitattributes.tmpl")) is None
+
+
+def test_an_outputs_pattern_covers_every_result_of_it() -> None:
+    """One line per output, whatever its universes, in its analysis's folder."""
+    assert templates.results_pattern("results/u1/fit.png", "universes.u1") == "results/**/fit.png"
+    assert templates.results_pattern("results/fit.png", None) == "results/**/fit.png"
+    assert (
+        templates.results_pattern("stage/results/u1/fit.png", "stage.universes.u1")
+        == "stage/results/**/fit.png"
+    )
+    # A space would end the pattern, and the rest would be read as attributes;
+    # a bracket, a star or a hash would be read as a wildcard or a comment.
+    assert (
+        templates.results_pattern("my stage/results/fit.png", None)
+        == '"my stage/results/**/fit.png"'
+    )
+    assert templates.results_pattern("#a[1]*/results/fit.png", None) == (
+        r"\#a\[1\]\*/results/**/fit.png"
+    )
+    assert templates.results_pattern('a "b"\\c/results/fit.png', None) == (
+        r'"a \"b\"\\\\c/results/**/fit.png"'
+    )
+
+
+def test_an_outputs_line_goes_by_its_type() -> None:
+    """What people read stays in git up to 2 MB; data goes to the annex over 100 KB."""
+    for read in ("figure", "metric", "table", "report"):
+        assert templates.output_line("results/**/x.png", read).endswith("=largerthan=2mb")
+    assert templates.output_line("results/**/x.h5", "data").endswith("=largerthan=100kb")
+
+
+def test_an_outputs_line_above_lightcones_is_disorder() -> None:
+    """lightcone's `results/**` line below it would take its results back."""
+    line = templates.output_line("results/**/fit.png", "figure")
+    text = line + "\n" + templates.read("gitattributes.tmpl")
+    assert templates.gitattributes_disorder(text, [line]) != ""
+    assert templates.gitattributes_disorder(templates.gitattributes([line]), [line]) == ""
 
 
 def test_a_file_the_repair_can_fix_reports_no_disorder() -> None:
@@ -159,7 +254,7 @@ def test_an_opt_out_the_defaults_would_land_below_is_named() -> None:
     `results/` into the annex gets `* annex.largefiles=nothing` appended
     *after* it, and last-match-wins then routes every result into git as a
     plain blob — while convergence reports the file repaired."""
-    misplaced = templates.gitattributes_disorder("results/** annex.largefiles=anything\n")
+    misplaced = templates.gitattributes_disorder("**/results/** annex.largefiles=anything\n")
     assert misplaced == "* annex.largefiles=nothing"
 
 
@@ -171,8 +266,8 @@ def test_a_gitattributes_written_by_an_earlier_template_still_converges() -> Non
     earlier = (
         "* annex.largefiles=nothing\n"
         "* filter=annex\n"
-        "results/** annex.largefiles=anything\n"
-        "data/** annex.largefiles=anything\n"
+        "**/results/** annex.largefiles=anything\n"
+        "**/data/** annex.largefiles=anything\n"
         ".datalad/environments/*/image annex.largefiles=anything\n"
     )
     assert templates.gitattributes_disorder(earlier) == ""
@@ -182,7 +277,7 @@ def test_a_hand_written_file_already_in_the_right_order_needs_nothing() -> None:
     """Judged on meaning, not on who wrote it — and only lines setting the
     *same* attribute can be out of order with each other, so the
     `* filter=annex` the repair appends below these two is not disorder."""
-    ordered = "* annex.largefiles=nothing\nresults/** annex.largefiles=anything\n"
+    ordered = "* annex.largefiles=nothing\n**/results/** annex.largefiles=anything\n"
     assert templates.gitattributes_disorder(ordered) == ""
 
 

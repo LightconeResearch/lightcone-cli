@@ -2,20 +2,29 @@
 #
 # `filter=annex` is what makes an ordinary `git add` route content to the
 # annex, so nobody has to run git-annex by hand. `annex.largefiles` then
-# decides what counts as content: the default is nothing, and only results
-# and declared inputs opt out. Last matching line wins.
+# decides what counts as content: by default nothing, so code and documents
+# stay in git. A result, in the `results/` of any analysis, or an input, in
+# its `data/`, goes to the annex once it is over 100 KB; below that the
+# annex is not worth it, and git keeps it.
+# Last matching line wins. `lc init` adds back a line whose pattern is
+# missing, and leaves a value that was changed as it is.
 #
 # ASTRA's records are exempted back out because they must be readable on
 # a clone that has fetched no annex content. Their line comes after
-# lightcone's other routing lines, so none of them reaches a record.
+# lightcone's other routing lines, so none of them reaches a record; the
+# outputs' lines below reach results alone.
 #
 # A record names a result's bytes, so git keeps a result as it was made:
 # `-text` stops git converting its line endings, which `core.autocrlf` or a
 # `text` attribute would otherwise do to a result git holds.
+#
+# A README is for reading, on GitHub and in a plain clone, so it stays in
+# git whatever its size, in `data/` and `results/` too.
 * annex.largefiles=nothing
 * filter=annex
-results/** annex.largefiles=anything
-data/** annex.largefiles=anything
+**/results/** annex.largefiles=largerthan=100kb
+**/data/** annex.largefiles=largerthan=100kb
 .datalad/environments/*/image annex.largefiles=anything
 .astra/** annex.largefiles=nothing
 **/results/** -text
+**/README.md annex.largefiles=nothing

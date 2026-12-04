@@ -25,7 +25,7 @@ import pytest
 from astra.api import Bytes
 from conftest import CLUSTER_ID, _Inline, clone_of, locked_version, with_idna
 
-from lightcone.engine import content, dataset, identity, plan, staging
+from lightcone.engine import content, dataset, identity, plan, staging, templates
 from lightcone.engine import materialize as engine
 from lightcone.engine.project import ProjectError, child_env
 from lightcone.engine.worker import TaskOutcome
@@ -978,6 +978,50 @@ def test_a_result_no_line_sends_to_the_annex_is_committed_to_git(
     assert engine.check(root, []).up_to_date
 
 
+def _typed(analysis: Callable[..., Path], plot: int, *, lines: bool = True) -> Path:
+    """A figure of *plot* bytes and 150 KB of data, with `lc init`'s lines for them or not."""
+    spec = f"""
+spec_version: "0.1.0"
+outputs:
+  plot:
+    type: figure
+    format: svg
+    recipe:
+      command: printf '%0{plot}d' 0 > {{output}}
+  samples:
+    type: data
+    format: txt
+    recipe:
+      command: printf '%0150000d' 0 > {{output}}
+"""
+    outputs = [
+        templates.output_line("results/**/plot.svg", "figure"),
+        templates.output_line("results/**/samples.txt", "data"),
+    ]
+    attributes = templates.gitattributes(outputs if lines else ())
+    return analysis(spec, {".gitattributes": attributes})
+
+
+def _annexed(root: Path, path: str) -> bool:
+    return dataset._git(["cat-file", "-p", f"HEAD:{path}"], cwd=root).startswith(
+        "/annex/objects/"
+    )
+
+
+def test_a_figure_stays_in_git_where_data_of_its_size_goes_to_the_annex(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """Each by its output's line: what people read stays in git up to
+    2 MB, and data goes to the annex over 100 KB."""
+    root = _typed(analysis, 150_000)
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert sorted(report.made) == ["plot", "samples"], report
+    assert not _annexed(root, "results/plot.svg")
+    assert _annexed(root, "results/samples.txt")
+
+
 def test_a_result_git_ignores_is_refused(root: Path, inline: None) -> None:
     """`git add` skips an ignored path without a word."""
     _rules(root, ".gitignore", lambda text: text + "results/baseline/second.*\n")
@@ -1156,6 +1200,22 @@ def test_a_file_a_recipe_writes_beside_its_result_is_not_the_results(
     assert any(
         "results/fit.txt.idx" in w and "discarded undeclared" in w for w in report.warnings
     ), report.warnings
+
+
+def test_a_file_git_holds_beside_a_result_is_not_called_one_a_recipe_wrote(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A README in `results/` is in the run's checkout as the commit has it,
+    in git: no recipe wrote it, and the run says nothing of it."""
+    root = analysis(
+        _BESIDE.replace(" && echo index > {output}.idx", ""),
+        {"results/README.md": "the scaffold\n"},
+    )
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["fit"], (report.failed, report.warnings)
+    assert not any("discarded undeclared" in w for w in report.warnings), report.warnings
 
 
 # ---- the commit message ----------------------------------------------------

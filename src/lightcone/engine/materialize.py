@@ -697,12 +697,16 @@ def materialize(
             else:
                 stage.busy = False
                 # Extra files remain private to this run and are discarded with it.
+                # One git holds, a README say, is the commit's, which no recipe wrote.
                 owned = {task.path for task in prepared.tasks.values()}
+                tracked = dataset._git([*dataset.PLAIN, "ls-files", "-z"], cwd=stage.root)
+                kept = set(tracked.split("\0"))
                 extras = sorted({
-                    str(path.relative_to(stage.root))
+                    name
                     for folder in {task.path.parent for task in prepared.tasks.values()}
                     for path in folder.rglob("*")
                     if path.is_file() and not path.is_symlink() and path not in owned
+                    and (name := str(path.relative_to(stage.root))) not in kept
                 })
                 if extras:
                     report.warnings.append(

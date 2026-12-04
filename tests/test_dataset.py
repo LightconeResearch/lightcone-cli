@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import annexed_attributes
 
 from lightcone.engine import content, dataset, project, templates
 
@@ -32,7 +33,7 @@ def repo(tmp_path: Path, real_tools: None) -> Path:
     root = tmp_path / "demo"
     (root / "results").mkdir(parents=True)
     (root / "data").mkdir()
-    (root / ".gitattributes").write_text(templates.read("gitattributes.tmpl"))
+    (root / ".gitattributes").write_text(annexed_attributes())
     dataset.init_git(root)
     for key, value in (("user.email", "t@example.com"), ("user.name", "Test")):
         dataset._git(["config", key, value], cwd=root)
@@ -1208,6 +1209,60 @@ def _results_in_git(repo: Path, *more: str) -> None:
     lines = ("results/** annex.largefiles=nothing", *more)
     attributes.write_text(attributes.read_text() + "".join(f"{line}\n" for line in lines))
     dataset.save(repo, [attributes], "keep results in git")
+
+
+@pytest.mark.parametrize("folder", ["stage", "my stage", "#a[1]*", 'q "b"\\c'])
+def test_an_outputs_line_reaches_its_results_whatever_its_folder_is_called(
+    repo: Path, folder: str
+) -> None:
+    """An analysis's folder may hold any character, and git reads the line
+    `lc init` writes for its output as reaching that output's results."""
+    place = f"{folder}/results/u1/fit.png"
+    pattern = templates.results_pattern(place, "universes.u1")
+    attributes = repo / ".gitattributes"
+    attributes.write_text(
+        attributes.read_text() + templates.output_line(pattern, "figure") + "\n"
+    )
+
+    asked = subprocess.run(
+        ["git", "check-attr", "-z", "annex.largefiles", "--", place, f"{folder}/results/fit.png"],
+        cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.split("\0")
+
+    assert asked[2] == asked[5] == "largerthan=2mb"
+
+
+def test_every_analysiss_results_and_inputs_go_by_size(tmp_path: Path) -> None:
+    """A sub-analysis's `results/` and `data/` are reached from the moment
+    it is declared, before `lc init` gives its outputs lines of their own."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitattributes").write_text(templates.read("gitattributes.tmpl"))
+    paths = ["data/a.csv", "search/data/gaia/a.csv", "results/u1/a.csv", "search/results/u1/a.csv"]
+
+    asked = subprocess.run(
+        ["git", "check-attr", "-z", "annex.largefiles", "--", *paths],
+        cwd=tmp_path, capture_output=True, text=True, check=True,
+    ).stdout.split("\0")
+
+    assert asked[2::3] == ["largerthan=100kb"] * len(paths)
+
+
+def test_a_readme_stays_in_git_wherever_it_is_and_whatever_its_size(repo: Path) -> None:
+    """It is for reading, on GitHub and in a plain clone: lightcone's last
+    line keeps it in git, though the lines above send everything else in
+    `data/` and `results/` to the annex."""
+    readmes = [repo / "data" / "README.md", repo / "results" / "README.md"]
+    for readme in readmes:
+        readme.write_text("x" * 200_000)
+    catalog = repo / "data" / "catalog.csv"
+    catalog.write_text("a,b\n")
+
+    dataset.save(repo, [*readmes, catalog], "documents")
+
+    for name in ("data/README.md", "results/README.md"):
+        assert dataset._git(["cat-file", "-p", f"HEAD:{name}"], cwd=repo).startswith("xxx")
+    stored = dataset._git(["cat-file", "-p", "HEAD:data/catalog.csv"], cwd=repo)
+    assert stored.startswith("/annex/objects/")
 
 
 def test_a_result_git_holds_keeps_its_line_endings(repo: Path) -> None:
