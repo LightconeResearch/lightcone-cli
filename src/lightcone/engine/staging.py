@@ -25,7 +25,9 @@ driver has stopped.
 
 Successful runs remove their checkout. Interrupted or uncollected runs are
 kept, locked in git, since an unreported worker may still be writing. We do
-not guess liveness from a PID, elapsed time, or a reused allocation name.
+not guess liveness from a PID, elapsed time, or a reused allocation name:
+the researcher says a run has stopped by collecting it (:func:`retained`),
+which commits what its tasks finished and removes the checkout.
 """
 
 from __future__ import annotations
@@ -109,6 +111,26 @@ def take(root: Path, commit: str) -> Stage:
         cwd=root,
     )
     return Stage(root, tree, commit, branch)
+
+
+def retained(root: Path, run: str) -> Stage:
+    """Take up a run's checkout that its driver left behind.
+
+    Args:
+        root: The researcher's project root.
+        run: The checkout's name under :data:`RUNS`.
+
+    Returns:
+        The checkout, to be collected into the branch checked out now.
+
+    Raises:
+        ProjectError: If no run of that name is retained here.
+    """
+    tree = root / RUNS / run
+    if not run or "/" in run or not (tree / ".git").is_file():
+        raise ProjectError(f"no run `{run}` is retained in {root / RUNS}")
+    branch = dataset._git(["rev-parse", "--symbolic-full-name", "HEAD"], cwd=root).strip()
+    return Stage(root, tree, dataset.head(tree), branch)
 
 
 def fill(stage: Stage, paths: Sequence[str], *, probe: bool = False) -> list[str]:

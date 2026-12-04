@@ -43,7 +43,7 @@ from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
 if TYPE_CHECKING:
-    from astra.api import Place, Result, Source, Status, StatusReport
+    from astra.api import Place, ResolvedAnalysis, Result, Source, Status, StatusReport
 
 #: A result's id, as ASTRA gives it — ``fit#baseline``, or ``fit`` for an
 #: output built once; ``stage.fit#u1`` for a sub-analysis's result — which
@@ -278,6 +278,49 @@ def build(root: Path) -> Graph:
             f"the analysis `{elsewhere[0]}` is declared from another repository, and lc "
             "reads other commits from the project's own history only."
         )
+    return Graph(
+        tasks=_tasks(root, analysis),
+        checked=report,
+        specs=tuple(
+            posixpath.normpath(posixpath.join(each.folder, SPEC_FILENAME))
+            for each in analysis.analyses
+            if each.commit is None
+        ),
+        inputs={
+            # A ref is its analysis's key, its collection and its id.
+            ".".join(filter(None, (each.key, item.ref.rpartition(".")[2]))): (item.ref, item.path)
+            for each in analysis.analyses if each.commit is None
+            for item in each.inputs
+        },
+        notes=tuple(note.message for note in analysis.notes
+                    if note.code == "CODE_OUTSIDE_ANALYSIS"),
+    )
+
+
+def tasks(root: Path) -> dict[ResultId, Task]:
+    """Read the tasks of a project's analysis without asking ASTRA's checker.
+
+    What collecting a retained run needs and nothing more: its tasks'
+    places, records and sources, in ASTRA's order.
+
+    Args:
+        root: The project root.
+
+    Returns:
+        One task per result the tree's analysis builds, by id.
+
+    Raises:
+        ProjectError: If there is no analysis or ASTRA finds it invalid.
+    """
+    from astra import api
+
+    with asking_astra(root):
+        analysis = api.resolve(root, commits=COMMITS)
+    return _tasks(root, analysis)
+
+
+def _tasks(root: Path, analysis: ResolvedAnalysis) -> dict[ResultId, Task]:
+    """One task per result an analysis builds, rooted at *root*, in ASTRA's order."""
     outputs = {
         output.ref: (each.folder, output) for each in analysis.analyses for output in each.outputs
     }
@@ -298,23 +341,7 @@ def build(root: Path) -> Graph:
                 else {}
             ),
         )
-    return Graph(
-        tasks=tasks,
-        checked=report,
-        specs=tuple(
-            posixpath.normpath(posixpath.join(each.folder, SPEC_FILENAME))
-            for each in analysis.analyses
-            if each.commit is None
-        ),
-        inputs={
-            # A ref is its analysis's key, its collection and its id.
-            ".".join(filter(None, (each.key, item.ref.rpartition(".")[2]))): (item.ref, item.path)
-            for each in analysis.analyses if each.commit is None
-            for item in each.inputs
-        },
-        notes=tuple(note.message for note in analysis.notes
-                    if note.code == "CODE_OUTSIDE_ANALYSIS"),
-    )
+    return tasks
 
 
 @contextmanager

@@ -8,15 +8,17 @@ Once every task reports, the driver collects successes and commits each
 result with its record, in graph order. Failures never touch the researcher's
 tree. Interruption keeps the checkout because a remote subprocess may still
 be writing; collection conflicts keep it because it holds uncollected work.
+Once its tasks have stopped, `collect` commits what a retained run finished.
 """
 
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shlex
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -29,6 +31,7 @@ from lightcone.engine import (
     dataset,
     environments,
     identity,
+    image,
     plan,
     project,
     staging,
@@ -36,7 +39,7 @@ from lightcone.engine import (
 )
 from lightcone.engine.execution_resources import TaskResources, worker_capacities
 from lightcone.engine.plan import Graph, ResultId, Task
-from lightcone.engine.project import ProjectError
+from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
 if TYPE_CHECKING:
     from astra.api import Status
@@ -662,22 +665,10 @@ def materialize(
                 # A resubmission can report failure while its original worker
                 # still writes. Its claim, unlike that reply, proves no completion.
                 raise ProjectError("a task attempt may still be running; no results were collected")
-            # Dask's delivery order need not be dependency order. All readers have
-            # finished, so collection follows ASTRA's order, including partial success.
-            made = [graph.tasks[key] for key, outcome in outcomes.items()
-                    if outcome.status == "made"]
-            destinations = [path for task in made for path in (task.path, task.record_path)]
             # Until collection ends, the run tree holds results nowhere else has.
             stage.busy = True
-            with staging.collecting(stage, destinations):
-                for key, original in graph.tasks.items():
-                    if (outcome := outcomes.get(key)) is None:
-                        continue
-                    if outcome.status == "made":
-                        with staging.collect(prepared.tasks[key], original):
-                            _consume(root, original, outcome, dsid, runtime, report)
-                    else:
-                        _consume(root, original, outcome, dsid, runtime, report)
+            archive = runtime.archive if runtime.mode == "containerized" else None
+            _collect(stage, graph.tasks, prepared.tasks, outcomes, dsid, archive, report)
             stage.busy = False
             # Extra files remain private to this run and are discarded with it.
             owned = {task.path for task in prepared.tasks.values()}
@@ -690,6 +681,104 @@ def materialize(
                     "discarded undeclared files from the run: " + ", ".join(extras)
                 )
             return report
+
+
+def collect(root: Path, runs: Sequence[str]) -> MaterializeReport:
+    """Commit what retained runs finished, once nothing of theirs still runs.
+
+    A run whose driver stopped before every task reported — killed at the
+    end of its allocation, interrupted — keeps its checkout, and in it
+    each finished task's outcome and result. Collecting one takes in every
+    result a task made there, as its driver would have: checked against
+    the hash its task reported, committed with the record the task wrote,
+    in graph order. What did not finish is left to the next run, and the
+    checkout is removed. Only the researcher knows a run's tasks have
+    stopped, so naming a run here is saying so.
+
+    Args:
+        root: The project root.
+        runs: Retained runs, by the name of their checkout under
+            ``.lightcone/runs/``.
+
+    Returns:
+        Each result collected as made; a payload that is not what its
+        task reported as failed.
+
+    Raises:
+        ProjectError: If a run is not retained here, or collection is
+            refused; the checkout is then kept.
+    """
+    project.require_git()
+    project.require_git_annex()
+    dataset.require_committer(root)
+    dsid = dataset.dataset_id(root)
+    report = MaterializeReport()
+    for run in runs:
+        stage = staging.retained(root, run)
+        # The tasks the run's commit declares, read where ASTRA can read
+        # them: a run's checkout holds its inputs as links into the annex.
+        changed = dataset._git(["diff", "--name-only", "-z", stage.commit, "HEAD"], cwd=root)
+        if moved := sorted(path for path in changed.split("\0")
+                           if posixpath.basename(path) == SPEC_FILENAME):
+            raise ProjectError(
+                f"the analysis changed since run `{run}` started ({', '.join(moved)}), so "
+                "what it made is not placed by the analysis here; its checkout is kept"
+            )
+        tasks = {key: task.at(stage.root) for key, task in plan.tasks(root).items()}
+        outcomes = {}
+        turned_away: set[ResultId] = set()
+        for key, task in tasks.items():
+            receipt = staging.folder(task) / "outcome.json"
+            if not receipt.is_file():
+                continue
+            outcome = worker.TaskOutcome.read(receipt)
+            if outcome.status != "made":
+                continue
+            if refused := [dep for dep in task.depends_on if dep in turned_away]:
+                turned_away.add(key)
+                report.blocked.append(key)
+                report.warnings.append(f"{key}: made from {', '.join(refused)}, not collected")
+            elif content.digest_file(staging.folder(task) / "result") != outcome.digest:
+                turned_away.add(key)
+                report.failed.append(key)
+                report.warnings.append(f"{key}: its retained bytes are not those its task made")
+            else:
+                outcomes[key] = outcome
+        archive = (
+            image.archive_path(stage.root, image.tag(stage.root)).relative_to(stage.root).as_posix()
+            if project.mode(stage.root) == "containerized" else None
+        )
+        _collect(stage, {key: task.at(root) for key, task in tasks.items()}, tasks,
+                 outcomes, dsid, archive, report)
+        stage.close()
+    return report
+
+
+def _collect(
+    stage: staging.Stage,
+    originals: Mapping[ResultId, Task],
+    staged: Mapping[ResultId, Task],
+    outcomes: Mapping[ResultId, worker.TaskOutcome],
+    dsid: str,
+    archive: str | None,
+    report: MaterializeReport,
+) -> None:
+    """Report every finished task of a run and commit each result it made.
+
+    Dask's delivery order need not be dependency order. Every reader has
+    finished, so collection follows ASTRA's order, including partial success.
+    """
+    made = [originals[key] for key, outcome in outcomes.items() if outcome.status == "made"]
+    destinations = [path for task in made for path in (task.path, task.record_path)]
+    with staging.collecting(stage, destinations):
+        for key, original in originals.items():
+            if (outcome := outcomes.get(key)) is None:
+                continue
+            if outcome.status == "made":
+                with staging.collect(staged[key], original):
+                    _consume(stage.project, original, outcome, dsid, archive, report)
+            else:
+                _consume(stage.project, original, outcome, dsid, archive, report)
 
 
 def _left_alone(found: _Classified, report: MaterializeReport) -> worker.TaskOutcome:
@@ -716,7 +805,7 @@ def _consume(
     task: Task,
     outcome: worker.TaskOutcome,
     dsid: str,
-    runtime: container.Runtime,
+    archive: str | None,
     report: MaterializeReport,
 ) -> None:
     """Report one finished task and commit a collected success."""
@@ -729,7 +818,7 @@ def _consume(
 
     if outcome.status == "made":
         dataset.save(
-            root, task.pathspecs, run_record(root, task, dsid, runtime),
+            root, task.pathspecs, run_record(root, task, dsid, archive),
             annexed=[task.path], in_git=[task.record_path],
             named={task.path: outcome.digest},
         )
@@ -1079,7 +1168,7 @@ def _require_storable(root: Path, graph: Graph) -> None:
 # =============================================================================
 
 
-def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) -> str:
+def run_record(root: Path, task: Task, dsid: str, archive: str | None) -> str:
     """Build the commit message for one result a run made.
 
     A ``[DATALAD RUNCMD]`` record — datalad's format, not ours, so all of
@@ -1099,13 +1188,13 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
         root: The project root.
         task: The result that was made.
         dsid: The dataset's UUID, which ``rerun`` reads.
-        runtime: The run's execution world. A containerized run lists its
-            committed image archive under ``extra_inputs``, which
-            ``datalad rerun`` fetches before executing — so the worker
-            enters the exact bytes that made the result, on whatever
-            runtime the rerun host has. The ``cmd`` itself stays
-            runtime-neutral for the same reason: the worker is the
-            executor that resolves the container at rerun time.
+        archive: A containerized run's committed image archive, which
+            the record lists under ``extra_inputs`` for ``datalad rerun``
+            to fetch before executing — so the worker enters the exact
+            bytes that made the result, on whatever runtime the rerun host
+            has. The ``cmd`` itself stays runtime-neutral for the same
+            reason: the worker is the executor that resolves the
+            container at rerun time. None in direct mode.
 
     Returns:
         The full commit message, subject and record.
@@ -1130,8 +1219,8 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
         ],
         "pwd": ".",
     }
-    if runtime.mode == "containerized":
-        info["extra_inputs"] = [runtime.archive]
+    if archive is not None:
+        info["extra_inputs"] = [archive]
     body = json.dumps(info, indent=1, sort_keys=True, ensure_ascii=False)
     return (
         f"[DATALAD RUNCMD] {task.id}\n\n"

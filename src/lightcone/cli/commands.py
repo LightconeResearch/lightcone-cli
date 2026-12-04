@@ -462,6 +462,33 @@ def materialize(
         sys.exit(1)
 
 
+@main.command()
+@click.argument("runs", nargs=-1, required=True)
+@click.option("--json", "as_json", is_flag=True, help="Emit the report as JSON on stdout.")
+def collect(runs: tuple[str, ...], as_json: bool) -> None:
+    """Commit what retained runs finished, then remove their checkouts.
+
+    A run whose driver stopped before every task reported (the end of its
+    allocation, an interrupt) keeps its checkout under .lightcone/runs/,
+    and in it every result its tasks finished. Name each such run, by the
+    name of its folder there, once nothing of it still runs: each result
+    a task made is checked against the hash the task reported and
+    committed with its record, in dependency order, as its driver would
+    have. What did not finish is left for the next `lc materialize`.
+    """
+    from lightcone.engine import materialize as engine
+    from lightcone.engine.project import declared_project
+
+    root = declared_project()
+    report = engine.collect(root, runs)
+    if as_json:
+        click.echo(json.dumps(report.as_dict(), indent=2))
+    else:
+        _render_materialize_output(report, root, dry_run=False, refresh=False)
+    if not report.ok:
+        sys.exit(1)
+
+
 # =============================================================================
 # lc status
 # =============================================================================

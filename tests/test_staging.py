@@ -410,3 +410,77 @@ def test_a_failed_save_returns_the_completed_bytes_to_the_run(
     (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
     assert (retained / "results/first.txt").read_text() == "original\n"
     assert (retained / ".astra/records/first.txt.json").is_file()
+
+
+def _stopped_run(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A run every task of which finished, whose driver stopped before collecting."""
+    class Stopped(_Inline):
+        def completed(self, handles: list[object]) -> Iterator[object]:
+            raise KeyboardInterrupt
+            yield
+
+    @contextmanager
+    def cluster(cluster_id: str) -> Iterator[_Inline]:
+        yield Stopped()
+
+    monkeypatch.setattr(engine, "cluster_for_run", cluster)
+    with pytest.raises(KeyboardInterrupt):
+        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
+    return retained.name
+
+
+def test_collecting_a_stopped_run_commits_what_it_finished(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _stopped_run(root, monkeypatch)
+    assert not (root / "results/second.txt").exists()
+
+    report = engine.collect(root, [run])
+
+    assert report.ok and report.made == ["first", "second"]
+    assert (root / "results/second.txt").read_text() == "original\n"
+    assert not dataset.status(root)
+    assert not (root / staging.RUNS / run).exists()
+    assert dataset._git(["log", "-1", "--format=%s"], cwd=root).strip() == (
+        "[DATALAD RUNCMD] second"
+    )
+    statuses = plan.build(root).checked.statuses
+    assert {key: status.state for key, status in statuses.items()} == {
+        "first": "unchanged", "second": "unchanged",
+    }
+
+
+def test_collecting_refuses_bytes_changed_since_their_task_reported(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _stopped_run(root, monkeypatch)
+    payload = staging.folder(plan.tasks(root)["first"].at(root / staging.RUNS / run)) / "result"
+    payload.unlink()
+    payload.write_text("forged\n")
+
+    report = engine.collect(root, [run])
+
+    assert report.failed == ["first"] and report.blocked == ["second"] and not report.made
+    assert not (root / "results/first.txt").exists()
+    assert not dataset.status(root)
+
+
+def test_collecting_names_only_a_retained_run(root: Path) -> None:
+    with pytest.raises(project.ProjectError, match="no run `nothing` is retained"):
+        engine.collect(root, ["nothing"])
+
+
+def test_collecting_refuses_a_run_the_analysis_has_moved_past(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _stopped_run(root, monkeypatch)
+    spec = root / "astra.yaml"
+    spec.write_text(spec.read_text().replace(
+        "format: txt\n    inputs: [first]", "format: csv\n    inputs: [first]",
+    ))
+    dataset.save(root, [spec], "second becomes a csv")
+
+    with pytest.raises(project.ProjectError, match="analysis changed since run"):
+        engine.collect(root, [run])
+    assert (root / staging.RUNS / run).is_dir()
