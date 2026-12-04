@@ -88,6 +88,9 @@ class Task:
     #: The folder its recipe runs in: its output's analysis's.
     workdir: Path
     sources: tuple[tuple[Source, SourceFile], ...]
+    #: Its output's type in the analysis: a figure, metric, table or
+    #: report is for reading, and anything else is data.
+    output_type: str
     #: ASTRA's declaration; executor support is checked only when executing.
     resources: dict[str, Any] = field(default_factory=dict)
 
@@ -320,6 +323,7 @@ def build(root: Path) -> Graph:
             result=result,
             workdir=root / folder,
             sources=tuple(sources),
+            output_type=output.type,
             resources=(
                 {k: v for k, v in asdict(output.resources).items() if v is not None}
                 if output.resources

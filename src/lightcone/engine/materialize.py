@@ -33,6 +33,7 @@ from lightcone.engine import (
     plan,
     project,
     staging,
+    templates,
     worker,
 )
 from lightcone.engine.execution_resources import TaskResources, worker_capacities
@@ -682,6 +683,7 @@ def materialize(
                     _consume(root, original, outcome, dsid, runtime, report)
             if report.made:
                 dataset.restage(root)
+                report.warnings.extend(_annexed_reading(root, graph, report.made))
             if isinstance(stopped, ProjectError):
                 raise ProjectError(f"{stopped}. What had reported is committed") from stopped
             if stopped is not None:
@@ -1003,6 +1005,44 @@ def _not_as_recorded(root: Path, graph: Graph, fetched: Sequence[str]) -> dict[R
                 "it again"
             )
     return unreadable
+
+
+def _annexed_reading(root: Path, graph: Graph, made: Sequence[str]) -> list[str]:
+    """Say which figures, metrics, tables and reports a size limit sent to the annex.
+
+    They are for reading, and in git anyone can see them without fetching
+    anything. A line that sends one to the annex whatever its size is the
+    researcher's choice, and nothing is said of it.
+
+    Args:
+        root: The project root, with the run's commits.
+        graph: The run's graph.
+        made: The ids of the results the run committed.
+
+    Returns:
+        A warning for each, saying what keeps it in git.
+    """
+    read = [graph.tasks[name] for name in made if graph.tasks[name].output_type in templates.READ]
+    held = dataset.keys(root, [f"HEAD:{plan.declared_path(root, task.path)}" for task in read])
+    annexed = [task for task in read if f"HEAD:{plan.declared_path(root, task.path)}" in held]
+    if not annexed:
+        return []
+    asked = project._run(
+        ["git", "check-attr", "-z", "--stdin", "annex.largefiles"],
+        cwd=root,
+        stdin="".join(f"{plan.declared_path(root, task.path)}\0" for task in annexed),
+    )
+    listed = asked.stdout.split("\0")
+    applied = dict(zip(listed[::3], listed[2::3], strict=False))
+    return [
+        f"{task.id}, a {task.output_type} of {task.path.stat().st_size / 1e6:.1f} MB, went to "
+        "the annex over its size limit in .gitattributes, so it has to be fetched before "
+        "anyone can see it: make it smaller, or raise the limit on its own line, "
+        f"`{templates.results_pattern(task.place.file_path, task.result.universe)}`, which "
+        "`lc init` writes for each output"
+        for task in annexed
+        if applied.get(plan.declared_path(root, task.path), "").startswith("largerthan=")
+    ]
 
 
 def _require_storable(root: Path, graph: Graph) -> None:

@@ -23,7 +23,14 @@ from typing import Any
 
 import pytest
 from astra.api import Bytes
-from conftest import CLUSTER_ID, _Inline, clone_of, locked_version, with_idna
+from conftest import (
+    CLUSTER_ID,
+    _Inline,
+    annexed_attributes,
+    clone_of,
+    locked_version,
+    with_idna,
+)
 
 from lightcone.engine import content, dataset, identity, plan, staging, templates
 from lightcone.engine import materialize as engine
@@ -62,7 +69,15 @@ universes:
 
 @pytest.fixture
 def root(analysis: Callable[..., Path]) -> Path:
-    return analysis(_SPEC)
+    """The analysis, with each output's results sent to the annex by a line of its own.
+
+    Most of what is pinned here is what the annex holds; `first` is a
+    metric and `second` a report, which `lc init` would keep in git.
+    """
+    lines = "".join(
+        f"results/**/{name} annex.largefiles=anything\n" for name in ("first.txt", "second.txt")
+    )
+    return analysis(_SPEC, {".gitattributes": annexed_attributes() + lines})
 
 
 _FIRST_RECORD = ".astra/records/baseline/first.txt.json"
@@ -1020,6 +1035,57 @@ def test_a_figure_stays_in_git_where_data_of_its_size_goes_to_the_annex(
     assert sorted(report.made) == ["plot", "samples"], report
     assert not _annexed(root, "results/plot.svg")
     assert _annexed(root, "results/samples.txt")
+    assert not any("went to the annex" in warning for warning in report.warnings)
+
+
+def test_a_figure_over_its_limit_goes_to_the_annex_and_is_named(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """Anyone who wants to see it now has to fetch it first, which the
+    run says, with what keeps it in git."""
+    root = _typed(analysis, 2_100_000)
+
+    report = engine.materialize(root, ["plot"], cluster_id=CLUSTER_ID)
+
+    assert _annexed(root, "results/plot.svg")
+    [warning] = [w for w in report.warnings if "went to the annex" in w]
+    assert warning.startswith("plot, a figure of 2.1 MB, went to the annex over its size limit")
+    assert "raise the limit on its own line, `results/**/plot.svg`" in warning
+
+
+def test_a_figure_with_no_line_of_its_own_goes_by_results_and_is_named(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """Declared since the last `lc init`, it goes by `**/results/**`, which
+    sends anything over 100 KB to the annex."""
+    root = _typed(analysis, 150_000, lines=False)
+
+    report = engine.materialize(root, ["plot"], cluster_id=CLUSTER_ID)
+
+    assert _annexed(root, "results/plot.svg")
+    [warning] = [w for w in report.warnings if "went to the annex" in w]
+    assert "which `lc init` writes for each output" in warning
+
+
+def test_a_figure_its_own_line_sends_to_the_annex_is_not_named(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A line that sends it there whatever its size is the researcher's
+    choice, and a run does not argue with it every time."""
+    root = _typed(analysis, 150_000)
+    _rules(
+        root,
+        ".gitattributes",
+        lambda text: text.replace(
+            "results/**/plot.svg annex.largefiles=largerthan=2mb",
+            "results/**/plot.svg annex.largefiles=anything",
+        ),
+    )
+
+    report = engine.materialize(root, ["plot"], cluster_id=CLUSTER_ID)
+
+    assert _annexed(root, "results/plot.svg")
+    assert not any("went to the annex" in warning for warning in report.warnings)
 
 
 def test_a_result_git_ignores_is_refused(root: Path, inline: None) -> None:
