@@ -49,6 +49,13 @@ This project is driven by two CLIs — use them rather than improvising:
       and committed by the engine. Never write into `results/` or
       `.astra/` yourself: a result is its recipe's, recorded as such, and
       bytes that are not the ones its record names are made again.
+    - `.gitattributes` decides what git keeps and what goes to the annex,
+      and you may change it. `lc init` gives each output a line by its
+      type: figures, metrics, tables and reports stay in git up to 2 MB, and
+      data goes to the annex over 100 KB, as do inputs in a `data/` folder.
+      Run `lc init` after declaring an output, and commit `.gitattributes`
+      with the spec. Keep figures well under 2 MB: rasterise dense plots, and
+      use no more pixels than a screen or a journal needs.
     - When a recipe fails, `lc materialize` reports which result failed
       and why; fix the script or the spec, commit, and re-run.
 
