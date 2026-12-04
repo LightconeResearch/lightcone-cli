@@ -484,3 +484,51 @@ def test_collecting_refuses_a_run_the_analysis_has_moved_past(
     with pytest.raises(project.ProjectError, match="analysis changed since run"):
         engine.collect(root, [run])
     assert (root / staging.RUNS / run).is_dir()
+
+
+def test_collecting_passes_over_what_a_stopped_collection_committed(
+    root: Path, inline: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    save = dataset.save
+
+    def refuse_second(directory: Path, paths: Any, message: str, **kwargs: Any) -> Any:
+        if message.startswith("[DATALAD RUNCMD] second"):
+            raise project.ProjectError("save refused")
+        return save(directory, paths, message, **kwargs)
+
+    monkeypatch.setattr(dataset, "save", refuse_second)
+    with pytest.raises(project.ProjectError, match="save refused"):
+        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    monkeypatch.setattr(dataset, "save", save)
+    (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
+
+    report = engine.collect(root, [retained.name])
+
+    assert report.ok and report.made == ["second"]
+    assert not dataset.status(root) and not retained.exists()
+
+
+def test_collecting_pins_the_engine_that_made_each_result(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lightcone.engine import worker
+
+    monkeypatch.setattr(worker, "lc_version", lambda: "1.2.3")
+    run = _stopped_run(root, monkeypatch)
+    monkeypatch.setattr(worker, "lc_version", lambda: "9.9.9")
+
+    engine.collect(root, [run])
+
+    message = dataset._git(["log", "-1", "--format=%B"], cwd=root)
+    assert "'lightcone-cli==1.2.3'" in message and "9.9.9" not in message
+
+
+def test_collecting_refuses_an_uncommitted_edit_to_the_analysis(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _stopped_run(root, monkeypatch)
+    spec = root / "astra.yaml"
+    spec.write_text(spec.read_text() + "\n")
+
+    with pytest.raises(project.ProjectError, match="analysis changed since run"):
+        engine.collect(root, [run])

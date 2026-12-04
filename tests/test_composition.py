@@ -384,7 +384,7 @@ def test_the_recorded_command_gives_a_past_commits_tree_on_a_fresh_clone(
     which gives what the recipe reads at the past commit as a run does."""
     pytest.importorskip("datalad")
     monkeypatch.setattr(
-        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+        engine, "_engine_requirement", lambda v: f"lightcone-cli @ {engine_dist.as_uri()}"
     )
     root = analysis(FIRST)
     since(root)

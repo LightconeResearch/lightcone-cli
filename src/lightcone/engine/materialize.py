@@ -691,7 +691,9 @@ def collect(root: Path, runs: Sequence[str]) -> MaterializeReport:
     each finished task's outcome and result. Collecting one takes in every
     result a task made there, as its driver would have: checked against
     the hash its task reported, committed with the record the task wrote,
-    in graph order. What did not finish is left to the next run, and the
+    in graph order, onto the branch checked out, which has to hold the
+    run's commit. What a collection that stopped already committed is
+    passed over. What did not finish is left to the next run, and the
     checkout is removed. Only the researcher knows a run's tasks have
     stopped, so naming a run here is saying so.
 
@@ -718,7 +720,8 @@ def collect(root: Path, runs: Sequence[str]) -> MaterializeReport:
         # The tasks the run's commit declares, read where ASTRA can read
         # them: a run's checkout holds its inputs as links into the annex.
         changed = dataset._git(["diff", "--name-only", "-z", stage.commit, "HEAD"], cwd=root)
-        if moved := sorted(path for path in changed.split("\0")
+        changed_paths = {*changed.split("\0"), *(path for _, path in dataset.status(root))}
+        if moved := sorted(path for path in changed_paths
                            if posixpath.basename(path) == SPEC_FILENAME):
             raise ProjectError(
                 f"the analysis changed since run `{run}` started ({', '.join(moved)}), so "
@@ -734,6 +737,16 @@ def collect(root: Path, runs: Sequence[str]) -> MaterializeReport:
             outcome = worker.TaskOutcome.read(receipt)
             if outcome.status != "made":
                 continue
+            if not (staging.folder(task) / "result").is_file():
+                # Collected already, by a collection that then stopped: its
+                # place holds the bytes, committed, or a commit cut short.
+                if not _committed(root, tasks[key].at(root), outcome):
+                    turned_away.add(key)
+                    report.failed.append(key)
+                    report.warnings.append(
+                        f"{key}: its payload left the run but is not committed at its place"
+                    )
+                continue
             if refused := [dep for dep in task.depends_on if dep in turned_away]:
                 turned_away.add(key)
                 report.blocked.append(key)
@@ -744,14 +757,31 @@ def collect(root: Path, runs: Sequence[str]) -> MaterializeReport:
                 report.warnings.append(f"{key}: its retained bytes are not those its task made")
             else:
                 outcomes[key] = outcome
-        archive = (
-            image.archive_path(stage.root, image.tag(stage.root)).relative_to(stage.root).as_posix()
-            if project.mode(stage.root) == "containerized" else None
-        )
+        archive = None
+        if project.mode(stage.root) == "containerized":
+            # The tag hashes the engine's image generator too, so the archive
+            # this engine would name must be the one the run's commit holds.
+            archive = image.archive_path(stage.root, image.tag(stage.root))
+            archive = archive.relative_to(stage.root).as_posix()
+            if not dataset._git_ok(["cat-file", "-e", f"{stage.commit}:{archive}"], cwd=root):
+                raise ProjectError(
+                    f"run `{run}` ran in an image its commit holds no archive of as this "
+                    f"engine names it ({archive}): collect it with the engine that ran it"
+                )
         _collect(stage, {key: task.at(root) for key, task in tasks.items()}, tasks,
                  outcomes, dsid, archive, report)
         stage.close()
     return report
+
+
+def _committed(root: Path, task: Task, outcome: worker.TaskOutcome) -> bool:
+    """Whether a result's place holds, committed, the record of what *outcome* made."""
+    owned = {plan.declared_path(root, path) for path in (task.path, task.record_path)}
+    dirty = {path for _, path in dataset.status(root, untracked_files=True)}
+    if owned & dirty or not task.record_path.is_file():
+        return False
+    record = json.loads(task.record_path.read_text())
+    return bool(record["content_hash"] == outcome.content_hash)
 
 
 def _collect(
@@ -1176,8 +1206,8 @@ def run_record(root: Path, task: Task, dsid: str, archive: str | None) -> str:
     with a regex and reports "no command; skipping" on any mismatch.
 
     ``cmd`` is the worker module, never a console script, behind an
-    ephemeral ``uv run`` pinning the engine that made the result
-    (:func:`_engine_requirement`) — so the rerun executes that engine
+    ephemeral ``uv run`` pinning the engine that made the result, as its
+    record's runner names it (:func:`_engine_requirement`) — so the rerun executes that engine
     rather than whatever the host has grown into. The bare recipe would
     reconstruct nothing lc adds, and ``lc materialize`` cannot be it
     because a rerun removes the result's files first, dirtying the tree
@@ -1199,12 +1229,15 @@ def run_record(root: Path, task: Task, dsid: str, archive: str | None) -> str:
     Returns:
         The full commit message, subject and record.
     """
+    # The engine that made it, as its record says: a run collected later
+    # may be collected by another.
+    runner = json.loads(task.record_path.read_text())["generated_by"]["runner"]["version"]
     info = {
         "chain": [],
         # Single-quoted because datalad hands cmd to a shell and the git
         # form of the requirement contains spaces.
         "cmd": (
-            f"uv run --no-project --with '{_engine_requirement()}' -- "
+            f"uv run --no-project --with '{_engine_requirement(runner)}' -- "
             f"python -m lightcone.engine.worker {shlex.quote(task.id)}"
         ),
         "dsid": dsid,
@@ -1230,8 +1263,8 @@ def run_record(root: Path, task: Task, dsid: str, archive: str | None) -> str:
     )
 
 
-def _engine_requirement() -> str:
-    """Build the requirement that reconstructs the running engine.
+def _engine_requirement(v: str) -> str:
+    """Build the requirement that reconstructs the engine of version *v*.
 
     A release pins by version, resolvable from an index. A dev build's
     version is not published, but hatch-vcs embeds its source commit —
@@ -1242,10 +1275,12 @@ def _engine_requirement() -> str:
     approximation: the commit names the code as last committed, and the
     version's own dirty marker is what keeps that visible.
 
+    Args:
+        v: The engine's version, as the record's runner names it.
+
     Returns:
         A PEP 508 requirement for ``uv run --with``.
     """
-    v = worker.lc_version()
     commit = re.search(r"\+g([0-9a-f]+)", v)
     if "dev" not in v or commit is None:
         return f"lightcone-cli=={v}"

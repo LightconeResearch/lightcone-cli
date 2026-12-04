@@ -273,7 +273,7 @@ def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(
         # this under any other parameter would silently retest the first.
         pytest.skip("the rerun subprocess always uses the host's preferred runtime")
     monkeypatch.setattr(
-        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+        engine, "_engine_requirement", lambda v: f"lightcone-cli @ {engine_dist.as_uri()}"
     )
     report = engine.materialize(cproject, [], cluster_id=cluster_id)
     assert report.ok, report.warnings

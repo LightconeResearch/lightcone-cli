@@ -1187,24 +1187,18 @@ def test_the_run_record_is_what_datalad_reads(
     assert info["chain"] == [] and info["pwd"] == "."
 
 
-def test_the_engine_pin_follows_the_build(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_engine_pin_follows_the_build() -> None:
     """A release resolves from an index by version; a dev build cannot,
     but hatch-vcs embeds its source commit, so the pin becomes that commit
     at the engine's own repository — read from the engine's metadata, not
     a constant. Dirty or clean, the commit is the last one; the version's
     dirty marker is what says which."""
-    monkeypatch.setattr(engine.worker, "lc_version", lambda: "1.2.3")
-    assert engine._engine_requirement() == "lightcone-cli==1.2.3"
+    assert engine._engine_requirement("1.2.3") == "lightcone-cli==1.2.3"
 
     url = engine._repository_url()
     assert url.startswith("https://")
-    monkeypatch.setattr(engine.worker, "lc_version", lambda: "1.3.dev2+g19986bb8")
-    assert engine._engine_requirement() == f"lightcone-cli @ git+{url}@19986bb8"
-
-    monkeypatch.setattr(
-        engine.worker, "lc_version", lambda: "1.3.dev2+g19986bb8.d20260820"
-    )
-    assert engine._engine_requirement() == f"lightcone-cli @ git+{url}@19986bb8"
+    for dev in ("1.3.dev2+g19986bb8", "1.3.dev2+g19986bb8.d20260820"):
+        assert engine._engine_requirement(dev) == f"lightcone-cli @ git+{url}@19986bb8"
 
 
 def test_the_record_names_the_declared_input_not_the_annex_object(
@@ -1906,7 +1900,7 @@ def test_the_recorded_command_reproduces_the_result(
     # build committed code, so the suite pins the wheel built from the
     # working tree — the code actually under test.
     monkeypatch.setattr(
-        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+        engine, "_engine_requirement", lambda v: f"lightcone-cli @ {engine_dist.as_uri()}"
     )
     engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
     original = json.loads((root / _FIRST_RECORD).read_text())
@@ -1962,7 +1956,7 @@ def test_the_recorded_command_holds_on_a_fresh_clone(
     pins and writes its version, which no empty environment holds."""
     pytest.importorskip("datalad")
     monkeypatch.setattr(
-        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+        engine, "_engine_requirement", lambda v: f"lightcone-cli @ {engine_dist.as_uri()}"
     )
     root = with_idna(analysis(_IMPORTS))
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
