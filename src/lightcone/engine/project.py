@@ -397,7 +397,7 @@ def _converge_dataset(c: _Converger, directory: Path) -> None:
     linked worktree, hence ``exists`` rather than ``is_dir``.
 
     Then the two files that make the storage policy: ``.gitattributes``
-    routes results and inputs into the annex and keeps records in git,
+    routes results and inputs to git or the annex and keeps records in git,
     and ``.datalad/config`` carries a dataset id — the one thing a git +
     git-annex repository lacks to *be* a DataLad dataset, so a project is
     one from birth rather than by later adoption. The id is generated
@@ -433,20 +433,21 @@ def _converge_dataset(c: _Converger, directory: Path) -> None:
     # Read before the repair, not after: the check is on the text a repair
     # would leave behind, and check mode never writes one.
     authored = attributes.read_text() if attributes.exists() else ""
+    outputs = _output_lines(c, directory)
     c.file(
         ".gitattributes",
         attributes,
-        partial(templates.read, "gitattributes.tmpl"),
-        repair=templates.gitattributes_repair,
+        partial(templates.gitattributes, outputs),
+        repair=partial(templates.gitattributes_repair, outputs=outputs),
     )
-    if misplaced := templates.gitattributes_disorder(authored):
+    if misplaced := templates.gitattributes_disorder(authored, outputs):
         c.blocked(
             ".gitattributes",
             f".gitattributes would put `{misplaced}` after a line that has to "
             "come before it, and git-annex takes the last match — so results "
-            "would be committed to git as plain blobs instead of reaching the "
-            "annex. Convergence only ever appends, so it cannot reorder a file "
-            "the user wrote. Put lightcone's lines in this order:\n  "
+            "would not be stored where those lines send them. Convergence only "
+            "ever appends, so it cannot reorder a file the user wrote. Put "
+            "lightcone's lines in this order, each output's after them:\n  "
             + "\n  ".join(templates.entries("gitattributes.tmpl")),
         )
     c.file(
@@ -465,6 +466,41 @@ def _converge_dataset(c: _Converger, directory: Path) -> None:
             lambda: dataset.settle(directory),
         )
     _converge_committable(c, directory)
+
+
+def _output_lines(c: _Converger, directory: Path) -> list[str]:
+    """A ``.gitattributes`` line for each output's results, by its type.
+
+    Each output an analysis of the working tree declares, sub-analyses'
+    included, so that what people read stays in git and data goes to the
+    annex: ``results/**`` alone cannot tell a figure from a table of data.
+    Read from ``astra.yaml`` as it stands, so an analysis that does not
+    validate gets no new line, and says so; its results go by the
+    ``**/results/**`` line meanwhile.
+    """
+    if not (_can_ask_git(directory) and (directory / SPEC_FILENAME).is_file()):
+        return []
+    from astra import api
+
+    try:
+        analysis = api.resolve(directory, offline=True)
+    except api.InvalidAnalysisError:
+        c.warn(
+            f"{SPEC_FILENAME} does not validate, so no output of it was given a "
+            ".gitattributes line by its type: `astra validate` says why."
+        )
+        return []
+    except (api.NoAnalysisError, api.GitError, api.CacheError, OSError) as e:
+        c.warn(f"no output was given a .gitattributes line by its type: {e}")
+        return []
+    types = {output.ref: output.type for each in analysis.analyses for output in each.outputs}
+    lines: list[str] = []
+    for result in analysis.results:
+        if result.commit is not None:
+            continue
+        pattern = templates.results_pattern(result.places[0].file_path, result.universe)
+        lines.append(templates.output_line(pattern, types[result.output]))
+    return list(dict.fromkeys(lines))
 
 
 def _converge_committable(c: _Converger, directory: Path) -> None:

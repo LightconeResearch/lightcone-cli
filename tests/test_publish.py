@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from conftest import CLUSTER_ID, FIRST, GitHub, clone_of, since
+from conftest import CLUSTER_ID, FIRST, GitHub, annexed_attributes, clone_of, since
 
 from lightcone.engine import dataset, materialize, project, publish
 from lightcone.engine import github as engine_github
@@ -47,10 +47,17 @@ _HTTPS = "https://github.com/alice/analysis"
 _FIT, _SUMMARY, _CATALOG = "results/fit.txt", "results/summary.txt", "data/catalog.txt"
 
 
+#: What publishing is about is the annex's bytes, so the project sends its
+#: results there, few bytes though they are, as a researcher's lines can.
+_ANNEXED = annexed_attributes() + "".join(
+    f"results/**/{name} annex.largefiles=anything\n" for name in ("fit.txt", "summary.txt")
+)
+
+
 @pytest.fixture
 def made(github: GitHub, analysis: Callable[..., Path], inline: None) -> Path:
     """A project with its results made, and nowhere online."""
-    root = _scaffolded(analysis(_SPEC, {_CATALOG: "catalog v1\n"}))
+    root = _scaffolded(analysis(_SPEC, {_CATALOG: "catalog v1\n", ".gitattributes": _ANNEXED}))
     assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
     return root
 
@@ -844,8 +851,11 @@ def test_what_the_analysis_reads_at_a_commit_it_declares_is_sent_too(
 ) -> None:
     """A result read at an earlier commit is no branch's current version:
     sent with the rest, or no clone could make what reads it."""
-    root = _scaffolded(analysis(FIRST))
+    attributes = annexed_attributes() + "results/**/fit.txt annex.largefiles=anything\n"
+    root = _scaffolded(analysis(FIRST, {".gitattributes": attributes}))
     at = since(root)
+    # `lc init` after declaring an output, committed, or every clone's adds its line.
+    _scaffolded(root)
     assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
 
     report = publish.publish(root, _URL, visibility="private", data=store)

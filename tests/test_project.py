@@ -364,7 +364,7 @@ def test_a_gitattributes_the_repair_cannot_order_blocks_convergence(
     blob while the report said the file was repaired."""
     project = tmp_path / "proj"
     project.mkdir()
-    (project / ".gitattributes").write_text("results/** annex.largefiles=anything\n")
+    (project / ".gitattributes").write_text("**/results/** annex.largefiles=anything\n")
 
     report = converge(project)
     assert ".gitattributes" in report.blocked
@@ -383,7 +383,7 @@ def test_a_gitattributes_in_the_right_order_is_repaired_and_converges(
     project = tmp_path / "proj"
     project.mkdir()
     (project / ".gitattributes").write_text(
-        "* annex.largefiles=nothing\nresults/** annex.largefiles=anything\n"
+        "* annex.largefiles=nothing\n**/results/** annex.largefiles=anything\n"
     )
 
     report = converge(project)
@@ -420,6 +420,124 @@ def test_writes_the_storage_policy_and_the_dataset_id(tmp_path: Path) -> None:
     config = (project / ".datalad" / "config").read_text()
     assert '[datalad "dataset"]' in config
     uuid.UUID(config.split("id =")[1].strip())
+
+
+_TYPED = """
+spec_version: "0.1.0"
+decisions:
+  method:
+    options: {a: {}, b: {}}
+analyses:
+  stage: {path: stage}
+outputs:
+  fit:
+    type: data
+    format: parquet
+    decisions: [method]
+    recipe: {command: "echo > {output}"}
+  plot:
+    type: figure
+    format: png
+    inputs: [fit]
+    recipe: {command: "echo > {output}"}
+universes:
+  u1:
+    decisions: {method: a}
+"""
+
+_STAGE = """
+spec_version: "0.1.0"
+outputs:
+  score:
+    type: metric
+    format: json
+    recipe: {command: "echo 1 > {output}"}
+"""
+
+
+def _typed(tmp_path: Path) -> Path:
+    project = tmp_path / "proj"
+    (project / "stage").mkdir(parents=True)
+    (project / "astra.yaml").write_text(_TYPED)
+    (project / "stage" / "astra.yaml").write_text(_STAGE)
+    return project
+
+
+def test_each_output_gets_a_line_by_its_type(tmp_path: Path) -> None:
+    """`results/**` cannot tell a figure from a table of data, so each
+    output has a line of its own, sub-analyses' included, after
+    lightcone's: what people read stays in git up to 2 MB, and data goes
+    to the annex over 100 KB."""
+    project = _typed(tmp_path)
+
+    report = converge(project)
+
+    lines = (project / ".gitattributes").read_text().splitlines()
+    assert "results/**/plot.png annex.largefiles=largerthan=2mb" in lines
+    assert "results/**/fit.parquet annex.largefiles=largerthan=100kb" in lines
+    assert "stage/results/**/score.json annex.largefiles=largerthan=2mb" in lines
+    assert lines.index(".astra/** annex.largefiles=nothing") < lines.index(
+        "results/**/plot.png annex.largefiles=largerthan=2mb"
+    )
+    assert not report.warnings
+    assert converge(project).converged
+
+
+def test_an_outputs_line_is_its_researchers_once_written(tmp_path: Path) -> None:
+    """A changed limit is left as it is, and a new output's line is added
+    below the others."""
+    project = _typed(tmp_path)
+    converge(project)
+    attributes = project / ".gitattributes"
+    attributes.write_text(
+        attributes.read_text().replace(
+            "results/**/fit.parquet annex.largefiles=largerthan=100kb",
+            "results/**/fit.parquet annex.largefiles=nothing",
+        )
+    )
+    spec = project / "astra.yaml"
+    spec.write_text(
+        spec.read_text().replace(
+            "universes:",
+            "  table:\n    type: table\n    format: csv\n    inputs: [fit]\n"
+            '    recipe: {command: "echo > {output}"}\nuniverses:',
+        )
+    )
+
+    report = converge(project)
+
+    lines = attributes.read_text().splitlines()
+    assert "results/**/fit.parquet annex.largefiles=nothing" in lines
+    assert "results/**/fit.parquet annex.largefiles=largerthan=100kb" not in lines
+    assert lines[-1] == "results/**/table.csv annex.largefiles=largerthan=2mb"
+    assert ".gitattributes" in report.repaired
+    assert converge(project).converged
+
+
+def test_check_mode_names_an_outputs_missing_line_and_writes_nothing(tmp_path: Path) -> None:
+    project = _typed(tmp_path)
+    converge(project)
+    attributes = project / ".gitattributes"
+    before = attributes.read_text().replace(
+        "results/**/plot.png annex.largefiles=largerthan=2mb\n", ""
+    )
+    attributes.write_text(before)
+
+    report = converge(project, write=False)
+
+    assert ".gitattributes" in report.repaired
+    assert attributes.read_text() == before
+
+
+def test_an_analysis_that_does_not_validate_gets_no_line_and_says_so(tmp_path: Path) -> None:
+    """Its results go by `results/**` until it validates."""
+    project = _typed(tmp_path)
+    (project / "astra.yaml").write_text(_TYPED.replace("type: figure", "type: picture"))
+
+    report = converge(project)
+
+    assert "plot.png" not in (project / ".gitattributes").read_text()
+    assert any("does not validate" in w for w in report.warnings)
 
 
 def test_the_dataset_id_is_generated_once(tmp_path: Path) -> None:

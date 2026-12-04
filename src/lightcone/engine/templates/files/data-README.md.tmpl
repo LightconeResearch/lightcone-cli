@@ -6,5 +6,9 @@ Declared inputs live here, and `astra.yaml` references them by path:
       catalog:
         path: data/catalog.fits
 
-git-annex holds the bytes and git holds a pointer, so the repository
-records exactly which data produced a result without carrying its size.
+A file over 100 KB goes to git-annex, and git holds a pointer to it, so
+the repository records exactly which data produced a result without
+carrying its size. A smaller one stays in git, where the annex is not
+worth it. The `**/data/**` line in `.gitattributes` decides, here and
+in a sub-analysis's `data/`: change its limit, or add a line for one
+file below it.

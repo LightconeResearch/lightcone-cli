@@ -67,6 +67,8 @@ class SourceFile:
 
     path: str
     commit: Commit | None
+    #: It is another result, at its place in a folder the recipes beside it write.
+    result: bool = False
 
     @property
     def run_path(self) -> str:
@@ -86,6 +88,9 @@ class Task:
     #: The folder its recipe runs in: its output's analysis's.
     workdir: Path
     sources: tuple[tuple[Source, SourceFile], ...]
+    #: Its output's type in the analysis: a figure, metric, table or
+    #: report is for reading, and anything else is data.
+    output_type: str
     #: ASTRA's declaration; executor support is checked only when executing.
     resources: dict[str, Any] = field(default_factory=dict)
 
@@ -295,7 +300,7 @@ def build(root: Path) -> Graph:
         for each in analysis.analyses for item in each.inputs
     }
     result_files = {
-        result.id: SourceFile(result.places[0].file_path, result.commit)
+        result.id: SourceFile(result.places[0].file_path, result.commit, result=True)
         for result in analysis.results
     }
     tasks: dict[ResultId, Task] = {}
@@ -318,6 +323,7 @@ def build(root: Path) -> Graph:
             result=result,
             workdir=root / folder,
             sources=tuple(sources),
+            output_type=output.type,
             resources=(
                 {k: v for k, v in asdict(output.resources).items() if v is not None}
                 if output.resources

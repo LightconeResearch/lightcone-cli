@@ -25,7 +25,9 @@ This module knows nothing about convergence bookkeeping or the console.
 
 from __future__ import annotations
 
+import re
 import sys
+from collections.abc import Sequence
 from importlib import resources
 from string import Template
 
@@ -164,6 +166,13 @@ def _lines(text: str) -> list[str]:
 def missing(name: str, text: str) -> list[str]:
     """Find the managed lines a file does not already carry.
 
+    An ignore pattern is carried by the same line. An attribute line is
+    carried where, for each attribute it sets, a line with its pattern
+    sets that attribute too, whatever its value and whatever else that
+    line sets: where a result's or an input's bytes go is the
+    researcher's to decide, so a value they changed is theirs, and adding
+    lightcone's line back below it would undo the change.
+
     Args:
         name: A line-managed template's file name.
         text: The file's current contents.
@@ -171,8 +180,16 @@ def missing(name: str, text: str) -> list[str]:
     Returns:
         The absent lines, in template order.
     """
-    present = set(_lines(text))
-    return [e for e in entries(name) if e not in present]
+    present = {key for line in _lines(text) for key in _keys(name, line)}
+    return [e for e in entries(name) if not _keys(name, e) <= present]
+
+
+def _keys(name: str, line: str) -> frozenset[tuple[str, str]]:
+    """What *line* says, in template *name*: each attribute it sets, with its pattern."""
+    if name != _GITATTRIBUTES:
+        return frozenset({(line, "")})
+    pattern = _split(line)[0]
+    return frozenset((pattern, attribute) for attribute in _attributes(line))
 
 
 def _repair(name: str, text: str) -> str | None:
@@ -231,54 +248,154 @@ def gitignore_repair(text: str) -> str | None:
     return _repair("gitignore.tmpl", text)
 
 
-def gitattributes_repair(text: str) -> str | None:
+#: The output types people read: kept in git, where anyone can see them
+#: without fetching anything, up to :data:`_READ_LIMIT`. Every other
+#: output is data, sent to the annex once it is worth it.
+READ = frozenset({"figure", "metric", "table", "report"})
+_READ_LIMIT = "2mb"
+_DATA_LIMIT = "100kb"
+
+#: The comment above the outputs' lines, appended with the first of them.
+_OUTPUTS_HEADER = """\
+# lightcone-cli — where each output's results go, by its type in astra.yaml.
+# A figure, metric, table or report is for reading, and stays in git up to
+# 2 MB; data goes to the annex over 100 KB. `lc init` adds a line for each
+# new output and leaves one that is here as it is: change its limit to keep
+# that output's results elsewhere."""
+
+
+def results_pattern(place: str, universe: str | None) -> str:
+    """The pattern for every result of an output, whatever its universe.
+
+    An analysis's folder may hold any character. One a pattern would read
+    as a wildcard, a comment or a negation is escaped; and a pattern
+    holding a space or a quote is written quoted, C-style, as git reads
+    it (*measured*).
+
+    Args:
+        place: Where ASTRA puts one of its results, from the project root:
+            ``<analysis>/results/<universe>/<name>.<format>``, or
+            ``<analysis>/results/<name>.<format>`` for an output built once.
+        universe: That result's universe, or None for an output built once.
+
+    Returns:
+        ``<analysis>/results/**/<name>.<format>``, as ``.gitattributes``
+        has to spell it.
+    """
+    folder, _, name = place.rpartition("/")
+    if universe is not None:
+        folder = folder.rpartition("/")[0]
+    pattern = re.sub(r"([\\*?\[\]!#])", r"\\\1", folder) + f"/**/{name}"
+    if not re.search(r'[\s"]', pattern):
+        return pattern
+    quoted = pattern.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + quoted.replace("\t", "\\t").replace("\n", "\\n") + '"'
+
+
+def output_line(pattern: str, output_type: str) -> str:
+    """The ``.gitattributes`` line that sends an output's results where its type says.
+
+    Args:
+        pattern: Every result of the output (:func:`results_pattern`).
+        output_type: Its type in the analysis.
+
+    Returns:
+        The line.
+    """
+    limit = _READ_LIMIT if output_type in READ else _DATA_LIMIT
+    return f"{pattern} annex.largefiles=largerthan={limit}"
+
+
+def gitattributes(outputs: Sequence[str] = ()) -> str:
+    """Render a new project's ``.gitattributes``.
+
+    Args:
+        outputs: A line for each output (:func:`output_line`).
+
+    Returns:
+        lightcone's lines, then the outputs'.
+    """
+    text = read(_GITATTRIBUTES)
+    return gitattributes_repair(text, outputs) or text
+
+
+def gitattributes_repair(text: str, outputs: Sequence[str] = ()) -> str | None:
     """Append the managed attribute lines a file is missing.
 
     More is at stake than in ``.gitignore``: a ``.gitattributes`` the user
-    wrote first would leave result bytes routed into git, not the annex.
-    What appending cannot always achieve is the *order* they need to be in
-    — see :func:`gitattributes_disorder`.
+    wrote first would leave every result's bytes routed into git, whatever
+    their size. What appending cannot always achieve is the *order* they
+    need to be in — see :func:`gitattributes_disorder`.
+
+    An output's line goes after lightcone's, which it narrows, as an
+    output declared later goes after those already there.
 
     Args:
         text: The file's current contents.
+        outputs: A line for each output (:func:`output_line`), of which
+            those whose pattern no line has are appended.
 
     Returns:
         The repaired text, or ``None`` if nothing was missing.
     """
-    return _repair(_GITATTRIBUTES, text)
+    repaired = _repair(_GITATTRIBUTES, text)
+    current = repaired if repaired is not None else text
+    present = {key for line in _lines(current) for key in _keys(_GITATTRIBUTES, line)}
+    absent = list(dict.fromkeys(e for e in outputs if not _keys(_GITATTRIBUTES, e) <= present))
+    if not absent:
+        return repaired
+    block = "\n".join(absent) + "\n"
+    if _OUTPUTS_HEADER.splitlines()[0] not in current:
+        block = _OUTPUTS_HEADER + "\n" + block
+    return current.rstrip("\n") + "\n\n" + block if current.strip() else block
 
 
-def gitattributes_disorder(text: str) -> str:
+def gitattributes_disorder(text: str, outputs: Sequence[str] = ()) -> str:
     """Name the managed line a repair would leave in the wrong place.
 
     ``.gitattributes`` is last-match-wins, so the two ``*`` defaults have
     to come *before* the lines that opt out of them. A repair only
-    appends, so a file already carrying ``results/** annex.largefiles=
-    anything`` gets ``* annex.largefiles=nothing`` added after it — and
-    every result then lands in git as a plain blob while convergence
-    reports the file repaired and the project converged.
+    appends, so a file already carrying ``results/** annex.largefiles=...``
+    gets ``* annex.largefiles=nothing`` added after it — and every result
+    then lands in git, whatever its size, while convergence reports the
+    file repaired and the project converged.
 
     Judged on the text a repair would produce, not the text as it stands:
     a file missing the defaults entirely is in order today and out of it
-    the moment they are appended. And only lines setting the *same*
-    attribute can override one another, so ``* filter=annex`` landing
-    below ``results/** annex.largefiles=anything`` is not disorder —
-    neither says anything about the other.
+    the moment they are appended. A managed line is found by its pattern
+    and attributes, as a repair finds it, whatever its values. And only
+    lines setting the *same* attribute can override one another, so
+    ``* filter=annex`` landing below ``results/** annex.largefiles=...``
+    is not disorder — neither says anything about the other.
+
+    An output's line narrows lightcone's ``*`` and ``**/results/**``
+    lines, so it has to come after them, and only them: a line lightcone
+    adds to its template later is appended below every output's, and
+    narrows none of their results.
 
     Args:
         text: The file's current contents.
+        outputs: A line for each output (:func:`output_line`).
 
     Returns:
         The first managed line that ends up below one it has to precede,
-        or empty when the order is right.
+        as the file has it, or empty when the order is right.
     """
-    rank = {line: i for i, line in enumerate(entries(_GITATTRIBUTES))}
+    template = entries(_GITATTRIBUTES)
+    rank = {key: i for i, line in enumerate(template) for key in _keys(_GITATTRIBUTES, line)}
+    narrowing = {key for line in outputs for key in _keys(_GITATTRIBUTES, line)}
     lowest: dict[str, int] = {}
-    for line in _lines(_repair(_GITATTRIBUTES, text) or text):
-        if (place := rank.get(line)) is None:
-            continue
-        for attribute in _attributes(line):
-            if place < lowest.get(attribute, -1):
+    passed: list[tuple[str, str]] = []
+    for line in _lines(gitattributes_repair(text, outputs) or text):
+        for pattern, attribute in _keys(_GITATTRIBUTES, line):
+            if (pattern, attribute) in narrowing:
+                passed.append((pattern, attribute))
+                continue
+            if (place := rank.get((pattern, attribute))) is None:
+                continue
+            if place < lowest.get(attribute, -1) or any(
+                each == attribute and _covers(pattern, narrower) for narrower, each in passed
+            ):
                 return line
             lowest[attribute] = place
     return ""
@@ -290,7 +407,36 @@ def _attributes(line: str) -> list[str]:
     A line is a pattern followed by specs — ``attr``, ``-attr``, ``!attr``
     or ``attr=value``.
     """
-    return [spec.split("=")[0].lstrip("-!") for spec in line.split()[1:]]
+    return [spec.split("=")[0].lstrip("-!") for spec in _split(line)[1]]
+
+
+def _covers(pattern: str, narrower: str) -> bool:
+    """Whether lightcone's *pattern* reaches every file an output's *narrower* one does.
+
+    lightcone's own patterns are ``*``, a folder's ``<folder>/**`` and any
+    such folder's ``**/<name>/**``; an output's is
+    ``<analysis>/results/**/<name>.<format>``, quoted or not.
+    """
+    if pattern == "*":
+        return True
+    if not pattern.endswith("/**"):
+        return False
+    folder = pattern.removesuffix("/**")
+    if folder.startswith("**/"):
+        name = folder.removeprefix("**/")
+        return narrower.lstrip('"').startswith(f"{name}/") or f"/{name}/" in narrower
+    return narrower.lstrip('"').startswith(f"{folder}/")
+
+
+def _split(line: str) -> tuple[str, list[str]]:
+    """A ``.gitattributes`` line's pattern, as written, and its specs.
+
+    A pattern written quoted, C-style, may hold spaces.
+    """
+    if quoted := re.match(r'"(?:[^"\\]|\\.)*"', line):
+        return quoted[0], line[quoted.end():].split()
+    pattern, *specs = line.split()
+    return pattern, specs
 
 
 # =============================================================================

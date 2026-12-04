@@ -14,3 +14,10 @@ Each result has one record, written and committed with it by `lc`:
 
 The repository root declares every universe. A sub-analysis keeps its results
 and records in its own folder, where its recipes run.
+
+`.gitattributes` decides which results git keeps and which go to the
+annex, by a line for each output that `lc init` writes from its type:
+figures, metrics, tables and reports stay in git up to 2 MB, and data
+goes to the annex over 100 KB. Change an output's line to keep it
+elsewhere. Keep figures well under 2 MB: rasterise dense plots, and use
+no more pixels than a screen or a journal needs.

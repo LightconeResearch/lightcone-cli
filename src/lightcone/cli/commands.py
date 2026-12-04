@@ -236,7 +236,7 @@ def run(cluster_id: str, command: tuple[str, ...]) -> None:
     no data: a file whose bytes this clone lacks is read where a repository on
     this machine holds them. Files the command makes in results/ return to the
     project when it finishes, and one it removes there stays in the project. A
-    committed result is read-only: remove it to write it again.
+    result committed to the annex is read-only: remove it to write it again.
     """
     from lightcone.engine import run as engine_run
     from lightcone.engine.project import declared_project

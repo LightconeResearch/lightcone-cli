@@ -57,6 +57,35 @@ def test_pinned_annex_key_is_a_symlink_even_after_the_working_file_changes(root:
         tree.close()
 
 
+def test_a_result_git_holds_is_read_from_outside_every_folder_a_recipe_writes(
+    root: Path, inline: None
+) -> None:
+    """Left alone by a run, a result git holds is a file of the checkout at
+    its place, in the folder its readers write: it is moved out and linked
+    back, as an annexed result is a link to its object."""
+    attributes = root / ".gitattributes"
+    attributes.write_text(attributes.read_text() + "results/** annex.largefiles=nothing\n")
+    dataset.save(root, [attributes], "keep results in git")
+    engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    assert not dataset._git(["cat-file", "-p", "HEAD:results/first.txt"], cwd=root).startswith(
+        "/annex/objects/"
+    )
+    spec = root / "astra.yaml"
+    spec.write_text(
+        spec.read_text().replace(
+            "test -L {inputs.first} && cat",
+            'test -L {inputs.first} && case "$(readlink -f {inputs.first})" in '
+            '"$(cd "$(dirname {output})" && pwd -P)"/*) exit 1;; esac && cat',
+        )
+    )
+    dataset.save(root, [spec], "second checks where first is")
+
+    report = engine.materialize(root, ["second"], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["second"], (report.failed, report.warnings)
+    assert "first" in report.unchanged
+
+
 def test_a_file_a_recipe_reads_is_fetched_once(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

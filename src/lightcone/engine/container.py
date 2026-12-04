@@ -671,7 +671,7 @@ def _build(root: Path, runtime: str, tag: str, archive: Path) -> None:
             "the image archive would be committed to git itself instead of the "
             f"annex — .gitattributes does not route `{relative}`. Add the line\n"
             "  .datalad/environments/*/image annex.largefiles=anything\n"
-            "(`lc init` repairs this), then re-run."
+            "at the end of .gitattributes, then re-run."
         )
 
     with tempfile.TemporaryDirectory(prefix="lc-build-") as context:

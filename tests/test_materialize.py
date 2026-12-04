@@ -23,9 +23,16 @@ from typing import Any
 
 import pytest
 from astra.api import Bytes
-from conftest import CLUSTER_ID, _Inline, clone_of, locked_version, with_idna
+from conftest import (
+    CLUSTER_ID,
+    _Inline,
+    annexed_attributes,
+    clone_of,
+    locked_version,
+    with_idna,
+)
 
-from lightcone.engine import content, dataset, identity, plan, staging
+from lightcone.engine import content, dataset, identity, plan, staging, templates
 from lightcone.engine import materialize as engine
 from lightcone.engine.project import ProjectError, child_env
 from lightcone.engine.worker import TaskOutcome
@@ -62,7 +69,15 @@ universes:
 
 @pytest.fixture
 def root(analysis: Callable[..., Path]) -> Path:
-    return analysis(_SPEC)
+    """The analysis, with each output's results sent to the annex by a line of its own.
+
+    Most of what is pinned here is what the annex holds; `first` is a
+    metric and `second` a report, which `lc init` would keep in git.
+    """
+    lines = "".join(
+        f"results/**/{name} annex.largefiles=anything\n" for name in ("first.txt", "second.txt")
+    )
+    return analysis(_SPEC, {".gitattributes": annexed_attributes() + lines})
 
 
 _FIRST_RECORD = ".astra/records/baseline/first.txt.json"
@@ -957,19 +972,120 @@ def _rules(root: Path, name: str, rewrite: Callable[[str], str]) -> None:
     dataset.save(root, [path], f"rewrite {name}")
 
 
-def test_a_result_no_line_sends_to_the_annex_is_refused(root: Path, inline: None) -> None:
-    """Committed anyway, its bytes would be in git itself, in every clone,
-    for good — and the run would have reported it made."""
+def test_a_result_no_line_sends_to_the_annex_is_committed_to_git(
+    root: Path, inline: None
+) -> None:
+    """Whether a result's bytes go to git or to the annex is the
+    researcher's to say in `.gitattributes`: one no line sends to the
+    annex is committed to git itself, and checked as any other."""
     _rules(
         root,
         ".gitattributes",
         lambda text: "\n".join(line for line in text.splitlines() if "results/" not in line) + "\n",
     )
 
-    with pytest.raises(ProjectError, match="committed to git itself") as raised:
-        engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    assert "results/baseline/first.txt" in str(raised.value)
-    assert "lc init" in str(raised.value)
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["first#baseline", "second#baseline"], report
+    stored = dataset._git(["cat-file", "-p", "HEAD:results/baseline/second.txt"], cwd=root)
+    assert stored == "alpha\n"
+    assert not dataset.status(root)
+    assert engine.check(root, []).up_to_date
+
+
+def _typed(analysis: Callable[..., Path], plot: int, *, lines: bool = True) -> Path:
+    """A figure of *plot* bytes and 150 KB of data, with `lc init`'s lines for them or not."""
+    spec = f"""
+spec_version: "0.1.0"
+outputs:
+  plot:
+    type: figure
+    format: svg
+    recipe:
+      command: printf '%0{plot}d' 0 > {{output}}
+  samples:
+    type: data
+    format: txt
+    recipe:
+      command: printf '%0150000d' 0 > {{output}}
+"""
+    outputs = [
+        templates.output_line("results/**/plot.svg", "figure"),
+        templates.output_line("results/**/samples.txt", "data"),
+    ]
+    attributes = templates.gitattributes(outputs if lines else ())
+    return analysis(spec, {".gitattributes": attributes})
+
+
+def _annexed(root: Path, path: str) -> bool:
+    return dataset._git(["cat-file", "-p", f"HEAD:{path}"], cwd=root).startswith(
+        "/annex/objects/"
+    )
+
+
+def test_a_figure_stays_in_git_where_data_of_its_size_goes_to_the_annex(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """Each by its output's line: what people read stays in git up to
+    2 MB, and data goes to the annex over 100 KB."""
+    root = _typed(analysis, 150_000)
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert sorted(report.made) == ["plot", "samples"], report
+    assert not _annexed(root, "results/plot.svg")
+    assert _annexed(root, "results/samples.txt")
+    assert not any("went to the annex" in warning for warning in report.warnings)
+
+
+def test_a_figure_over_its_limit_goes_to_the_annex_and_is_named(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """Anyone who wants to see it now has to fetch it first, which the
+    run says, with what keeps it in git."""
+    root = _typed(analysis, 2_100_000)
+
+    report = engine.materialize(root, ["plot"], cluster_id=CLUSTER_ID)
+
+    assert _annexed(root, "results/plot.svg")
+    [warning] = [w for w in report.warnings if "went to the annex" in w]
+    assert warning.startswith("plot, a figure of 2.1 MB, went to the annex over its size limit")
+    assert "raise the limit on its own line, `results/**/plot.svg`" in warning
+
+
+def test_a_figure_with_no_line_of_its_own_goes_by_results_and_is_named(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """Declared since the last `lc init`, it goes by `**/results/**`, which
+    sends anything over 100 KB to the annex."""
+    root = _typed(analysis, 150_000, lines=False)
+
+    report = engine.materialize(root, ["plot"], cluster_id=CLUSTER_ID)
+
+    assert _annexed(root, "results/plot.svg")
+    [warning] = [w for w in report.warnings if "went to the annex" in w]
+    assert "which `lc init` writes for each output" in warning
+
+
+def test_a_figure_its_own_line_sends_to_the_annex_is_not_named(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A line that sends it there whatever its size is the researcher's
+    choice, and a run does not argue with it every time."""
+    root = _typed(analysis, 150_000)
+    _rules(
+        root,
+        ".gitattributes",
+        lambda text: text.replace(
+            "results/**/plot.svg annex.largefiles=largerthan=2mb",
+            "results/**/plot.svg annex.largefiles=anything",
+        ),
+    )
+
+    report = engine.materialize(root, ["plot"], cluster_id=CLUSTER_ID)
+
+    assert _annexed(root, "results/plot.svg")
+    assert not any("went to the annex" in warning for warning in report.warnings)
 
 
 def test_a_result_git_ignores_is_refused(root: Path, inline: None) -> None:
@@ -1150,6 +1266,22 @@ def test_a_file_a_recipe_writes_beside_its_result_is_not_the_results(
     assert any(
         "results/fit.txt.idx" in w and "discarded undeclared" in w for w in report.warnings
     ), report.warnings
+
+
+def test_a_file_git_holds_beside_a_result_is_not_called_one_a_recipe_wrote(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A README in `results/` is in the run's checkout as the commit has it,
+    in git: no recipe wrote it, and the run says nothing of it."""
+    root = analysis(
+        _BESIDE.replace(" && echo index > {output}.idx", ""),
+        {"results/README.md": "the scaffold\n"},
+    )
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["fit"], (report.failed, report.warnings)
+    assert not any("discarded undeclared" in w for w in report.warnings), report.warnings
 
 
 # ---- the commit message ----------------------------------------------------

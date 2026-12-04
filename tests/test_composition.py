@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import CLUSTER_ID, FIRST, clone_of, since
+from conftest import CLUSTER_ID, FIRST, annexed_attributes, clone_of, since
 
 from lightcone.engine import dataset, plan, staging, templates, worker
 from lightcone.engine import materialize as engine
@@ -74,7 +74,7 @@ def test_sub_analysis_results_have_one_task_and_place_for_all_readers(
         _DRIVES,
         {
             "stage/astra.yaml": _STAGE,
-            ".gitattributes": templates.read("gitattributes.tmpl")
+            ".gitattributes": annexed_attributes()
             + "stage/results/** annex.largefiles=anything\n",
         },
     )
@@ -119,7 +119,7 @@ def test_switches_and_multiple_routes_use_astras_single_result(
     )
     root = analysis(spec, {
         "stage/astra.yaml": _STAGE,
-        ".gitattributes": templates.read("gitattributes.tmpl")
+        ".gitattributes": annexed_attributes()
         + "stage/results/** annex.largefiles=anything\n",
     })
     graph = plan.build(root)
@@ -150,7 +150,7 @@ def test_a_sub_analysis_result_at_a_commit_is_read_without_running_its_recipe(
     reader reaches its sub-analysis there, with no task for that result."""
     root = analysis(_DRIVES, {
         "stage/astra.yaml": _STAGE,
-        ".gitattributes": templates.read("gitattributes.tmpl")
+        ".gitattributes": annexed_attributes()
         + "stage/results/** annex.largefiles=anything\n",
     })
     assert engine.materialize(root, ["stage.out#v1"], cluster_id=CLUSTER_ID).ok
@@ -178,7 +178,7 @@ def test_edits_in_a_sub_analysis_are_left_for_the_user_to_commit(
         _DRIVES,
         {
             "stage/astra.yaml": _STAGE,
-            ".gitattributes": templates.read("gitattributes.tmpl")
+            ".gitattributes": annexed_attributes()
             + "stage/results/** annex.largefiles=anything\n",
         },
     )
@@ -207,7 +207,7 @@ def test_a_file_left_beside_a_declared_analysiss_result_is_not_called_an_edit(
         _DRIVES,
         {
             "stage/astra.yaml": _STAGE.replace("&& pwd >>", "&& pwd > {output}.idx && pwd >>"),
-            ".gitattributes": templates.read("gitattributes.tmpl")
+            ".gitattributes": annexed_attributes()
             + "stage/results/** annex.largefiles=anything\n",
         },
     )
@@ -220,42 +220,27 @@ def test_a_file_left_beside_a_declared_analysiss_result_is_not_called_an_edit(
     assert not any("edited while the run was in flight" in w for w in report.warnings)
 
 
-def test_a_declared_analysis_whose_results_nothing_annexes_is_refused(
-    analysis: Callable[..., Path],
+def test_a_declared_analysis_result_goes_by_lightcones_results_line(
+    analysis: Callable[..., Path], inline: None
 ) -> None:
-    """Lightcone's `.gitattributes` lines annex the project's own
-    `results/`, not `stage`'s: the refusal names the line that does."""
-    root = analysis(_DRIVES, {"stage/astra.yaml": _STAGE})
-
-    with pytest.raises(ProjectError) as raised:
-        engine.materialize(root, [], cluster_id=CLUSTER_ID)
-
-    assert "stage/results/u1/out.txt would be committed to git itself" in str(raised.value)
-    assert "add `stage/results/** annex.largefiles=anything`" in str(raised.value)
-
-
-def test_root_and_sub_analysis_results_each_need_an_annex_rule(
-    analysis: Callable[..., Path],
-) -> None:
-    """A rule for the sub-analysis does not annex the root's results."""
-    attributes = templates.read("gitattributes.tmpl").replace(
-        "results/** annex.largefiles=anything\n", ""
-    )
+    """`stage` keeps its results in its own `results/`, which lightcone's
+    `**/results/**` line reaches before `lc init` gives its output a line:
+    a result of a few bytes is committed to git."""
     root = analysis(
         _DRIVES,
-        {
-            "stage/astra.yaml": _STAGE,
-            ".gitattributes": attributes + "stage/results/** annex.largefiles=anything\n",
-        },
+        {"stage/astra.yaml": _STAGE, ".gitattributes": templates.read("gitattributes.tmpl")},
     )
-    result = plan.declared_path(root, plan.build(root).tasks["both#u1"].path)
 
-    with pytest.raises(ProjectError) as raised:
-        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    report = engine.materialize(root, ["stage.out#u1"], cluster_id=CLUSTER_ID)
 
-    assert f"{result} would be committed to git itself" in str(raised.value)
-    assert "stage/results/v1" not in str(raised.value)
-    assert "add `" not in str(raised.value)
+    assert report.made == ["stage.out#u1"], (report.failed, report.warnings)
+    stored = dataset._git(["cat-file", "-p", "HEAD:stage/results/u1/out.txt"], cwd=root)
+    assert not stored.startswith("/annex/objects/")
+    attributes = subprocess.run(
+        ["git", "check-attr", "annex.largefiles", "--", "stage/results/u1/out.txt"],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout
+    assert attributes.strip().endswith("largerthan=100kb")
 
 
 def test_a_declared_analysis_git_does_not_hold_is_refused(
