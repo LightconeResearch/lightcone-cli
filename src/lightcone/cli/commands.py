@@ -616,7 +616,8 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     fetched: what a remote holds of it is not what the analysis asks for,
     and `lc materialize` makes it again. A target is a result's id
     (`fit#baseline`), an output's id (`fit`) for its result in every
-    universe, or an input's id (`catalog`); with none, every result.
+    universe, or an input's id (`catalog`); with none, every result, and
+    the image a containerized project runs in.
 
     Nothing is made or committed, and no cluster is used. Exits 1 if
     something named could not be fetched. A result that no remote holds
@@ -639,12 +640,14 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
         lines += [f"  {_FAILED} {name} — {escape(why)}" for name, why in report.failed.items()]
         lines += [f"  {_WARN} {escape(warning)}" for warning in report.warnings]
         def counted(names: Iterable[str]) -> str:
-            inputs = sum(name in report.inputs for name in names)
-            results = sum(name not in report.inputs for name in names)
+            listed = list(names)
+            inputs = sum(name in report.inputs for name in listed)
+            results = sum(name not in (*report.inputs, report.image) for name in listed)
             return " and ".join(
                 [
                     *([f"{results} result(s)"] if results else []),
                     *([f"{inputs} input(s)"] if inputs else []),
+                    *(["the image"] if report.image in listed else []),
                 ]
             )
 

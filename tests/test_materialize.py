@@ -25,7 +25,7 @@ import pytest
 from astra.api import Bytes
 from conftest import CLUSTER_ID, _Inline, clone_of, locked_version, with_idna
 
-from lightcone.engine import content, dataset, identity, plan, staging
+from lightcone.engine import content, dataset, identity, image, plan, staging
 from lightcone.engine import materialize as engine
 from lightcone.engine.project import ProjectError, child_env
 from lightcone.engine.worker import TaskOutcome
@@ -1726,6 +1726,33 @@ def test_fetch_brings_an_input_named_by_its_id(
     assert (clone / "data/catalog.txt").read_text() == "catalog v1\n"
     again = engine.fetch(clone, ["catalog", "fit"])
     assert (again.fetched, again.present) == ([], ["catalog", "fit"])
+    assert not dataset.status(clone)
+
+
+def test_fetch_with_no_target_brings_the_image_archive_too(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """A cluster's compute nodes may reach no remote: a clone holds the
+    archive every run enters once it has fetched everything."""
+    root = analysis(_READS, {"data/catalog.txt": "catalog v1\n"})
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    pyproject = root / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text() + "\n[tool.lightcone.image]\napt-install = []\n")
+    tag = image.tag(root)
+    archive = image.archive_path(root, tag)
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"an image archive\n")
+    dataset.save(root, [pyproject, archive], "declare and build an image")
+    clone = clone_of(root, tmp_path)
+
+    assert (engine.fetch(clone, ["fit"]).fetched, engine.fetch(clone, ["fit"]).image) == (
+        ["fit"], ""
+    )
+    report = engine.fetch(clone, [])
+
+    assert (report.fetched, report.present, report.image) == ([tag], ["fit"], tag)
+    assert image.archive_path(clone, tag).read_bytes() == b"an image archive\n"
+    assert engine.fetch(clone, []).present == ["fit", tag]
     assert not dataset.status(clone)
 
 

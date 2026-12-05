@@ -406,6 +406,9 @@ class FetchReport:
     failed: dict[str, str] = field(default_factory=dict)
     #: Which of the ids above are inputs': the ones a target named.
     inputs: list[str] = field(default_factory=list)
+    #: The image's tag, where the fetch was of every result of a
+    #: containerized project: the archive every run enters is fetched too.
+    image: str = ""
     #: The lock scan's prose, and what ASTRA notes for the author.
     warnings: list[str] = field(default_factory=list)
 
@@ -431,6 +434,9 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     its bytes are fetched from a remote that holds them; one that is stale
     or missing is not, since a run makes it again. A declared input is
     what its commit names, whatever reads it, and is fetched when named.
+    With no target, a containerized project's image archive comes too:
+    every run enters it, and a cluster's compute nodes may reach no
+    remote, so the clone has to hold it before a run starts there.
     Nothing is made and nothing is committed: fetched bytes are the ones
     the record or the commit names, so the tree stays as it was.
 
@@ -489,6 +495,12 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
             report.failed[key] = f"its bytes are kept by {held.kept_by}, not git-annex"
         else:
             wanted[plan.declared_path(root, found.task.path)] = key
+    if not targets:
+        state, report.image, archive = container.image_state(root)
+        if state == "present":
+            report.present.append(report.image)
+        elif state == "unfetched":
+            wanted[archive] = report.image
     if wanted and not dataset.is_annexed(root):
         # Asked to fetch, git-annex would set itself up, without the rest
         # of what `lc init` converges.
@@ -500,7 +512,7 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
         name = wanted[place]
         # A result no remote holds any more is one a run makes; nothing
         # makes an input.
-        lost = why == dataset.NO_REMOTE and name not in report.inputs
+        lost = why == dataset.NO_REMOTE and name not in (*report.inputs, report.image)
         report.failed[name] = (
             f"{why}, and it is missing now — `lc materialize` makes it again" if lost else why
         )

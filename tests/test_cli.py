@@ -941,6 +941,7 @@ def test_fetch_json_is_machine_readable(
         "left": {},
         "failed": {},
         "inputs": [],
+        "image": "",
         "warnings": [],
     }
 
