@@ -55,6 +55,15 @@ def configured_directory(path: Path) -> Path:
         raise ComputeError(f"cannot resolve compute root {expanded}: {exc}") from exc
 
 
+def _overflow_uid() -> int:
+    try:
+        return int(Path("/proc/sys/kernel/overflowuid").read_text())
+    except (OSError, ValueError):
+        return 65534
+
+
+_OVERFLOW_UID = _overflow_uid()
+
 def private_directory(path: Path, *, create: bool = False) -> Path:
     """Check an owner-only directory without following symlinks.
 
@@ -82,7 +91,12 @@ def private_directory(path: Path, *, create: bool = False) -> Path:
                 info = component.lstat()
             if not stat.S_ISDIR(info.st_mode):
                 raise ComputeError(f"compute connection path is not a plain directory: {component}")
-            if info.st_uid not in (0, os.getuid()) or (
+            # A cluster filesystem that squashes ids shows its mount point as
+            # owned by the kernel's overflow id (Lustre /home and /scratch on
+            # Alliance clusters); no user holds that id, so it is trusted
+            # where neither group nor others can write.
+            squashed = info.st_uid == _OVERFLOW_UID and not info.st_mode & 0o022
+            if (info.st_uid not in (0, os.getuid()) and not squashed) or (
                 info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)
             ):
                 raise ComputeError(f"compute connection path has an unsafe ancestor: {component}")
