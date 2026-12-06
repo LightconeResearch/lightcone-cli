@@ -276,7 +276,9 @@ def test_release_verifies_the_imported_version_and_sends_only_outputs(
     dataset._git(["annex", "get", "--from=survey-ssh", "--", _PATH], cwd=clone)
     assert (clone / _PATH).read_bytes() == exposure.read_bytes()
     refs = dataset._git(["show-ref"], cwd=github.at("alice/analysis"))
+    original_time = exposure.stat().st_mtime_ns
     exposure.write_bytes(b"forgery!\n")
+    os.utime(exposure, ns=(original_time, original_time + 1))
     (root / "notes").write_text("release 2")
     dataset.save(root, ["notes"], "another release")
     for check in (True, False):
