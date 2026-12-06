@@ -279,7 +279,7 @@ class LocalFile:
         problem = f"no readable local copy of {self.key}. Run `lc fetch`."
         for path in (self.candidates if only is None else (only,)):
             try:
-                path = path.resolve(strict=True)
+                path = Path(os.path.realpath(path, strict=True))
                 if not path.is_file() or not os.access(path, os.R_OK):
                     continue
                 if self.external or verify_object and self.key.startswith(("SHA256-", "SHA256E-")):

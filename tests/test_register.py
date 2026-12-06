@@ -262,6 +262,8 @@ def test_fetch_probe_and_recipe_choose_a_matching_copy_from_two_archives(
     assert outcome.returncode == 0 and "exposure" in capfd.readouterr().out
     assert fetch(root, ["raw"]).in_place == ["raw"]
     assert not dataset.locations(root, [key])
+    first.unlink()
+    first.symlink_to(first.name)
     with staging.take(root, dataset.head(root)) as stage:
         assert not staging.fill(stage, [_PATH])
         assert (stage.root / _PATH).samefile(second)
