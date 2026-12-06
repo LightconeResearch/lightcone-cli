@@ -1366,3 +1366,35 @@ def test_local_runtime_advertises_configured_resources_and_preserves_native_gpu_
     asyncio.run(scheduler_kwargs["plugins"][0].close())
     assert killed == []
     assert os.environ["CUDA_VISIBLE_DEVICES"] == ("3,1" if gpus else "")
+
+
+def test_connection_root_accepts_an_id_squashed_mount_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cluster filesystem's mount point reads as owned by the overflow id.
+
+    Lustre and NFS with id squashing show their top directory as `nobody`.
+    No user holds that id, so such an ancestor is safe where neither group
+    nor others can write, and unsafe where they can.
+    """
+    from lightcone.engine.compute import runtime
+
+    mount = tmp_path / "mount"
+    mount.mkdir(mode=0o755)
+    monkeypatch.setattr(runtime, "_OVERFLOW_UID", os.getuid() + 1)
+    real_lstat = Path.lstat
+
+    def lstat(self: Path) -> os.stat_result:
+        info = real_lstat(self)
+        if self == mount:
+            fields = list(info)
+            fields[4] = os.getuid() + 1  # st_uid
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    assert private_directory(mount / "home" / "connection", create=True).is_dir()
+
+    mount.chmod(0o775)
+    with pytest.raises(ComputeError, match="unsafe ancestor"):
+        private_directory(mount / "home" / "connection")
