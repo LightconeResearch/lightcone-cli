@@ -40,11 +40,23 @@ import shlex
 import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from lightcone.engine import dataset, github, image, plan, project, sources, staging
+from lightcone.engine import (
+    container,
+    content,
+    dataset,
+    github,
+    plan,
+    project,
+    sources,
+    staging,
+)
 from lightcone.engine.project import ProjectError
+
+if TYPE_CHECKING:
+    from astra import api
 
 #: The first git-annex that sends nothing to a store a clone has not
 #: confirmed. With an older one, a clone would publish to wherever the
@@ -800,22 +812,14 @@ def _declare(root: Path, wanted: _Wanted, target: github.Repository) -> None:
 
 def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str, str]]:
     """Check transitive rebuild inputs and select only generated content for the store."""
-    from astra import api
-
     # Resolve the release, even when the researcher has staged a different pin or spec.
     with staging.take(root, report.commit) as snapshot:
         try:
-            analysis = plan.resolved(snapshot.root)
-            with plan.asking_astra(snapshot.root):
-                checked = api.status(snapshot.root, offline=True)
+            analysis, checked = plan.checked(snapshot.root)
         except ProjectError as error:
             report.failed["astra.yaml"] = f"cannot verify rebuild inputs: {error}"
             return {}, {}
-        images = dataset._ask(
-            ["config", "-z", "-f", ".datalad/config", "--get-regexp",
-             r"^datalad\.containers\.lc-env-[0-9a-f]{16}\.image$"],
-            cwd=snapshot.root,
-        ) or ""
+        images = container.archives(snapshot.root)
     historical: dict[str, str] = {}
     products: dict[str, api.Status] = {}
     required: dict[str, set[str]] = {}
@@ -884,9 +888,7 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
             continue
         with staging.take(root, commit) as snapshot:
             try:
-                earlier = plan.resolved(snapshot.root)
-                with plan.asking_astra(snapshot.root):
-                    earlier_status = api.status(snapshot.root, offline=True)
+                earlier, earlier_status = plan.checked(snapshot.root)
             except ProjectError as error:
                 report.failed[commit] = f"cannot verify the producing analysis: {error}"
                 continue
@@ -917,23 +919,19 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
             continue
         key = keys[path]
         try:
-            if key.startswith(("SHA256-", "SHA256E-")) and sources.byte_size(key) is not None:
-                sources.verify(key, (record.content_hash, record.size))
+            if content.key_sha256(key) and content.key_fields(key)[1] is not None:
+                content.verify_key(key, (record.content_hash, record.size))
             else:
                 obj = dataset.locations(root, [key]).get(key)
                 if obj is None:
                     raise ProjectError(f"fetch {key} to verify its recorded SHA-256")
-                if sources.read_pin(obj, key)[1] != (record.content_hash, record.size):
+                if sources.read_pin(obj, key) != (record.content_hash, record.size):
                     raise ProjectError("the bytes differ")
         except ProjectError as error:
             report.failed[path] = f"the annex key does not match the ASTRA result record: {error}"
             continue
         kinds[path] = "result"
-    for entry in filter(None, images.split("\0")):
-        setting, _, path = entry.partition("\n")
-        tag = setting.split(".")[2]
-        if path in current and Path(path) == image.archive_path(Path(), tag):
-            kinds[path] = "image"
+    kinds.update((path, "image") for path in images if path in current)
     blobs = {path: path if path in historical else f"{report.commit}:{path}"
              for path in required if path not in keys}
     if blobs:
@@ -1023,7 +1021,7 @@ def _require_lfs_takes(unsent: dict[str, str], files: dict[str, str]) -> None:
 
 def _size(key: str) -> int:
     """The size git-annex's key gives for its bytes, or 0 where it gives none."""
-    return sources.byte_size(key) or 0
+    return content.key_fields(key)[1] or 0
 
 
 def require_annex() -> None:

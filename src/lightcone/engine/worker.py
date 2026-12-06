@@ -121,6 +121,10 @@ class RunContext:
     commit: str
     #: The execution world — the host mechanism, or the project image.
     runtime: container.Runtime
+    #: Each registered file the run reads in place, where it was found
+    #: (:func:`staging.prepare`): the recipe verifies it against its key
+    #: when it opens it.
+    external: Mapping[plan.SourceFile, sources.LocalFile]
     #: Each declared input more than one task of the run reads → the stamp
     #: of the file the driver hashed, and its digest. A task that finds
     #: that very file takes the digest; one that finds any other hashes
@@ -128,8 +132,6 @@ class RunContext:
     hashed: Mapping[Path, tuple[tuple[int, int, int], content.Digest]] = field(
         default_factory=dict
     )
-    #: Locally resolved references whose content the recipe must verify before use.
-    external: Mapping[Path, sources.LocalFile] = field(default_factory=dict)
 
 
 def require_in_commit(root: Path, specs: Sequence[str]) -> None:
@@ -337,11 +339,12 @@ def execute(
     # lines of text for its data, under a record naming the real bytes.
     read = []
     watched: dict[str, tuple[Path, tuple[int, int, int]]] = {}
-    for entry, path in task.inputs.items():
+    for source, file in task.sources:
+        entry, path = source.entry, task.inputs[source.entry]
         try:
             content.require_fetched(path)
-            if source := context.external.get(path):
-                stamp, digest = source.read(path)
+            if registered := context.external.get(file):
+                stamp, digest = registered.read(path)
             else:
                 stamp = content.stamp(path)
                 # Reuse the digest of this exact file from the driver or its producing task.
@@ -594,7 +597,7 @@ def main(argv: list[str]) -> int:
         with staging.take(root, dataset.head(root)) as stage:
             task = task.at(stage.root)
             environment = identity.environment(stage.root)
-            runtime, warnings = staging.prepare(
+            runtime, warnings, external = staging.prepare(
                 stage, runtime, environment, [file for _, file in task.sources]
             )
             for warning in warnings:
@@ -604,7 +607,7 @@ def main(argv: list[str]) -> int:
             stage.busy = True
             made = execute(
                 stage.root, task, upstream,
-                RunContext(environment, stage.commit, runtime, external=stage.external),
+                RunContext(environment, stage.commit, runtime, external),
             )
             if made.status == "made":
                 # DataLad removed/unlocked this task's destinations before calling us.

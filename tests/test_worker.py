@@ -107,6 +107,7 @@ def _context(root: Path, environment: str | None = None) -> worker.RunContext:
         environment=environment if environment is not None else identity.environment(root),
         commit=dataset.head(root),
         runtime=container.runtime_for_run(root, build=False),
+        external={},
     )
 
 

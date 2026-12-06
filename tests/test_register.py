@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
-from conftest import CLUSTER_ID, GitHub, clone_of
+from conftest import CLUSTER_ID, GitHub, clone_of, remote_origin
 
 from lightcone.cli.commands import main
 from lightcone.engine import (
@@ -147,6 +147,21 @@ def test_mount_is_an_independent_staged_pin_and_status_never_hashes_it(
     assert files["references/one [v1].fits"]["ids"] == [] and _OUTPUT in files
 
 
+def test_one_registration_at_a_time_by_a_lock_directory_flock_would_not_give(
+    analysis: Callable[..., Path], exposure: Path,
+) -> None:
+    """NERSC home filesystems do not support flock, so the lock is a directory."""
+    root = analysis(_SPEC)
+    held = root / ".git" / "lc-registering"
+    held.mkdir()
+    with pytest.raises(ProjectError, match="another registration holds"):
+        register(root, str(exposure), _PATH)
+    assert held.is_dir() and not dataset.annexed(root).get(_PATH)
+    held.rmdir()
+    register(root, str(exposure), _PATH)
+    assert not held.exists() and dataset.annexed(root)[_PATH]
+
+
 def test_a_conflict_preserves_the_pin_shared_routes_and_other_edits(
     analysis: Callable[..., Path],
     exposure: Path,
@@ -214,9 +229,9 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     message = dataset._git(["log", "-1", "--format=%B"], cwd=root)
     assert '"inputs": []' in message  # DataLad lets the worker supply this pin.
     with staging.take(root, dataset.head(root)) as stage:
-        assert not staging.give(stage, original, [_PATH])
+        warnings, in_place = staging.give(stage, original, [_PATH])
         historical = stage.root / ".lightcone/commits" / original / _PATH
-        assert historical.samefile(exposure) and stage.external[historical].key == key
+        assert not warnings and historical.samefile(exposure) and in_place[_PATH].key == key
     # Change bytes between dispatch and execution. Driver-side hashing would miss this.
     execute = worker.execute
 
@@ -265,7 +280,7 @@ def test_fetch_probe_and_recipe_choose_a_matching_copy_from_two_archives(
     first.unlink()
     first.symlink_to(first.name)
     with staging.take(root, dataset.head(root)) as stage:
-        assert not staging.fill(stage, [_PATH])
+        assert staging.fill(stage, [_PATH])[0] == []
         assert (stage.root / _PATH).samefile(second)
 
 
@@ -429,9 +444,7 @@ outputs:
     # A fresh clone can fetch the historical pin even with different bytes at the same path.
     dataset._git(["annex", "get", "--from=survey", "--key", key], cwd=root)
     clone = clone_of(root, tmp_path)
-    url = "https://example.test/analysis"
-    dataset._git(["config", f"url.{root}.insteadOf", url], cwd=clone)
-    dataset._git(["remote", "set-url", "origin", url], cwd=clone)
+    remote_origin(root, clone)
     current = clone / _PATH
     current.parent.mkdir(parents=True, exist_ok=True)
     current.write_text("new exposure\n")
@@ -525,7 +538,6 @@ def test_a_metadata_only_producer_checkout_registers_its_durable_ssh_holder(
         monkeypatch.setenv("GIT_SSH_COMMAND", "false")
         result = fetch(reader, ["spectrum"])
         assert result.left == {"spectrum": "stale"}
-        assert "git annex get -- " + _OUTPUT in str(result.warnings)
         dataset._git(["annex", "get", "--", _OUTPUT], cwd=reader)
         assert (reader / _OUTPUT).read_bytes() == (root / _OUTPUT).read_bytes()
         assert not dataset.locations(reader, [key])
@@ -742,7 +754,7 @@ def test_a_url_first_pin_gains_a_native_archive_and_keeps_its_url(
     key = dataset.annexed(root)[_PATH]
     if not trusted:
         assert key == original
-    assert sources.sha256(key)[0] == sources.sha256(original)[0]
+    assert content.key_sha256(key) == content.key_sha256(original)
     routes = sources.pins(root, [key])[key].routes
     assert {route.remote for route in routes} == {"web", "survey-ssh"}
     dataset.save(root, [root], "two independent read routes")

@@ -7,7 +7,6 @@ key and the advertised address of its annex.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -16,7 +15,7 @@ from glob import escape
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from lightcone.engine import dataset, project, sources
+from lightcone.engine import content, dataset, project, sources
 from lightcone.engine.project import ProjectError
 
 
@@ -72,7 +71,7 @@ def _record(root: Path, key: str, remote: str, relative: str) -> None:
 
 def _archive_for(
     source: Path, dest: Path, ssh: str, here: dict[str, dict[str, str]],
-    declared: dict[str, dict[str, str]],
+    archived: list[sources.Archive],
 ) -> tuple[Path, str, str]:
     """Choose the directory remote that owns this source, including one inherited by a clone."""
     # data/survey/ identifies the archive when the source has that ancestor. For a
@@ -80,15 +79,11 @@ def _archive_for(
     existing_mounts = {
         Path(path): name for name, cfg in here.items() if (path := cfg.get("annex-directory"))
     }
-    archives = {cfg["uuid"]: name for name, cfg in declared.items()
-                if cfg.get("type") == "directory" and cfg.get("importtree") == "yes"}
-    advertised_dirs = {cfg["rsyncurl"]: archives[cfg["uuid"]] for cfg in declared.values()
-                       if cfg.get("type") == "rsync" and cfg.get("rsyncurl")
-                       and cfg["uuid"] in archives}
-    for endpoint, name in advertised_dirs.items():
-        shared = Path(endpoint.partition(":")[2])
-        if shared in source.parents and name not in existing_mounts.values():
-            existing_mounts.setdefault(shared, name)
+    advertised_dirs = {archive.address: archive.name for archive in archived if archive.address}
+    for archive in archived:
+        shared = archive.shared
+        if shared and shared in source.parents and archive.name not in existing_mounts.values():
+            existing_mounts.setdefault(shared, archive.name)
     folder = next((p for p in source.parents if p in existing_mounts), source.parent)
     if folder not in existing_mounts and len(dest.parts) >= 3 and dest.parts[0] == "data":
         matches = [p for p in source.parents if p.name == dest.parts[1]]
@@ -106,26 +101,20 @@ def _archive_for(
     return folder, remote, address
 
 
-def _check_file(root: Path, source: Path, key: str) -> None:
-    """Compare a mounted file with an existing pin using git-annex's SHA-256 backend."""
-    measured = dataset._git(["annex", "calckey", "--backend=SHA256", "--", str(source)], cwd=root)
-    digest, size = sources.sha256(measured.strip())
-    assert size is not None
-    sources.verify(key, (digest, size))
-
-
 def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[str, str]:
     if not source.is_file():
         raise ProjectError(f"no mounted regular file at {source}")
     here = dataset._configured(root)
     declared = dataset._declared(root, automatic=False)
-    folder, remote, address = _archive_for(source, dest, ssh, here, declared)
+    folder, remote, address = _archive_for(
+        source, dest, ssh, here, sources.archives(dataset.readers(root))
+    )
     relative = source.relative_to(folder).as_posix()
     stamp = sources.file_version(source)
     cache = sources.verification_dir(root)
     if old and not sources.receipt(cache, old, stamp).is_file():
         # A conflict must leave even the archive's import tree and its shared SSH route alone.
-        _check_file(root, source, old)
+        content.verify_key(old, content.digest_file(source))
     if remote in declared:
         settings = declared[remote]
         if settings.get("type") != "directory" or settings.get("importtree") != "yes":
@@ -154,8 +143,10 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         )
         dataset._git(["annex", *setup, f"directory={folder}"], cwd=root)
     if remote in declared:
-        settings = {"type": "directory", "encryption": "none", "importtree": "yes"}
-        dataset.confirm(root, remote, settings)
+        (archive,) = (reader for reader in dataset.readers(root) if reader.name == remote)
+        expected = archive.settings()
+        assert expected is not None  # checked as an archive in a folder above
+        dataset.confirm(root, remote, expected)
     # Directory imports use the preferred-content expression to select files.
     # git-annex reuses unchanged imports and keeps each file's native version ID.
     pattern = "include=" + escape(relative).replace(" ", "[[:space:]]")
@@ -175,9 +166,9 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         raise ProjectError(f"git-annex could not import {relative} from {remote}")
     alternates: tuple[sources.Route, ...] = ()
     if old and key != old:
-        digest, size = sources.sha256(key)
-        assert size is not None
-        sources.verify(old, (digest, size))
+        digest, size = content.key_sha256(key), content.key_fields(key)[1]
+        assert digest is not None and size is not None  # a native import's key
+        content.verify_key(old, (digest, size))
         previous = sources.pins(root, [old])[old]
         if (previous.origins or not previous.routes
                 or any(r.remote != "web" for r in previous.routes)):
@@ -187,7 +178,7 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         alternates = previous.routes
     elif not old and remote in declared and not sources.receipt(cache, key, stamp).is_file():
         # An existing import can reuse its key by filename and mtime.
-        _check_file(root, source, key)
+        content.verify_key(key, content.digest_file(source))
     if sources.file_version(source) != stamp:
         raise ProjectError(f"{source} changed during registration; try again")
     if address and (advertised.get("rsyncurl") != address
@@ -203,7 +194,7 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         for url in route.addresses:
             dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)
     _record(root, key, remote, relative)
-    sources.remember(sources.receipt(cache, key, stamp), sources.sha256(key)[0])
+    sources.remember(sources.receipt(cache, key, stamp), content.key_sha256(key) or "")
     return key, f"archive {remote}" + (f" at {address} (shared read address)" if address else "")
 
 
@@ -266,7 +257,7 @@ def _url(root: Path, url: str, dest: str, old: str, trusted: str) -> str:
     if trusted and not re.fullmatch(r"[a-fA-F0-9]{64}", trusted):
         raise ProjectError("--sha256 takes the 64 hexadecimal digits of a SHA-256 digest")
     if old or trusted:
-        if old and trusted and sources.sha256(old)[0] != "sha256:" + trusted.lower():
+        if old and trusted and content.key_sha256(old) != "sha256:" + trusted.lower():
             raise ProjectError(f"{dest} pins {old}; the supplied SHA-256 differs")
         key = old or f"SHA256--{trusted.lower()}"
         dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)
@@ -320,13 +311,16 @@ def register(
         raise ProjectError("--ssh requires a local source")
     name = dest.as_posix()
     git_dir = dataset._git(["rev-parse", "--git-common-dir"], cwd=root).strip()
-    lock = (root / git_dir / "lc-register.lock").open("a")
+    # A directory, not flock: NERSC home filesystems do not support flock.
+    lock = root / git_dir / "lc-registering"
     try:
-        # The kernel releases this lock even when registration is interrupted.
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ProjectError("another registration is in progress") from None
+        lock.mkdir()
+    except FileExistsError:
+        raise ProjectError(
+            f"another registration holds {lock}. If none is running, remove that empty "
+            "lock directory."
+        ) from None
+    try:
         old = dataset.keys(root, [f":{name}"]).get(f":{name}", "")
         changes = dataset.status(root, [name], untracked_files=True)
         if (
@@ -400,4 +394,4 @@ def register(
     except (OSError, ValueError) as error:
         raise ProjectError(str(error)) from error
     finally:
-        lock.close()
+        lock.rmdir()

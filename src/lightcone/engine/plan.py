@@ -55,12 +55,12 @@ ResultId = str
 #: its path in that commit.
 COMMITS = ".lightcone/commits"
 
-#: Of what ASTRA notes for an author, the two a run would silently live
-#: with: an output nothing plans, and a command that runs code from outside
-#: its analysis.
 _FOREIGN = ("the analysis `{}` is declared from another repository, and lc reads other "
             "commits from the project's own history only.")
 
+#: Of what ASTRA notes for an author, the two a run would silently live
+#: with: an output nothing plans, and a command that runs code from outside
+#: its analysis.
 _NOTED = ("UNPLANNED_OUTPUT", "CODE_OUTSIDE_ANALYSIS")
 
 
@@ -327,6 +327,22 @@ def resolved(root: Path) -> ResolvedAnalysis:
     return analysis
 
 
+def checked(root: Path) -> tuple[ResolvedAnalysis, StatusReport]:
+    """Resolve the analysis and ask ASTRA's checker about the same commit, offline."""
+    from astra import api
+
+    analysis = resolved(root)
+    with asking_astra(root):
+        report = api.status(root, offline=True)
+    if report.head != analysis.head:
+        # The statuses are of another commit's results than the ones resolved.
+        raise ProjectError(
+            f"The repository moved from {analysis.head} to {report.head} while lc was "
+            "reading the analysis. Run again."
+        )
+    return analysis, report
+
+
 def named_inputs(analysis: ResolvedAnalysis) -> dict[str, tuple[str, SourceFile]]:
     """Map the IDs accepted by fetch and shown by status to ASTRA's refs and files."""
     return {
@@ -351,17 +367,7 @@ def build(root: Path) -> Graph:
             analysis is declared from another repository, or the repository
             moved between ASTRA's two answers.
     """
-    from astra import api
-
-    analysis = resolved(root)
-    with asking_astra(root):
-        report = api.status(root, offline=True)
-    if report.head != analysis.head:
-        # The statuses are of another commit's results than the ones resolved.
-        raise ProjectError(
-            f"The repository moved from {analysis.head} to {report.head} while lc was "
-            "reading the analysis. Run again."
-        )
+    analysis, report = checked(root)
     outputs = {
         output.ref: (each.folder, output) for each in analysis.analyses for output in each.outputs
     }

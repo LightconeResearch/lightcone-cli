@@ -167,6 +167,73 @@ def digest_file(path: Path) -> Digest:
         return f"sha256:{hashed}", os.fstat(stream.fileno()).st_size
 
 
+def key_fields(key: str) -> tuple[str, int | None, str]:
+    """Read a git-annex key: its backend's hash, as :mod:`hashlib` names it,
+    the size it gives for the bytes where it gives one, and the hash."""
+    backend, _, name = key.partition("--")
+    algorithm, *fields = backend.split("-")
+    size = next((int(f[1:]) for f in fields if f[:1] == "s" and f[1:].isdigit()), None)
+    # An `E` backend keeps the file's extension after the hash.
+    return algorithm.removesuffix("E").lower(), size, name.partition(".")[0]
+
+
+def key_sha256(key: str) -> str | None:
+    """The SHA-256 a git-annex key names its bytes by, as a record gives
+    it, or None for a key of another backend."""
+    algorithm, _, value = key_fields(key)
+    if algorithm == "sha256" and re.fullmatch(r"[0-9a-f]{64}", value):
+        return f"sha256:{value}"
+    return None
+
+
+def verify_key(key: str, digest: Digest) -> None:
+    """Refuse a digest that is not of the bytes a SHA-256 key names.
+
+    Raises:
+        ProjectError: If the key gives no SHA-256, or the digest differs
+            from it in hash or in the size the key gives.
+    """
+    expected, (_, size, _) = key_sha256(key), key_fields(key)
+    if expected is None:
+        raise ProjectError(f"{key} does not give a SHA-256 digest")
+    if digest[0] != expected or size is not None and digest[1] != size:
+        raise ProjectError(f"content does not match {key}")
+
+
+def digest_key(path: Path, key: str) -> Digest:
+    """Hash a file once, refusing it unless it holds the bytes a key names.
+
+    A key of another backend, such as DataLad's MD5E, is checked in the
+    same pass that takes the SHA-256 a record names the bytes by.
+
+    Raises:
+        ProjectError: If the file is not what the key names, or the key's
+            hash is one :mod:`hashlib` does not know.
+        OSError: If the file cannot be read.
+    """
+    algorithm, size, value = key_fields(key)
+    if size is not None and path.stat().st_size != size:
+        raise ProjectError(f"{path} has a different size")
+    if algorithm == "sha256":
+        digest = digest_file(path)
+        verify_key(key, digest)
+        return digest
+    try:
+        original = hashlib.new(algorithm)
+    except ValueError as error:
+        raise ProjectError(f"{key} does not give a verifiable content digest") from error
+    recorded = hashlib.sha256()
+    read = 0
+    with path.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            original.update(block)
+            recorded.update(block)
+            read += len(block)
+    if original.hexdigest() != value:
+        raise ProjectError(f"content does not match {key}")
+    return f"sha256:{recorded.hexdigest()}", read
+
+
 def stamp(path: Path) -> tuple[int, int, int]:
     """What changes when a file is written or replaced: its inode, its
     size and its modification time."""

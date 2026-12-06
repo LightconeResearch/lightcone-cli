@@ -44,7 +44,7 @@ import os
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from uuid import uuid4
@@ -76,8 +76,6 @@ class Stage:
     branch: str
     #: A task may still be writing here, or it holds uncollected results.
     busy: bool = False
-    #: Files read in place, to verify again when a recipe opens them.
-    external: dict[Path, sources.LocalFile] = field(default_factory=dict)
 
     def __enter__(self) -> Stage:
         return self
@@ -154,7 +152,7 @@ def prepare(
     runtime: container.Runtime,
     environment: str,
     files: Iterable[plan.SourceFile],
-) -> tuple[container.Runtime, list[str]]:
+) -> tuple[container.Runtime, list[str], dict[plan.SourceFile, sources.LocalFile]]:
     """Give a run's checkout what its recipes read, and its environment.
 
     The one sequence for whoever owns a run, the driver and the rerun
@@ -168,25 +166,33 @@ def prepare(
         files: Each file a recipe of the run reads, at the commit that owns it.
 
     Returns:
-        The runtime in the checkout, with its complete environment, and
-        what to tell the researcher: each file that could not be fetched,
-        which the task that reads it then fails on, and what
-        :func:`environments.prepare` warns of.
+        The runtime in the checkout, with its complete environment; what
+        to tell the researcher: each file that could not be fetched, which
+        the task that reads it then fails on, and what
+        :func:`environments.prepare` warns of; and each registered file
+        read in place, which the recipe verifies again when it opens it.
     """
+    files = list(files)
     read: set[str] = set()
     trees: dict[str, set[str]] = {}
     for file in files:
         (read if file.commit is None else trees.setdefault(file.commit.id, set())).add(file.path)
-    warnings = fill(stage, sorted(read))
+    warnings, here = fill(stage, sorted(read))
+    at = {}
     for commit, paths in trees.items():
-        warnings += give(stage, commit, sorted(paths))
+        more, at[commit] = give(stage, commit, sorted(paths))
+        warnings += more
+    in_place = {
+        file: source for file in files
+        if (source := (at[file.commit.id] if file.commit else here).get(file.path))
+    }
     runtime, more = environments.prepare(
         stage.project, runtime.at(stage.root), environment, stage.root
     )
-    return runtime, warnings + more
+    return runtime, warnings + more, in_place
 
 
-def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
+def fill(stage: Stage, paths: Sequence[str]) -> tuple[list[str], dict[str, sources.LocalFile]]:
     """Expose selected content using pinned annex keys and read-only symlink targets.
 
     Args:
@@ -197,14 +203,15 @@ def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
             the result is ``missing`` from then on, and made again.
 
     Returns:
-        Fetch failures, for the driver to report while independent tasks run.
+        Fetch failures, for the driver to report while independent tasks
+        run, and each registered file read in place, by path.
     """
     annexed = (
         dataset.annexed(stage.project, stage.commit) if dataset.is_annexed(stage.project) else {}
     )
     wanted = set(paths)
     needed = {path: key for path, key in annexed.items() if path in wanted}
-    locations, warnings = _objects(stage, stage.root, needed)
+    locations, warnings, in_place = _objects(stage.project, needed, by_key=False)
     for path in annexed:
         (stage.root / path).unlink(missing_ok=True)
         if path in needed and needed[path] in locations:
@@ -234,10 +241,12 @@ def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
         )
         if marked.returncode != 0:
             raise ProjectError(f"cannot prepare the checkout's index: {marked.stderr.strip()}")
-    return warnings
+    return warnings, in_place
 
 
-def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
+def give(
+    stage: Stage, commit: str, paths: Sequence[str],
+) -> tuple[list[str], dict[str, sources.LocalFile]]:
     """Place the files a run reads at another commit where ASTRA names them.
 
     Under :data:`plan.COMMITS` in the checkout, and only those files: a file
@@ -251,7 +260,8 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
         paths: The files read there, from the top of its tree.
 
     Returns:
-        Fetch failures, for the driver to report while independent tasks run.
+        Fetch failures, for the driver to report while independent tasks
+        run, and each registered file read in place, by path.
 
     Raises:
         ProjectError: If git cannot write a file of it. ASTRA has read the
@@ -263,7 +273,8 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
         if dataset.is_annexed(stage.project) else {}
     )
     annexed = {path: key for path in paths if (key := named.get(f"{commit}:{path}"))}
-    locations, warnings = _objects(stage, tree, annexed)
+    # By key: a path at another commit may name another key in the working tree.
+    locations, warnings, in_place = _objects(stage.project, annexed, by_key=True)
     for path, key in annexed.items():
         if key in locations:
             (tree / path).parent.mkdir(parents=True, exist_ok=True)
@@ -278,14 +289,23 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
         )  # fmt: skip
         if written.returncode != 0:
             raise ProjectError(f"git could not give {commit}'s files: {written.stderr.strip()}")
-    return warnings
+    return warnings, in_place
 
 
 def _objects(
-    stage: Stage, tree: Path, wanted: Mapping[str, str],
-) -> tuple[dict[str, Path], list[str]]:
-    """Locate pins for this revision. Only an explicit fetch transfers registered inputs."""
-    root = stage.project
+    root: Path, wanted: Mapping[str, str], *, by_key: bool,
+) -> tuple[dict[str, Path], list[str], dict[str, sources.LocalFile]]:
+    """Locate pins for this revision. Only an explicit fetch transfers registered inputs.
+
+    Args:
+        root: The researcher's project.
+        wanted: Each file, by path → its key.
+        by_key: Fetch what is absent by key, not by its path in the working tree.
+
+    Returns:
+        Each key's file, a failure for each file not fetched, and each
+        registered file read in place, by path.
+    """
     keys = sorted(set(wanted.values()))
     warnings: list[str] = []
     local = sources.local_files(root, keys, warnings)
@@ -301,19 +321,17 @@ def _objects(
             locations[key] = source.here
         else:
             absent.append(key)
-    stage.external.update(
-        (tree / path, local[key]) for path, key in wanted.items() if local[key].external
-    )
-    if absent and tree == stage.root:
-        paths = [path for path, key in wanted.items() if key in absent]
+    in_place = {path: local[key] for path, key in wanted.items() if local[key].external}
+    if absent and not by_key:
+        missing = set(absent)
+        paths = [path for path, key in wanted.items() if key in missing]
         failed = dataset.get(root, paths)
         warnings += [f"{path}: could not be fetched — {why}" for path, why in failed.items()]
     elif absent:
-        # A historical path may name a different key in the working tree.
         for key, why in dataset.get(root, absent, by_key=True).items():
             warnings.append(f"could not fetch historical content {key}: {why}")
     locations.update(dataset.locations(root, absent))
-    return locations, warnings
+    return locations, warnings, in_place
 
 
 def folder(task: plan.Task) -> Path:

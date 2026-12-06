@@ -425,6 +425,13 @@ def clone_of(root: Path, into: Path) -> Path:
     return cloned
 
 
+def remote_origin(root: Path, clone: Path) -> None:
+    """Reach the fixture as a network remote so the test exercises a transfer."""
+    url = "https://example.test/analysis"
+    dataset._git(["config", f"url.{root}.insteadOf", url], cwd=clone)
+    dataset._git(["remote", "set-url", "origin", url], cwd=clone)
+
+
 #: Two results in one universe, with the second reading the first.
 CHAIN = """
 spec_version: "0.1.0"

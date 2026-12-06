@@ -464,7 +464,7 @@ def save(
     results = {_rel(directory, path): expected for path, expected in (named or {}).items()}
     to_git = [*(_rel(directory, path) for path in in_git), *(results if all_in_git else ())]
     if asked := [*to_annex, *to_git]:
-        from lightcone.engine.content import digest_file
+        from lightcone.engine.content import digest_file, key_fields, key_sha256
 
         looked = project._run(
             ["git", "annex", "lookupkey", "--batch"],
@@ -483,8 +483,9 @@ def save(
                   for path in to_git if key.get(path)]
         for path, expected in results.items():
             stored = key.get(path, "")
-            if sha := re.match(r"SHA256E?-s([0-9]+)--([0-9a-f]{64})(?:\.|$)", stored):
-                actual = (f"sha256:{sha[2]}", int(sha[1]))
+            given = key_sha256(stored), key_fields(stored)[1]
+            if given[0] is not None and given[1] is not None:
+                actual = (given[0], given[1])
             elif stored:
                 actual = digest_file(locations(directory, [stored])[stored])
             elif path not in to_git:
@@ -625,17 +626,20 @@ def enable_store(directory: Path) -> None:
     Args:
         directory: The repository root, where git-annex is set up.
     """
-    here = _configured(directory)
-    waiting = {
-        settings["uuid"] for name, settings in _declared(directory).items() if name not in here
-    }
-    if not waiting:
-        return
-    dead = {
-        uuid for uuid, fields in _annex_log(directory, "trust.log").items() if fields[:1] == ["X"]
-    }
-    if waiting - dead:
+    if _waiting(directory, _configured(directory), _declared(directory)):
         project._run(["git", "annex", "init", "--autoenable", "--force"], cwd=directory)
+
+
+def _waiting(
+    directory: Path, here: Mapping[str, object], declared: Mapping[str, dict[str, str]],
+) -> dict[str, str]:
+    """Each remote the project declares that this clone has yet to enable, by
+    name → its id; not one marked dead, which nothing enables (measured)."""
+    waiting = {name: settings["uuid"] for name, settings in declared.items() if name not in here}
+    if not waiting:
+        return {}
+    trust = _annex_log(directory, "trust.log")
+    return {name: uuid for name, uuid in waiting.items() if trust.get(uuid, [])[:1] != ["X"]}
 
 
 def holders(directory: Path, paths: Sequence[str]) -> dict[str, tuple[str, ...]]:
@@ -731,23 +735,44 @@ def get(directory: Path, paths: Sequence[str], *, by_key: bool = False) -> dict[
     if not failed or by_key:
         return failed
     named = holders(directory, list(failed))
-    here = _configured(directory)
-    declared = _declared(directory, automatic=False)
-    archives = {cfg["uuid"] for cfg in declared.values() if cfg.get("importtree") == "yes"}
+    # The names holders gave, back to the ids it named them from; "web" is none.
+    ids = {name: uuid for uuid, name in _remotes(directory).items()}
+    archives = {reader.uuid for reader in readers(directory) if reader.imported}
     pinned = keys(directory, [f":{p}" for p in failed])
+    unreachable: set[str] = set()
     for path, remotes in named.items():
         if not (key := pinned.get(f":{path}")):
             continue
         for remote in remotes:
-            uuid = here.get(remote, {}).get("annex-uuid") or declared.get(remote, {}).get("uuid")
             # A failed rsync fsck can erase the shared holder even on permission denial.
-            if not uuid or uuid in archives or remote == "web":
+            if not (uuid := ids.get(remote)) or uuid in archives or remote in unreachable:
                 continue
-            checked = _run([*reach, "annex", "checkpresentkey", key, remote], cwd=directory)
-            if checked.returncode == 1 and not checked.stderr.strip():
+            held, _ = present(directory, key, remote)
+            if held is False:
                 _git(["annex", "setpresentkey", key, uuid, "0"], cwd=directory)
+            elif held is None:
+                unreachable.add(remote)
     now = holders(directory, list(failed))
     return {path: NO_REMOTE if now.get(path) == () else why for path, why in failed.items()}
+
+
+def present(directory: Path, key: str, remote: str) -> tuple[bool | None, str]:
+    """Ask a remote whether it holds a key's bytes.
+
+    ``git annex checkpresentkey`` exits 1 and says nothing where the remote
+    answered that it does not; anything else it says is why it could not ask.
+
+    Returns:
+        True where it holds them; False where it said it does not; None
+        where it could not be asked. With it, why it is not True.
+    """
+    checked = _run([*reaching(directory), "annex", "checkpresentkey", key, remote], cwd=directory)
+    if checked.returncode == 0:
+        return True, ""
+    why = checked.stderr.strip()
+    if checked.returncode == 1 and not why:
+        return False, f"{remote} does not hold {key}"
+    return None, why or f"git-annex could not ask {remote} about {key}"
 
 
 # =============================================================================
@@ -845,13 +870,12 @@ def stores(directory: Path) -> list[Store]:
     here = _configured(directory)
     kinds: dict[str, Literal["github-lfs", "directory"] | None] = {}
     reached: dict[str, dict[str, tuple[str, bool]]] = {}
-    sources = {uuid for uuid, groups in _annex_log(directory, "group.log").items()
-               if "source" in groups}
+    read_only = {reader.uuid for reader in readers(directory)}
     # A store's own declaration before another address of it.
     for name, settings in sorted(
         _declared(directory).items(), key=lambda item: ("sameas-uuid" in item[1], item[0])
     ):
-        if name not in here or settings.get("importtree") == "yes" or settings["uuid"] in sources:
+        if name not in here or settings["uuid"] in read_only:
             continue
         kinds.setdefault(settings["uuid"], _KINDS.get(settings.get("type", "")))
         reached.setdefault(settings["uuid"], {})[name] = (
@@ -864,6 +888,74 @@ def stores(directory: Path) -> list[Store]:
     ]
 
 
+@dataclass(frozen=True)
+class Reader:
+    """A repository the project only reads inputs from, never sends to: a
+    folder git-annex imports a tree from (an archive), another address of
+    one, or a producer's annex, in git-annex's ``source`` group."""
+
+    name: str
+    #: git-annex's id for what it reaches; an archive's for another address of it.
+    uuid: str
+    #: git-annex's type for it: ``directory``, ``rsync`` or ``git`` where lc declared it.
+    type: str
+    #: Whether git-annex imports a tree from it.
+    imported: bool
+    #: Where the project declares it is: an rsync address or a repository's
+    #: location. Empty for a folder, whose path no clone shares.
+    address: str
+    #: Where this clone reaches it: the folder, the rsync address or the
+    #: URL. Empty where this clone has not enabled it.
+    active: str
+    #: Whether git-annex enables it by itself in a clone.
+    autoenable: bool
+    #: Whether this clone may use it as declared: it declared or confirmed it.
+    verified: bool
+
+    def settings(self) -> dict[str, str] | None:
+        """What lc declares for it, setting for setting, which is all lc
+        confirms; None for one lc does not declare."""
+        if self.imported and self.type == "directory":
+            return {"type": "directory", "encryption": "none", "importtree": "yes"}
+        if self.imported and self.type == "rsync":
+            return {"type": "rsync", "importtree": "yes", "rsyncurl": self.address,
+                    "encryption": "none", "autoenable": "true"}
+        if not self.imported and self.type == "git":
+            return {"type": "git", "location": self.address, "autoenable": "true"}
+        return None
+
+
+def readers(directory: Path) -> list[Reader]:
+    """Each repository the project declares to read inputs from, as this
+    clone has it: what git-annex imports a tree from, and what is in its
+    ``source`` group. None of them is a store.
+
+    Args:
+        directory: The repository root.
+    """
+    here = _configured(directory)
+    groups = _annex_log(directory, "group.log")
+    found = []
+    for name, settings in sorted(_declared(directory, automatic=False).items()):
+        imported = settings.get("importtree") == "yes"
+        if not imported and "source" not in groups.get(settings["uuid"], []):
+            continue
+        local = here.get(name, {})
+        kind = settings.get("type", "")
+        found.append(Reader(
+            name,
+            settings["uuid"],
+            kind,
+            imported,
+            settings.get("rsyncurl") or settings.get("location") or "",
+            local.get({"directory": "annex-directory", "rsync": "annex-rsyncurl"}.get(kind, "url"),
+                      ""),
+            settings.get("autoenable") == "true",
+            local.get("annex-verified") not in _UNCONFIRMED,
+        ))
+    return found
+
+
 def confirm_readers(directory: Path) -> None:
     """Let git publish the log of an inherited source while keeping that source read-only.
 
@@ -871,29 +963,18 @@ def confirm_readers(directory: Path) -> None:
     reads. Keep that hook and verify only the exact import or producer declaration.
     A changed address still needs the clone's explicit acceptance.
     """
-    here = _configured(directory)
-    readers = _annex_log(directory, "group.log")
-    for name, cfg in _declared(directory).items():
-        local = here.get(name, {})
-        if local.get("annex-verified") not in _UNCONFIRMED:
+    for reader in readers(directory):
+        expected = reader.settings()
+        if not reader.autoenable or reader.verified or expected is None:
             continue
-        if cfg.get("type") == "rsync" and cfg.get("importtree") == "yes":
-            address = cfg["rsyncurl"]
-            expected = {"type": "rsync", "importtree": "yes", "rsyncurl": address,
-                        "encryption": "none", "autoenable": "true"}
-            active = local.get("annex-rsyncurl")
-        elif cfg.get("type") == "git" and "source" in readers.get(cfg["uuid"], []):
-            address = cfg["location"]
-            expected = {"type": "git", "location": address, "autoenable": "true"}
-            active = local.get("url")
-        else:
-            continue
-        if not ssh_location(address):
-            raise project.ProjectError(f"{name} does not advertise an SSH read address")
-        if address != active:
-            raise project.ProjectError(f"the advertised read address for {name} has changed")
-        _git(["config", f"remote.{name}.annex-readonly", "true"], cwd=directory)
-        confirm(directory, name, expected)
+        if not ssh_location(reader.address):
+            raise project.ProjectError(f"{reader.name} does not advertise an SSH read address")
+        if reader.address != reader.active:
+            raise project.ProjectError(
+                f"the advertised read address for {reader.name} has changed"
+            )
+        _git(["config", f"remote.{reader.name}.annex-readonly", "true"], cwd=directory)
+        confirm(directory, reader.name, expected)
 
 
 def unsettled(directory: Path) -> dict[str, str]:
@@ -1237,13 +1318,8 @@ def _remotes(directory: Path) -> dict[str, str]:
             remotes.setdefault(uuid, name)
     # A pull may bring a remote this clone has yet to enable. Reading status
     # must not contact it just to learn its name.
-    waiting = declared.keys() - here.keys()
-    if waiting:
-        trust = _annex_log(directory, "trust.log")
-        for name in sorted(waiting):
-            uuid = declared[name]["uuid"]
-            if trust.get(uuid, [])[:1] != ["X"]:
-                remotes.setdefault(uuid, name)
+    for name, uuid in sorted(_waiting(directory, here, declared).items()):
+        remotes.setdefault(uuid, name)
     return remotes
 
 
@@ -1307,11 +1383,6 @@ def _annex_log(directory: Path, log: str) -> dict[str, list[str]]:
             if uuid and (uuid not in newest or when >= newest[uuid][0]):
                 newest[uuid] = (when, [field for field in fields if field not in stamps])
     return {uuid: fields for uuid, (_, fields) in newest.items()}
-
-
-#: How many paths lc puts on one command line, far under what any system
-#: takes. Whatever git or git-annex reads from standard input goes there.
-_MANY = 1000
 
 
 # =============================================================================

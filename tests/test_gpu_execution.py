@@ -36,6 +36,7 @@ def project(analysis: Callable[..., Path]) -> tuple[Path, plan.Task, worker.RunC
         environment=identity.environment(root),
         commit=dataset.head(root),
         runtime=container.runtime_for_run(root, build=False),
+        external={},
     )
     return root, task, context
 

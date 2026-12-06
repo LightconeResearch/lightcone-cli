@@ -366,7 +366,7 @@ def materialize(
         with staging.take(root, commit) as stage:
             prepared = replace(graph, tasks={key: task.at(stage.root)
                                              for key, task in graph.tasks.items()})
-            runtime, warnings = staging.prepare(stage, runtime, environment, files)
+            runtime, warnings, external = staging.prepare(stage, runtime, environment, files)
             report.warnings.extend(warnings)
             unreadable = _not_as_recorded(stage.root, prepared, wanted)
             # A declared input more than one task reads is hashed here, once:
@@ -374,16 +374,18 @@ def materialize(
             # record, and a multiverse reads one catalog in every universe.
             # One that cannot be read is left for the task that reads it to
             # report.
+            # A registered file read in place is verified by each task that reads it.
             readers = Counter(
                 path
                 for task in (prepared.tasks[each.id] for each in running)
                 for path in {
-                    path for entry, path in task.inputs.items() if entry not in task.produced_by
+                    task.inputs[source.entry] for source, file in task.sources
+                    if source.input is not None and file not in external
                 }
             )
             hashed: dict[Path, tuple[tuple[int, int, int], content.Digest]] = {}
             for path, count in sorted(readers.items()):
-                if count < 2 or path in stage.external:
+                if count < 2:
                     continue
                 with suppress(OSError, ProjectError):
                     content.require_fetched(path)
@@ -395,7 +397,7 @@ def materialize(
                 commit=commit,
                 runtime=runtime,
                 hashed=hashed,
-                external=stage.external,
+                external=external,
             )
             pending: dict[ResultId, Any] = {}
             handles = []
@@ -454,7 +456,6 @@ def materialize(
             # Dask's delivery order need not be dependency order: collection
             # follows ASTRA's, one result at a time, so another run's can land
             # between two of this one's.
-            external = {path.relative_to(stage.root) for path in stage.external}
             for key, original in graph.tasks.items():
                 if (outcome := outcomes.get(key)) is None:
                     continue
@@ -532,7 +533,7 @@ def _consume(
     dsid: str,
     runtime: container.Runtime,
     report: MaterializeReport,
-    external: Collection[Path],
+    external: Collection[plan.SourceFile],
 ) -> None:
     """Report one finished task and commit a collected success."""
     name = task.id
@@ -932,7 +933,7 @@ def _require_storable(root: Path, graph: Graph) -> None:
 
 def run_record(
     root: Path, task: Task, dsid: str, runtime: container.Runtime, *,
-    external: Collection[Path] = (),
+    external: Collection[plan.SourceFile],
 ) -> str:
     """Build the commit message for one result a run made.
 
@@ -979,7 +980,7 @@ def run_record(
         # One at another commit is the worker's to give, as a run gives it.
         "inputs": sorted(
             file.path for _, file in task.sources
-            if file.commit is None and Path(file.path) not in external
+            if file.commit is None and file not in external
         ),
         "outputs": [
             plan.declared_path(root, path) for path in (task.path, task.record_path)

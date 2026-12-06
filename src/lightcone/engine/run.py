@@ -265,7 +265,7 @@ def view(
                 if name.startswith("results/"):
                     given.add(os.lstat(place).st_ino)
         os.makedirs(os.path.join(shown.root, "results"), exist_ok=True)
-        shown.read += [
+        shown.read = [
             Path(os.path.commonpath(group))
             for within in (os.path.join(each, "") for each in places)
             if (group := [path for path in linked if path.startswith(within)])

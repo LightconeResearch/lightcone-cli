@@ -6,9 +6,8 @@ in place. Git-annex retrieves the remaining content by project path or historica
 
 from __future__ import annotations
 
-import shlex
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -108,13 +107,6 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
             continue
         if found.verdict.state in ("stale", "missing"):
             report.left[name] = found.verdict.state
-            if targets and found.verdict.state == "stale" and found.status.record and held and (
-                held.state == "absent" and held.kept_by == "git-annex"
-            ):
-                command = shlex.join(["git", "annex", "get", "--", found.task.place.file_path])
-                report.warnings.append(
-                    f"{name}: {found.verdict.why}. To retrieve the committed file, run `{command}`."
-                )
         elif held is None or held.state == "present":
             present_results.append(name)
         elif held.kept_by != "git-annex":
@@ -150,7 +142,7 @@ def _retrieve(
             continue
         if source and source.external:
             try:
-                source.resolve(only=root / file.path)
+                replace(source, candidates=(root / file.path,)).resolve()
             except ProjectError:
                 wanted[file] = names
                 continue
@@ -179,7 +171,7 @@ def _retrieve(
         if not why and source and source.here is not None:
             # get can succeed immediately on an existing object that failed local verification.
             try:
-                source.resolve(only=source.here, verify_object=True)
+                replace(source, candidates=(source.here,)).resolve(verify_object=True)
             except ProjectError as error:
                 why = str(error)
         for name in names:

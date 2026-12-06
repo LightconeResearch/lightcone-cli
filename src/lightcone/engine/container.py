@@ -719,6 +719,23 @@ def _build(root: Path, runtime: str, tag: str, archive: Path) -> None:
     )
 
 
+def archives(root: Path) -> list[str]:
+    """Each image archive the dataset's ``.datalad/config`` names, from the
+    project root, where :func:`_build` puts one (:func:`image.archive_path`).
+    """
+    listed = dataset._ask(
+        ["config", "-z", "-f", ".datalad/config", "--get-regexp",
+         r"^datalad\.containers\.lc-env-[0-9a-f]{16}\.image$"],
+        cwd=root,
+    ) or ""
+    found = []
+    for entry in filter(None, listed.split("\0")):
+        setting, _, path = entry.partition("\n")
+        if Path(path) == image.archive_path(Path(), setting.split(".")[2]):
+            found.append(path)
+    return found
+
+
 def _build_failure(tag: str, stderr: str) -> str:
     """Turn a build log into the refusal it means. Never the raw log."""
     for line in stderr.splitlines():

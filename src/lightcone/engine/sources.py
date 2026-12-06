@@ -20,67 +20,22 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from lightcone.engine import content, dataset
+from lightcone.engine import content, dataset, plan
 from lightcone.engine.project import ProjectError
 
-_SHA256 = re.compile(r"SHA256E?(?:-s(\d+))?--([a-f0-9]{64})(?:\..*)?")
 
-
-def sha256(key: str) -> tuple[str, int | None]:
-    """Read the SHA-256 and optional byte count from a SHA256 or SHA256E key."""
-    match = _SHA256.fullmatch(key)
-    if not match:
-        raise ProjectError(f"{key} does not give a SHA-256 digest")
-    return "sha256:" + match[2], int(match[1]) if match[1] is not None else None
-
-
-def byte_size(key: str) -> int | None:
-    """Return the size encoded in an annex key of any backend, when given."""
-    match = re.search(r"-s(\d+)(?:-|$)", key.partition("--")[0])
-    return int(match[1]) if match else None
-
-
-def verify(key: str, digest: content.Digest) -> None:
-    """Require the digest of the bytes about to be consumed to match their pin."""
-    expected, size = sha256(key)
-    if digest[0] != expected or size is not None and digest[1] != size:
-        raise ProjectError(f"content does not match {key}")
-
-
-def read_pin(path: Path, key: str) -> tuple[tuple[int, int, int], content.Digest]:
+def read_pin(path: Path, key: str) -> content.Digest:
     """Verify the key against the readable file and return the SHA-256 ASTRA records."""
     try:
         version = content.stamp(path)
         if not path.is_file():
             raise ProjectError(f"{path} is not a regular file")
-        backend, _, value = key.partition("--")
-        algorithm, _, size = backend.partition("-s")
-        algorithm = algorithm.removesuffix("E").lower()
-        if size and (not size.isdigit() or version[1] != int(size)):
-            raise ProjectError(f"{path} has a different size")
-        if algorithm == "sha256":
-            digest = content.digest_file(path)
-            verify(key, digest)
-        else:
-            # A producer may use another hash backend, such as DataLad's MD5E.
-            # Check its exact key and compute the record's SHA-256 in the same pass.
-            try:
-                original = hashlib.new(algorithm)
-            except ValueError as error:
-                raise ProjectError(f"{key} does not give a verifiable content digest") from error
-            recorded = hashlib.sha256()
-            with path.open("rb") as stream:
-                while block := stream.read(1024 * 1024):
-                    original.update(block)
-                    recorded.update(block)
-            if original.hexdigest() != value.partition(".")[0]:
-                raise ProjectError(f"content does not match {key}")
-            digest = ("sha256:" + recorded.hexdigest(), version[1])
+        digest = content.digest_key(path, key)
         if content.stamp(path) != version:
             raise ProjectError(f"{path} changed during verification")
     except (OSError, ProjectError) as error:
         raise ProjectError(f"cannot supply {key} ({error}). Run `lc fetch`.") from error
-    return version, digest
+    return digest
 
 
 Version = tuple[int, int, int, int, int]
@@ -125,12 +80,7 @@ class Route:
         """Ask git-annex whether this remote can supply the key."""
         if not self.effective:
             return f"this clone has not verified the advertised address for {self.remote}"
-        checked = dataset._run(
-            [*dataset.reaching(root), "annex", "checkpresentkey", key, self.remote], cwd=root,
-        )
-        if checked.returncode == 0:
-            return ""
-        return checked.stderr.strip() or f"git-annex could not confirm presence on {self.remote}"
+        return dataset.present(root, key, self.remote)[1]
 
 
 @dataclass(frozen=True)
@@ -163,6 +113,42 @@ def _import_names(root: Path, uuid: str) -> dict[str, list[str]]:
     return names
 
 
+@dataclass(frozen=True)
+class Archive:
+    """A folder git-annex imports registered files from, as this clone reaches it."""
+
+    name: str
+    uuid: str
+    #: Where this clone has it mounted, or None.
+    mounted: Path | None
+    #: Its shared SSH read address, from another address of it, or empty.
+    address: str
+
+    @property
+    def shared(self) -> Path | None:
+        """The folder its shared address names, which hosts that share a
+        filesystem with the archive's host see at the same path."""
+        return Path(self.address.partition(":")[2]) if self.address else None
+
+    @property
+    def folder(self) -> Path | None:
+        """Where its files can be read on this machine, if anywhere."""
+        if self.mounted is None and self.shared is not None and self.shared.is_dir():
+            return self.shared
+        return self.mounted if self.mounted is None or self.mounted.is_absolute() else None
+
+
+def archives(readers: Iterable[dataset.Reader]) -> list[Archive]:
+    """The archives among the project's read sources, each with its shared address."""
+    readers = list(readers)
+    aliases = {r.uuid: r.address for r in readers
+               if r.imported and r.type == "rsync" and r.address}
+    return [
+        Archive(r.name, r.uuid, Path(r.active) if r.active else None, aliases.get(r.uuid, ""))
+        for r in readers if r.imported and r.type == "directory"
+    ]
+
+
 def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
     """Read source metadata, local directories and advertised routes without contacting them."""
     wanted = list(dict.fromkeys(keys))
@@ -170,16 +156,10 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
         return {}
     declared = dataset._declared(root, automatic=False)
     here = dataset._configured(root)
-    directories = {name: cfg["uuid"] for name, cfg in declared.items()
-                   if cfg.get("type") == "directory" and cfg.get("importtree") == "yes"}
+    archived = archives(dataset.readers(root))
+    directories = {archive.name: archive.uuid for archive in archived}
+    mounted = {archive.name: folder for archive in archived if (folder := archive.folder)}
     native: dict[str, dict[str, list[str]]] = {}
-    ssh_dirs = {
-        alias["uuid"]: alias["rsyncurl"].partition(":")[2]
-        for alias in declared.values()
-        if alias.get("type") == "rsync"
-        and alias.get("importtree") == "yes"
-        and alias.get("rsyncurl")
-    }
     holders = dataset.whereis(root, wanted)
     metadata = dataset._git(
         ["annex", "metadata", "--batch", "--json"],
@@ -215,11 +195,8 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
                 names = native[uuid].get(key, [])
                 origins.extend([f"{remote}:{p}" for p in names] or [remote])
                 imports[remote] = set(names)
-            directory = here.get(remote, {}).get("annex-directory")
-            if not directory and (shared := ssh_dirs.get(uuid)) and os.path.isdir(shared):
-                directory = shared
-            if directory and Path(directory).is_absolute():
-                mounts.extend(Path(directory) / p for p in sorted(imports.get(remote, ())))
+            if remote in mounted:
+                mounts.extend(mounted[remote] / p for p in sorted(imports.get(remote, ())))
         for remote, settings in declared.items():
             uuid = settings["uuid"]
             if uuid not in ids or settings.get("autoenable") != "true":
@@ -258,31 +235,31 @@ class LocalFile:
             cached = marker.read_text(encoding="ascii")
         except (OSError, UnicodeError):
             cached = ""
+        stamp = version[1], version[2], version[3]
         if re.fullmatch(r"sha256:[0-9a-f]{64}", cached):
             # Only a complete digest can be reused, including when readers share the cache.
-            _, inode, size, mtime, _ = version
-            if not self.key.startswith(("SHA256-", "SHA256E-")) or cached == sha256(self.key)[0]:
-                return (inode, size, mtime), (cached, size)
-        stamp, digest = read_pin(path, self.key)
+            if (sha := content.key_sha256(self.key)) is None or cached == sha:
+                return stamp, (cached, version[2])
+        digest = read_pin(path, self.key)
         if file_version(path) != version:
             raise ProjectError(f"{path} changed while verifying {self.key}")
         remember(marker, digest[0])
         return stamp, digest
 
-    def resolve(self, *, only: Path | None = None, verify_object: bool = False) -> Path:
+    def resolve(self, *, verify_object: bool = False) -> Path:
         """Return a readable local path for the key, trying each candidate in order.
 
-        An explicit path checks the bytes already at a working filename. A receipt
-        avoids hashing the same file again while its filesystem identity is unchanged.
-        An explicit fetch also checks SHA-256 objects held by ordinary annex repositories.
+        A receipt avoids hashing the same file again while its filesystem identity
+        is unchanged. An explicit fetch also checks SHA-256 objects held by ordinary
+        annex repositories. To check the bytes at one filename, narrow the candidates.
         """
         problem = f"no readable local copy of {self.key}. Run `lc fetch`."
-        for path in (self.candidates if only is None else (only,)):
+        for path in self.candidates:
             try:
                 path = Path(os.path.realpath(path, strict=True))
                 if not path.is_file() or not os.access(path, os.R_OK):
                     continue
-                if self.external or verify_object and self.key.startswith(("SHA256-", "SHA256E-")):
+                if self.external or verify_object and content.key_sha256(self.key):
                     self.read(path)
                 return path
             except FileNotFoundError:
@@ -380,8 +357,6 @@ def working_tree(
 
 def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
     """Describe the indexed files, source addresses and local readability without hashing."""
-    from lightcone.engine import plan
-
     analysis = plan.resolved(root)
     ids: dict[str, list[str]] = {}
     historical: set[str] = set()
@@ -458,7 +433,7 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
                         state = "unknown"
                         continue
                     size = info.st_size
-                    expected = byte_size(key)
+                    expected = content.key_fields(key)[1]
                     if expected is None or size == expected:
                         state, verification = "mounted file readable", "verification pending"
                         break
