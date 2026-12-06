@@ -575,9 +575,12 @@ def test_a_changed_mount_requires_an_explicit_fetch_from_a_working_alternate(
         release = publish.publish(root, check=True)
     assert release.ok and release.inputs[_PATH].reachable == {"survey-ssh": (address,)}
     assert url in str(release.warnings)
-    queries = [call.args[0][-2:] for call in commands.call_args_list
-               if "checkpresentkey" in call.args[0]]
-    assert sorted(queries) == sorted([[key, "survey-ssh"], [key, "web"]])
+    # Each remote is asked once; only the one that does not answer for the
+    # key is asked again on its own, for the reason.
+    queries = [call.args[0][call.args[0].index("checkpresentkey") + 1:]
+               for call in commands.call_args_list if "checkpresentkey" in call.args[0]]
+    assert sorted(queries) == sorted([["--batch", "survey-ssh"], ["--batch", "web"],
+                                      [key, "web"]])
     assert fetch(root, ["raw"]).fetched == ["raw"]
     assert dataset.locations(root, [key])[key].read_bytes() == b"exposure\n"
     assert materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID).ok
@@ -811,3 +814,36 @@ def test_a_fresh_clone_can_extend_an_archive_and_distinguish_two_raw_directories
     register(clone, str(other), "data/second/one.fits")
     for name, file in (("first", first), ("second", other)):
         assert sources.file_status(clone, (f"data/{name}/one.fits",))[0]["mounts"] == [str(file)]
+
+
+def test_a_verified_repeat_registration_does_not_walk_the_archive_again(
+    analysis: Callable[..., Path], exposure: Path,
+) -> None:
+    """An import lists the whole archive folder; the file was verified, and
+    the import tree names it by its pin already."""
+    root = analysis(_SPEC)
+    register(root, str(exposure), _PATH)
+    with patch.object(dataset, "_run", wraps=dataset._run) as commands:
+        register(root, str(exposure), _PATH)
+    assert not [call for call in commands.call_args_list if "import" in call.args[0]]
+    # Changed, it is refused before anything is imported.
+    exposure.unlink()
+    exposure.write_bytes(b"exposurf\n")
+    with patch.object(dataset, "_run", wraps=dataset._run) as commands:
+        with pytest.raises(ProjectError):
+            register(root, str(exposure), _PATH)
+    assert [call for call in commands.call_args_list if "import" in call.args[0]] == []
+
+
+def test_a_release_reads_the_commit_a_run_started_from_without_a_checkout_of_it(
+    analysis: Callable[..., Path], exposure: Path, inline: None,
+) -> None:
+    """That commit differs from the release by the results and records the
+    run made, so it reads as the release does."""
+    root = analysis(_SPEC)
+    register(root, str(exposure), _PATH)
+    dataset.save(root, [root], "pin exposure")
+    assert materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID).ok
+    with patch.object(staging, "take", wraps=staging.take) as taken:
+        release = publish.publish(root, check=True)
+    assert taken.call_count == 1 and _PATH in release.inputs

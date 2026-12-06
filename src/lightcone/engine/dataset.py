@@ -740,6 +740,7 @@ def get(directory: Path, paths: Sequence[str], *, by_key: bool = False) -> dict[
     archives = {reader.uuid for reader in readers(directory) if reader.imported}
     pinned = keys(directory, [f":{p}" for p in failed])
     unreachable: set[str] = set()
+    lost = []
     for path, remotes in named.items():
         if not (key := pinned.get(f":{path}")):
             continue
@@ -749,11 +750,28 @@ def get(directory: Path, paths: Sequence[str], *, by_key: bool = False) -> dict[
                 continue
             held, _ = present(directory, key, remote)
             if held is False:
-                _git(["annex", "setpresentkey", key, uuid, "0"], cwd=directory)
+                lost.append(f"{key} {uuid} 0\n")
             elif held is None:
                 unreachable.add(remote)
+    if lost:
+        _git(["annex", "setpresentkey", "--batch"], cwd=directory, stdin="".join(lost))
     now = holders(directory, list(failed))
     return {path: NO_REMOTE if now.get(path) == () else why for path, why in failed.items()}
+
+
+def held_by(directory: Path, remote: str, wanted: Sequence[str]) -> set[str]:
+    """Ask a remote, once, which of these keys it holds.
+
+    ``checkpresentkey --batch`` answers one ``1`` or ``0`` per key, and
+    ``0`` for every key of a remote it cannot reach (measured): only a
+    ``1`` says anything, and :func:`present` says why for the others.
+    """
+    if not wanted:
+        return set()
+    asked = _run([*reaching(directory), "annex", "checkpresentkey", "--batch", remote],
+                 cwd=directory, stdin="".join(f"{key}\n" for key in wanted))
+    return {key for key, answer in zip(wanted, asked.stdout.splitlines(), strict=False)
+            if answer.strip() == "1"}
 
 
 def present(directory: Path, key: str, remote: str) -> tuple[bool | None, str]:

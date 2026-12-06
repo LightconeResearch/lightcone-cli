@@ -436,7 +436,10 @@ def materialize(
                     task,
                     found.status,
                     found.remotes,
-                    context,
+                    # Only what this task reads travels with it to its worker.
+                    replace(context, external={
+                        file: external[file] for _, file in task.sources if file in external
+                    }),
                     found.refresh,
                     *[pending[dep] for dep in task.depends_on],
                     key=task.id,

@@ -154,14 +154,26 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
     if pattern not in wanted.split(" or "):
         dataset._git(["annex", "wanted", remote, " or ".join(filter(None, (wanted, pattern)))],
                      cwd=root)
-    backend = "SHA256" if old.startswith("SHA256-") else "SHA256E"
-    dataset._git(
-        ["-c", "annex.largefiles=anything", "-c", "annex.dotfiles=true",
-         "annex", "import", "imports", "--from", remote, "--no-content", f"--backend={backend}"],
-        cwd=root,
-    )
     ref = f"refs/remotes/{remote}/imports:{relative}"
-    key = dataset.keys(root, [ref]).get(ref, "")
+    # An import walks the whole archive folder (measured: 0.9 s for 40,000
+    # files). A repeat of a registration whose file this clone verified,
+    # and which the import tree already names by its pin, needs none.
+    key = (
+        dataset.keys(root, [ref]).get(ref, "")
+        if old and sources.receipt(cache, old, stamp).is_file()
+        and dataset._git_ok(["rev-parse", "--verify", "-q", f"refs/remotes/{remote}/imports"],
+                            cwd=root)
+        else ""
+    )
+    if key != old or not key:
+        backend = "SHA256" if old.startswith("SHA256-") else "SHA256E"
+        dataset._git(
+            ["-c", "annex.largefiles=anything", "-c", "annex.dotfiles=true",
+             "annex", "import", "imports", "--from", remote, "--no-content",
+             f"--backend={backend}"],
+            cwd=root,
+        )
+        key = dataset.keys(root, [ref]).get(ref, "")
     if not key:
         raise ProjectError(f"git-annex could not import {relative} from {remote}")
     alternates: tuple[sources.Route, ...] = ()

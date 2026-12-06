@@ -873,6 +873,21 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
     # Even an unchanged input can have moved from an archive into Git. The
     # recorded revision tells us where to look for what the saved result read.
     visited: dict[tuple[str, str], set[str]] = {}
+    carried: dict[str, bool] = {}
+
+    def carries(commit: str) -> bool:
+        if commit not in carried:
+            carried[commit] = dataset._git_ok(
+                ["merge-base", "--is-ancestor", commit, report.commit], cwd=root
+            )
+        return carried[commit]
+
+    # A run's commit differs from the next one's by the results it made and
+    # their records: an analysis read there reads as the release's, with no
+    # checkout of its own. Any other change is read in a checkout, once.
+    made = {each for r in analysis.results if not r.commit
+            for place in r.places for each in (place.file_path, place.record_path)}
+    read_at: dict[str, tuple[api.ResolvedAnalysis, api.StatusReport] | None] = {}
     while original:
         commit, requests = original.popitem()
         paths = {}
@@ -883,22 +898,31 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                 seen.update(new)
         if not paths:
             continue
-        if not dataset._git_ok(["merge-base", "--is-ancestor", commit, report.commit], cwd=root):
+        if not carries(commit):
             report.failed[commit] = "the release branch does not carry the producing revision"
             continue
-        with staging.take(root, commit) as snapshot:
-            try:
-                earlier, earlier_status = plan.checked(snapshot.root)
-            except ProjectError as error:
-                report.failed[commit] = f"cannot verify the producing analysis: {error}"
-                continue
+        if commit not in read_at:
+            changed = dataset._git(["diff", "--name-only", "-z", "--no-renames", commit,
+                                    report.commit], cwd=root)
+            if set(filter(None, changed.split("\0"))) <= made:
+                read_at[commit] = analysis, checked
+            else:
+                with staging.take(root, commit) as snapshot:
+                    try:
+                        read_at[commit] = plan.checked(snapshot.root)
+                    except ProjectError as error:
+                        report.failed[commit] = f"cannot verify the producing analysis: {error}"
+                        read_at[commit] = None
+        if (pair := read_at[commit]) is None:
+            continue
+        earlier, earlier_status = pair
         by_path = {r.places[0].file_path: r.id for r in earlier.results if not r.commit}
         for path in paths.keys() - by_path.keys():
             report.failed[path] = "the producing revision has no such result. Run `lc materialize`."
         walk(earlier, earlier_status, {by_path[p]: outputs for p, outputs in paths.items()
                                        if p in by_path}, commit)
     for commit in sorted(set(historical.values())):
-        if not dataset._git_ok(["merge-base", "--is-ancestor", commit, report.commit], cwd=root):
+        if not carries(commit):
             report.failed[commit] = "the release branch does not carry this input revision"
     if unmade := sum(checked.statuses[r.id].state in ("stale", "missing")
                      for r in analysis.results if not r.commit):
@@ -912,6 +936,13 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
         if path in required and keys.get(path) == keys[name]:
             required[path].update(required.pop(name))
     kinds = {}
+    # A key that gives no sized SHA-256 is checked against the bytes, found
+    # in one question and hashed once while the object stays the same file.
+    unsized = sorted({keys[path] for path in products.keys() & keys.keys()
+                      if not (content.key_sha256(keys[path])
+                              and content.key_fields(keys[path])[1] is not None)})
+    held = dataset.locations(root, unsized)
+    cache = sources.verification_dir(root) if held else Path()
     for path in sorted(products.keys() & keys.keys()):
         record = products[path].record
         if record is None:
@@ -922,10 +953,10 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
             if content.key_sha256(key) and content.key_fields(key)[1] is not None:
                 content.verify_key(key, (record.content_hash, record.size))
             else:
-                obj = dataset.locations(root, [key]).get(key)
-                if obj is None:
+                if (obj := held.get(key)) is None:
                     raise ProjectError(f"fetch {key} to verify its recorded SHA-256")
-                if sources.read_pin(obj, key) != (record.content_hash, record.size):
+                found = sources.LocalFile(key, obj, (obj,), True, cache)
+                if found.read(obj)[1] != (record.content_hash, record.size):
                     raise ProjectError("the bytes differ")
         except ProjectError as error:
             report.failed[path] = f"the annex key does not match the ASTRA result record: {error}"
@@ -940,8 +971,9 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
         for path, kind in zip(blobs, objects.splitlines(), strict=True):
             if kind != "blob":
                 report.failed[path] = f"{', '.join(required[path])} needs a file absent from Git"
+    order = {output: at for at, output in enumerate(outputs.values())}
     report.inputs = {
-        path: InputCheck(keys[path], [p for p in outputs.values() if p in needed])
+        path: InputCheck(keys[path], sorted(needed & order.keys(), key=order.__getitem__))
         for path, needed in required.items() if path in keys
     }
     return {path: keys[path] for path in kinds}, kinds
@@ -952,6 +984,16 @@ def _check_inputs(
 ) -> None:
     """Ask git-annex about each read remote, including ones a concurrent push brings."""
     external = sources.pins(root, (item.key for item in report.inputs.values()))
+    # One question per remote; only a key it does not answer for is asked
+    # again on its own, for the reason.
+    pending: dict[sources.Route, list[str]] = {}
+    for check in report.inputs.values():
+        for route in external[check.key].routes:
+            if route.effective and (check.key, route) not in checked_routes:
+                pending.setdefault(route, []).append(check.key)
+    for route, keys in pending.items():
+        for key in dataset.held_by(root, route.remote, list(dict.fromkeys(keys))):
+            checked_routes[key, route] = ""
     for path, check in report.inputs.items():
         pin = external[check.key]
         check.reachable.clear()
