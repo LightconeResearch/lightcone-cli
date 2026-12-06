@@ -5,8 +5,8 @@ history, git-annex carries the bytes — reached through ordinary ``git``
 and ``git annex`` commands. ``.gitattributes`` routes content: the default
 is ``annex.largefiles=nothing``, and results and declared inputs opt out
 of it, so records and analysis code stay in git while results and data
-go to the annex. A result people read, a figure, metric, table or report,
-is the exception: lc commits it to git itself, whatever those lines say.
+go to the annex. A result people read is the exception: a run commits it
+to git itself, whatever those lines say.
 
 Every command goes through :func:`~lightcone.engine.project._run`, the
 same seam convergence uses, so there is one place to monkeypatch and every
@@ -366,14 +366,15 @@ def save(
     asked of git-annex's own lookup in the index.
 
     With *all_in_git*, every path goes to git itself, whatever its size and
-    whatever ``.gitattributes`` says of it: git-annex takes
-    ``annex.largefiles`` from git's configuration before any attribute
-    (*measured*), so it is set for this add alone, and a file committed to
-    the annex before moves to git, with the same bytes or others
-    (*measured*). What git holds is a blob, which git converts on the way
-    in where it is told to: ``core.autocrlf`` is turned off for this add,
-    and a file *named* that a ``text`` or ``eol`` attribute still converts
-    is refused, since git would hold other bytes than its record names.
+    whatever ``.gitattributes`` says of it: git-annex's filter is off for
+    this add alone, and a file committed to the annex before moves to git,
+    with the same bytes or others (*measured*). Telling the filter that
+    nothing is large gives the same commit, and takes every byte through
+    git-annex twice (*measured*). What git holds is a blob, which git
+    converts on the way in where it is told to: ``core.autocrlf`` is
+    turned off for this add, and a file *named* that a ``text`` or ``eol``
+    attribute still converts is refused, since git would hold other bytes
+    than its record names.
 
     ``annex.thin`` is set for this add alone, so a result is hard-linked to
     its annex object rather than copied — one copy on disk instead of two.
@@ -445,7 +446,10 @@ def save(
     relative = [_rel(directory, p) for p in paths]
     annex = ["-c", "annex.thin=true", "-c", "annex.dotfiles=true"]
     if all_in_git:
-        annex += ["-c", "annex.largefiles=nothing", "-c", "core.autocrlf=false"]
+        annex = [
+            "-c", "filter.annex.clean=", "-c", "filter.annex.process=",
+            "-c", "filter.annex.required=false", "-c", "core.autocrlf=false",
+        ]  # fmt: skip
     _git([*annex, "add", "-A", "--", *relative], cwd=directory)
     # Scoped like the commit: foreign staged content must neither count
     # as "something to commit" here nor be committed below.
@@ -474,26 +478,21 @@ def save(
                   for path in to_git if key.get(path)]
         for path, expected in results.items():
             stored = key.get(path, "")
-            if not stored and not all_in_git:
-                continue  # already named by the storage routing check
-            if not stored:
-                # git holds the blob its index names, which is the file's own
-                # bytes only where hashing the file as it is gives that blob.
-                staged = _ask(["rev-parse", f":0:{path}"], cwd=directory)
-                if staged is None or staged != _ask(
-                    ["hash-object", "--no-filters", "--", path], cwd=directory
-                ):
-                    wrong.append(
-                        f"{path} is not, in git's index, the file as it is: git converts what "
-                        "it holds where a `text` or `eol` attribute says to, so it would hold "
-                        "other bytes than its record names"
-                    )
-                    continue
-                actual = digest_file(directory / path)
-            elif sha := re.match(r"SHA256E?-s([0-9]+)--([0-9a-f]{64})(?:\.|$)", stored):
+            if sha := re.match(r"SHA256E?-s([0-9]+)--([0-9a-f]{64})(?:\.|$)", stored):
                 actual = (f"sha256:{sha[2]}", int(sha[1]))
-            else:
+            elif stored:
                 actual = digest_file(locations(directory, [stored])[stored])
+            elif path not in to_git:
+                continue  # already named by the storage routing check
+            elif not_in_git(directory, [path]):
+                wrong.append(
+                    f"{path} is not, in git's index, the file as it is: git converts what "
+                    "it holds where a `text` or `eol` attribute says to, so it would hold "
+                    "other bytes than its record names"
+                )
+                continue
+            else:
+                actual = digest_file(directory / path)
             if actual != expected:
                 wrong.append(f"{path} was staged with bytes its record does not name")
         if wrong:

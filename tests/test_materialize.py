@@ -1207,7 +1207,7 @@ def test_a_result_people_read_is_committed_to_git_and_data_to_the_annex(
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert sorted(report.made) == ["fit", "plot", "summary"], (report.failed, report.warnings)
-    assert dataset._git(["cat-file", "-p", "HEAD~1:results/plot.txt"], cwd=root) == "fit\n"
+    assert dataset._git(["cat-file", "-p", "HEAD:results/plot.txt"], cwd=root) == "fit\n"
     for data in ("fit", "summary"):
         held = dataset._git(["cat-file", "-p", f"HEAD:results/{data}.txt"], cwd=root)
         assert held.startswith("/annex/objects/")

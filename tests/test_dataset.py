@@ -136,7 +136,7 @@ def test_a_result_committed_to_the_annex_before_moves_to_git(repo: Path, again: 
     with the same bytes or others, one goes to git (*measured*)."""
     result, record = _read(repo, "plot.svg", b"the first bytes")
     dataset.save(repo, [result, record], "as before", annexed=[result], in_git=[record])
-    assert _blob(repo, "results/plot.svg").startswith(b"/annex/objects/")
+    assert _annexed(repo, result)
 
     result, record = _read(repo, "plot.svg", again)
     record.write_text('{"made": "again"}\n')
@@ -202,9 +202,9 @@ def test_a_readme_stays_in_git_in_data_and_results(repo: Path) -> None:
 
     dataset.save(repo, [*readmes, catalog], "documents")
 
-    assert _blob(repo, "data/README.md") == _blob(repo, "results/README.md")
-    assert _blob(repo, "data/README.md") == b"# where things are\n"
-    assert _blob(repo, "data/catalog.csv").startswith(b"/annex/objects/")
+    for name in ("data/README.md", "results/README.md"):
+        assert _blob(repo, name) == b"# where things are\n"
+    assert _annexed(repo, catalog)
 
 
 def test_a_plain_git_add_annexes_content_by_itself(repo: Path) -> None:

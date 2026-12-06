@@ -1027,7 +1027,7 @@ def _require_storable(root: Path, graph: Graph) -> None:
     What the attributes settle is refused here, before anything runs. An
     ``annex.largefiles`` expression can turn on the bytes themselves, so
     where one decides, what git staged is the answer, and every save
-    checks it (``dataset.save``). A figure, metric, table or report is
+    checks it (``dataset.save``). A result people read (``_READ``) is
     committed to git whatever the lines say, so none has to send it to
     the annex.
 
@@ -1040,10 +1040,6 @@ def _require_storable(root: Path, graph: Graph) -> None:
             "to git itself — `lc init` sets it up."
         )
     files = [plan.declared_path(root, task.path) for task in graph.tasks.values()]
-    read = {
-        plan.declared_path(root, task.path)
-        for task in graph.tasks.values() if task.output_type in _READ
-    }
     records = [plan.declared_path(root, task.record_path) for task in graph.tasks.values()]
     # NUL-separated both ways, and on stdin: git otherwise quotes a path
     # holding an accent, a space would end one, and a command line holds
@@ -1072,14 +1068,14 @@ def _require_storable(root: Path, graph: Graph) -> None:
         ".gitignore rule that covers it"
         for path in ignored
     ]
-    for path in files:
+    for task, path in zip(graph.tasks.values(), files, strict=True):
         taken_by = attributes.get((path, "filter"), "unspecified")
         if taken_by not in ("annex", "unspecified", "unset"):
             refusals.append(
                 f"{path} would be stored by `filter={taken_by}`, not git-annex — a "
                 ".gitattributes line below lightcone's sets its filter"
             )
-        elif path not in read and (
+        elif task.output_type not in _READ and (
             taken_by != "annex" or attributes.get((path, "annex.largefiles")) == "nothing"
         ):
             refusals.append(
