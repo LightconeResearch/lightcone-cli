@@ -770,6 +770,10 @@ def child_env() -> dict[str, str]:
 
     ``GIT_TERMINAL_PROMPT`` is off for every tool: nothing lc runs waits
     on anyone, so a credential git lacks is its refusal, never a prompt.
+    git asks a program before its terminal, whatever that variable says:
+    ``GIT_ASKPASS``, ``core.askPass``, then ``SSH_ASKPASS``, which a
+    desktop session sets to a dialog (*measured*). An empty
+    ``GIT_ASKPASS`` has it ask none of them (*measured*).
 
     Returns:
         The current environment without ``VIRTUAL_ENV`` or scrubbed
@@ -778,6 +782,7 @@ def child_env() -> dict[str, str]:
     return {
         **{k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV" and not _uv_scrubbed(k)},
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "",
     }
 
 

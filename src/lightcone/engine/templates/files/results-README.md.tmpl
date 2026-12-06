@@ -14,3 +14,8 @@ Each result has one record, written and committed with it by `lc`:
 
 The repository root declares every universe. A sub-analysis keeps its results
 and records in its own folder, where its recipes run.
+
+A figure, metric, table or report is for reading: `lc` commits it to git
+itself, whatever `.gitattributes` says, so GitHub and a plain clone show
+it with nothing to fetch. Every other result is data, and its bytes go to
+git-annex.
