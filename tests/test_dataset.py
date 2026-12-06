@@ -1325,6 +1325,30 @@ def test_a_token_in_the_environment_is_offered_to_github_alone_and_never_written
     assert "s3cret" not in (repo / ".git" / "config").read_text()
 
 
+def test_git_asks_no_program_for_a_credential_it_lacks(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git asks a program before its terminal, `GIT_ASKPASS` then
+    `SSH_ASKPASS`, which a desktop session sets to a dialog, and turning
+    its terminal prompt off stops neither (*measured*). A dialog waits on
+    someone, so git is told of no program, and refuses."""
+    asked = tmp_path / "asked"
+    program = tmp_path / "askpass"
+    program.write_text(f'#!/bin/sh\necho "$1" >> "{asked}"\n')
+    program.chmod(0o755)
+    monkeypatch.setenv("GIT_ASKPASS", str(program))
+    monkeypatch.setenv("SSH_ASKPASS", str(program))
+
+    refused = subprocess.run(
+        ["git", "-c", "credential.helper=", "credential", "fill"],
+        cwd=repo, input="protocol=https\nhost=example.org\n\n", env=project.child_env(),
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+
+    assert refused.returncode != 0 and "username=" not in refused.stdout
+    assert not asked.exists()
+
+
 def test_ghs_own_credentials_are_offered_where_it_is_installed(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
