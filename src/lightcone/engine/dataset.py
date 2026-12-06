@@ -363,7 +363,10 @@ def save(
     go: the lines that route it are the researcher's to edit, an
     ``annex.largefiles`` expression can turn on the very bytes, and a
     clone where git-annex was never set up takes no filter at all. Each is
-    asked of git-annex's own lookup in the index.
+    asked of git-annex's own lookup in the index. A file among *annexed*
+    leaves the index before it is added: git-annex keeps in git one the
+    index already holds as its own blob with the same bytes (*measured*),
+    which is how an output retyped as data comes out.
 
     With *all_in_git*, every path goes to git itself, whatever its size and
     whatever ``.gitattributes`` says of it: git-annex's filter is off for
@@ -450,13 +453,15 @@ def save(
             "-c", "filter.annex.clean=", "-c", "filter.annex.process=",
             "-c", "filter.annex.required=false", "-c", "core.autocrlf=false",
         ]  # fmt: skip
+    to_annex = [_rel(directory, path) for path in annexed]
+    if to_annex:
+        _git(["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", *to_annex], cwd=directory)
     _git([*annex, "add", "-A", "--", *relative], cwd=directory)
     # Scoped like the commit: foreign staged content must neither count
     # as "something to commit" here nor be committed below.
     if _git_ok(["diff", "--cached", "--quiet", "--", *relative], cwd=directory):
         return False
     results = {_rel(directory, path): expected for path, expected in (named or {}).items()}
-    to_annex = [_rel(directory, path) for path in annexed]
     to_git = [*(_rel(directory, path) for path in in_git), *(results if all_in_git else ())]
     if asked := [*to_annex, *to_git]:
         from lightcone.engine.content import digest_file

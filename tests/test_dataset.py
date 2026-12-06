@@ -146,6 +146,26 @@ def test_a_result_committed_to_the_annex_before_moves_to_git(repo: Path, again: 
     assert not dataset.status(repo)
 
 
+@pytest.mark.parametrize("again", [b"the first bytes", b"other bytes"])
+def test_a_result_committed_to_git_before_moves_to_the_annex(repo: Path, again: bytes) -> None:
+    """An output retyped as data. git-annex keeps in git a file the index
+    already holds as its own blob with the same bytes (*measured*), so a
+    save takes what is bound for the annex out of the index first."""
+    result, record = _read(repo, "plot.svg", b"the first bytes")
+    assert _saved_in_git(repo, result, record)
+    assert not _annexed(repo, result)
+
+    result, record = _read(repo, "plot.svg", again)
+    record.write_text('{"made": "again"}\n')
+    assert dataset.save(
+        repo, [result, record], "as data", annexed=[result], in_git=[record],
+        named={result: content.digest_file(result)},
+    )
+
+    assert _annexed(repo, result)
+    assert not dataset.status(repo)
+
+
 def test_a_result_git_holds_keeps_its_line_endings(repo: Path) -> None:
     """A record names the bytes the recipe wrote. `core.autocrlf` would
     have git store a CRLF table with LF, which no clone could match with
