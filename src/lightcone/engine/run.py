@@ -6,8 +6,9 @@ bytes of each annexed file this clone holds only a stand-in for, wherever
 they are on this machine: in the clone's own annex, or in a repository
 the clone has as a remote that is a folder here, such as a store on a
 cluster's filesystem. git-annex says where (``contentlocation``, asked in
-each). Nothing is fetched and nothing is copied, so a file of any size
-costs a link.
+each). A registered file can also be read directly from its shared archive.
+The local resolver checks each borrowed file as the command starts.
+The probe reads it in place.
 
 Without a container, the command runs in a *view* of the project
 (:func:`view`): a folder under ``.lightcone/runs/`` holding a hard link to
@@ -28,8 +29,8 @@ exit status, is one it made, and is moved to the project's ``results/``.
 A file it removed is still in the project. The view is then removed,
 unless the command may still be running in it.
 
-In a container the command runs on the project itself, mounted as a
-recipe's checkout is, with the bytes of each stand-in mounted over it.
+A container mounts this same view for registered files. Otherwise it mounts
+the project itself, with the bytes of each stand-in mounted over it.
 
 The environment and the boundary are those a recipe gets, so what a probe
 is denied a recipe would be.
@@ -53,6 +54,7 @@ from lightcone.engine import (
     environments,
     identity,
     sandbox,
+    sources,
     staging,
 )
 from lightcone.engine.execution_resources import TaskResources, worker_capacities
@@ -97,13 +99,13 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
             notes.append(
                 f"GPU access is not supported by {runtime.runtime}; this probe runs without GPUs"
             )
-        held, places = _held(project, notes)
+        held, places, readonly = sources.working_tree(project, notes)
 
         def submit(runtime: container.Runtime, paths: list[Path], over: Over) -> sandbox.Outcome:
             with forwarding(client) as output:
                 future = client.submit(
                     call, _probe, output.topic, "probe", runtime, paths, over, tuple(command),
-                    use_gpus,
+                    use_gpus, readonly,
                     key=f"lc-{uuid4().hex}-probe", pure=False, resources=resources,
                 )
                 try:
@@ -118,7 +120,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                     notes.append("remote output forwarding did not finish before its deadline")
             return outcome
 
-        if runtime.mode == "containerized":
+        if runtime.mode == "containerized" and not readonly:
             # The project itself is mounted: a folder of the probe's own
             # names its environment, for as long as the probe uses it.
             holder = staging.fresh(project)
@@ -153,50 +155,34 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
 
 def _probe(
     runtime: container.Runtime, paths: list[Path], over: Over, command: tuple[str, ...],
-    use_gpus: bool,
+    use_gpus: bool, readonly: Mapping[str, sources.LocalFile],
     *, output: Callable[[str, bytes], None],
 ) -> sandbox.Outcome:
     """Execute the prepared probe; the driver alone converges its environment."""
+    paths = list(paths)
+    notes = []
+    for name, source in readonly.items():
+        # A Dask retry reuses this view, including links from the previous attempt.
+        link = runtime.root / name
+        try:
+            target = source.resolve()
+        except ProjectError as error:
+            link.unlink(missing_ok=True)
+            notes.append(f"{name} is unavailable in this probe: {error}")
+            continue
+        # The private view only grants the resolved file, even inside writable results/.
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if not (link.is_symlink() and Path(os.readlink(link)) == target):
+            link.unlink(missing_ok=True)
+            link.symlink_to(target)
+        paths.append(target)
     built = container.policy_for(runtime, paths, use_gpus=use_gpus)
     with sandbox.scope(built) as policy:
         outcome = sandbox.run(
             container.backend(runtime, workdir=runtime.root, over=over), policy, command,
             cwd=runtime.root, prefix=uv_prefix(runtime.root), env=runtime.env, output=output,
         )
-    return outcome
-
-
-def _held(project: Path, notes: list[str]) -> tuple[dict[str, Path | None], list[Path]]:
-    """Find where on this machine the bytes of the tree's stand-ins are.
-
-    Args:
-        project: The project root.
-        notes: Told of each repository that could not be asked.
-
-    Returns:
-        Each annexed file this clone holds only a stand-in for, from the
-        project root → the file that holds its bytes, resolved, or None
-        where no repository here does; and the repositories asked, the
-        project first.
-    """
-    places = [project.resolve()]
-    keys: dict[str, str] = {}
-    if dataset.is_annexed(project):
-        # A store a pull brought is no remote of this clone until enabled.
-        dataset.enable_store(project)
-        places += dataset.beside(project)
-        for name, key in dataset.annexed(project).items():
-            try:
-                content.require_fetched(project / name)
-            except content.ContentNotFetchedError:
-                keys[name] = key
-    found: dict[str, Path] = {}
-    for place in places:
-        try:
-            found.update(dataset.locations(place, sorted(set(keys.values()) - found.keys())))
-        except ProjectError as error:
-            notes.append(f"could not look for data in {place}: {error}")
-    return {name: found.get(key) for name, key in keys.items()}, places
+    return replace(outcome, notes=(*notes, *outcome.notes))
 
 
 @dataclass
@@ -231,14 +217,14 @@ class View:
 
 @contextmanager
 def view(
-    project: Path, held: Mapping[str, Path | None], places: Sequence[Path]
+    project: Path, held: Mapping[str, Path | None], places: Sequence[Path],
 ) -> Iterator[View]:
     """Make a view of the project, and remove it once nothing uses it.
 
     Args:
         project: The project root.
         held: Each stand-in of the working tree → the file that holds its
-            bytes, resolved, or None (:func:`_held`).
+            bytes, resolved, or None.
         places: The project and the repositories beside it. A symlink of
             the view leads into one of them, and what the view names to
             grant is one folder or file of each, so that a tree of any

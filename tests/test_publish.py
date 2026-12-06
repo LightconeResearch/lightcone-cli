@@ -14,19 +14,20 @@ from __future__ import annotations
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from conftest import CLUSTER_ID, FIRST, GitHub, clone_of, since
 
 from lightcone.engine import dataset, materialize, project, publish
 from lightcone.engine import github as engine_github
+from lightcone.engine.fetch import fetch
 from lightcone.engine.project import ProjectError, child_env
 
 _SPEC = """
 spec_version: "0.1.0"
 inputs:
-  catalog: {path: data/catalog.txt}
+  catalog: {path: catalog.txt}
 outputs:
   fit:
     type: data
@@ -44,7 +45,7 @@ outputs:
 
 _URL = "github.com/alice/analysis"
 _HTTPS = "https://github.com/alice/analysis"
-_FIT, _SUMMARY, _CATALOG = "results/fit.txt", "results/summary.txt", "data/catalog.txt"
+_FIT, _SUMMARY, _CATALOG = "results/fit.txt", "results/summary.txt", "catalog.txt"
 
 
 @pytest.fixture
@@ -141,7 +142,6 @@ def test_the_first_publication_creates_the_repository_and_declares_the_store(
     assert {name: kind for name, kind in report.sent.items() if kind != "file"} == {
         _FIT: "result",
         _SUMMARY: "result",
-        _CATALOG: "input",
     }
     assert report.commits > 0 and report.commit == dataset.head(made)
     # GitHub was asked for a private repository under the token's own user.
@@ -318,8 +318,8 @@ def test_a_clone_from_github_learns_the_store_and_fetches_from_it(
         ("fit", "ok", True, [dataset.STORE]),
         ("summary", "ok", True, [dataset.STORE]),
     ]
-    fetched = materialize.fetch(clone, ["fit", "catalog"])
-    assert (fetched.fetched, fetched.inputs, fetched.ok) == (["catalog", "fit"], ["catalog"], True)
+    fetched = fetch(clone, ["fit", "catalog"])
+    assert fetched.present == ["catalog"] and fetched.fetched == ["fit"] and fetched.ok
     assert (clone / _FIT).read_text() == "catalog v1\nfit\n"
     assert (clone / _CATALOG).read_text() == "catalog v1\n"
     assert _config(clone, "remote.origin.datalad-publish-depends") == dataset.STORE
@@ -337,12 +337,12 @@ def test_a_clone_that_has_yet_to_reach_the_store_takes_nothing_for_lost(
     found = materialize.status(clone).results
     assert [(r.state, r.unfetched, r.remotes) for r in found] == [("ok", True, [dataset.STORE])] * 2
     assert materialize.check(clone, []).up_to_date
-    unreachable = materialize.fetch(clone, ["fit"])
+    unreachable = fetch(clone, ["fit"])
     assert not unreachable.ok and "lc materialize" not in unreachable.failed["fit"]
     assert [r.state for r in materialize.status(clone).results] == ["ok", "ok"]
 
     away.rename(store)
-    assert materialize.fetch(clone, ["fit"]).fetched == ["fit"]
+    assert fetch(clone, ["fit"]).fetched == ["fit"]
 
 
 def test_a_clone_does_not_publish_to_a_store_it_has_not_confirmed(
@@ -383,7 +383,7 @@ def test_a_clone_that_confirms_the_store_publishes_and_the_first_takes_it_in(
     dataset._git(["pull", "-q", "--ff-only"], cwd=published)
     states = [(r.result, r.state, r.unfetched) for r in materialize.status(published).results]
     assert states == [("fit", "ok", True), ("summary", "ok", True)]
-    assert materialize.fetch(published, []).fetched == ["fit", "summary"]
+    assert fetch(published, []).fetched == ["fit", "summary"]
     assert (published / _FIT).read_text() == "catalog v1\nagain\n"
 
 
@@ -431,7 +431,7 @@ def test_a_store_declared_by_hand_under_another_name_is_the_projects_store(
     clone = _join(tmp_path)
     found = materialize.status(clone).results
     assert [(r.state, r.unfetched, r.remotes) for r in found] == [("ok", True, ["shared"])] * 2
-    assert materialize.fetch(clone, []).fetched == ["fit", "summary"]
+    assert fetch(clone, []).fetched == ["fit", "summary"]
     _remake(clone)
     with pytest.raises(ProjectError) as refused:
         publish.publish(clone)
@@ -481,7 +481,7 @@ def test_a_project_that_declares_two_stores_is_published_to_neither(
     assert len(dataset.stores(published)) == 2
 
 
-def test_a_store_a_pull_brings_is_enabled_before_anything_is_read(
+def test_status_names_a_new_store_offline_and_fetch_enables_it(
     made: Path, store: str, tmp_path: Path
 ) -> None:
     """git-annex enables a declared store when it is set up in a clone, and
@@ -495,6 +495,8 @@ def test_a_store_a_pull_brings_is_enabled_before_anything_is_read(
     remotes = [r.remotes for r in materialize.status(colleague).results]
 
     assert remotes == [["origin", dataset.STORE]] * 2
+    assert not dataset.stores(colleague)
+    assert fetch(colleague, []).ok
     assert _config(colleague, f"remote.{dataset.STORE}.annex-verified") == "automatic"
 
 
@@ -737,11 +739,23 @@ def test_going_public_takes_a_token(
 # =============================================================================
 
 
-def test_check_says_a_project_is_not_online(made: Path, github: GitHub) -> None:
-    report = publish.publish(made, check=True)
+def test_check_says_a_project_is_not_online(
+    made: Path, github: GitHub, tmp_path: Path
+) -> None:
+    with patch.object(dataset, "enable_store", wraps=dataset.enable_store) as enabling:
+        report = publish.publish(made, check=True)
 
     assert not report.target and not report.published
     assert not github.calls
+    assert not enabling.called
+    # Before its first commit, or off a branch, there is nothing to preview yet.
+    unborn = tmp_path / "unborn"
+    unborn.mkdir()
+    dataset.init_git(unborn)
+    dataset.init_annex(unborn)
+    assert not publish.publish(unborn, check=True).target
+    dataset._git(["checkout", "-q", "--detach"], cwd=made)
+    assert not publish.publish(made, check=True).target
 
 
 def test_check_lists_what_is_not_published_and_sends_nothing(
@@ -872,7 +886,7 @@ def test_what_the_analysis_reads_at_a_commit_it_declares_is_sent_too(
     assert all("core.sshCommand=ssh -o BatchMode=yes" in argv for argv in fetched)
 
 
-def test_an_analysis_that_cannot_be_read_does_not_keep_the_commit_offline(
+def test_a_release_requires_a_readable_committed_analysis(
     published: Path, github: GitHub
 ) -> None:
     spec = published / "astra.yaml"
@@ -881,9 +895,9 @@ def test_an_analysis_that_cannot_be_read_does_not_keep_the_commit_offline(
 
     report = publish.publish(published)
 
-    assert report.ok and report.commits == 1
-    assert any("the analysis could not be read" in warning for warning in report.warnings)
-    assert _heads(github)["main"] == dataset.head(published)
+    assert not report.ok and not report.commits
+    assert "cannot verify rebuild inputs" in report.failed["astra.yaml"]
+    assert _heads(github)["main"] != dataset.head(published)
 
 
 def test_results_still_to_make_are_said_and_the_commit_published(
@@ -1101,5 +1115,43 @@ def test_datalad_push_sends_bytes_before_commits_as_lc_publish_does(
     assert _heads(github)["main"] == dataset.head(published)
     assert publish.publish(published, check=True).published
     clone = _join(tmp_path)
-    assert materialize.fetch(clone, ["fit"]).fetched == ["fit"]
+    assert fetch(clone, ["fit"]).fetched == ["fit"]
     assert (clone / _FIT).read_text() == "catalog v1\nagain\n"
+
+
+def test_a_result_edited_by_hand_is_published_without_its_bytes(
+    made: Path, store: str, github: GitHub
+) -> None:
+    """The store receives a result only where its bytes are its record's;
+    the rest of the release, code and other results, still goes."""
+    fit = made / _FIT
+    fit.unlink()  # never write an annex object in place
+    fit.write_text("edited by hand\n")
+    dataset._git(["add", _FIT], cwd=made)
+    dataset._git(["commit", "-qm", "edit the fit by hand"], cwd=made)
+
+    report = publish.publish(made, _URL, visibility="private", data=store)
+
+    assert report.ok, report.failed
+    assert _FIT not in report.sent and report.sent.get(_SUMMARY) == "result"
+    assert any(w.startswith(_FIT) and "edited by hand" in w for w in report.warnings)
+    assert _heads(github)["main"] == dataset.head(made)
+
+
+def test_a_rewritten_history_is_refused_and_a_refresh_publishes_it(
+    made: Path, inline: None
+) -> None:
+    """A record names the commit its run started at, which a squash takes
+    off the branch: every clone would find the result stale."""
+    started = dataset._git(
+        ["rev-list", "-1", "--grep", "what lc init scaffolds", "HEAD"], cwd=made
+    ).strip()
+    dataset._git(["reset", "-q", "--soft", f"{started}~1"], cwd=made)
+    dataset._git(["commit", "-qm", "squashed"], cwd=made)
+
+    refused = publish.publish(made, check=True)
+
+    why = refused.failed[started]
+    assert "history was rewritten" in why and "`lc materialize --refresh fit" in why
+    assert materialize.materialize(made, [], cluster_id=CLUSTER_ID, refresh=True).ok
+    assert not publish.publish(made, check=True).failed

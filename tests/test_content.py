@@ -156,3 +156,48 @@ def test_hashing_a_file_that_is_not_there_raises(tmp_path: Path) -> None:
     result that was never written are different sentences."""
     with pytest.raises(OSError):
         content.digest_file(tmp_path / "gone.csv")
+
+
+# ---- what a git-annex key names ---------------------------------------------
+
+
+def test_a_key_gives_its_hash_size_and_sha256_only_where_it_has_them() -> None:
+    sha = hashlib.sha256(b"data").hexdigest()
+    md5 = hashlib.md5(b"data").hexdigest()
+    assert content.key_fields(f"SHA256E-s4--{sha}.fits.gz") == ("sha256", 4, sha)
+    assert content.key_fields(f"SHA256--{sha}") == ("sha256", None, sha)
+    assert content.key_fields(f"MD5E-s4--{md5}.csv") == ("md5", 4, md5)
+    assert content.key_sha256(f"SHA256E-s4--{sha}.txt") == f"sha256:{sha}"
+    assert content.key_sha256(f"MD5E-s4--{md5}.csv") is None
+    assert content.key_sha256("WORM-s4-m1700000000--raw.txt") is None
+
+
+def test_a_key_check_refuses_other_bytes_and_another_size() -> None:
+    sha = hashlib.sha256(b"data").hexdigest()
+    content.verify_key(f"SHA256E-s4--{sha}", (f"sha256:{sha}", 4))
+    content.verify_key(f"SHA256--{sha}", (f"sha256:{sha}", 4))
+    with pytest.raises(content.ProjectError, match="does not match"):
+        content.verify_key(f"SHA256E-s5--{sha}", (f"sha256:{sha}", 4))
+    with pytest.raises(content.ProjectError, match="does not match"):
+        content.verify_key(f"SHA256E-s4--{'0' * 64}", (f"sha256:{sha}", 4))
+    with pytest.raises(content.ProjectError, match="does not give a SHA-256"):
+        content.verify_key(f"MD5E-s4--{hashlib.md5(b'data').hexdigest()}", (f"sha256:{sha}", 4))
+
+
+@pytest.mark.parametrize("algorithm", ["sha256", "md5"])
+def test_a_file_is_hashed_once_against_its_key_and_named_by_its_sha256(
+    tmp_path: Path, algorithm: str,
+) -> None:
+    """A producer's key may be of another backend, DataLad's MD5E say: the
+    record still names the bytes by SHA-256."""
+    path = tmp_path / "raw.csv"
+    path.write_bytes(b"data")
+    backend = algorithm.upper() + "E"
+    key = f"{backend}-s4--{hashlib.new(algorithm, b'data').hexdigest()}.csv"
+    assert content.digest_key(path, key) == content.digest_file(path)
+    path.write_bytes(b"dato")
+    with pytest.raises(content.ProjectError, match="does not match"):
+        content.digest_key(path, key)
+    path.write_bytes(b"data!")
+    with pytest.raises(content.ProjectError, match="different size"):
+        content.digest_key(path, key)

@@ -24,10 +24,11 @@ from pathlib import Path
 import pytest
 from conftest import clone_of
 
-from lightcone.engine import container, content, dataset, identity, image
+from lightcone.engine import container, content, dataset, identity, image, publish
 from lightcone.engine import materialize as engine
 from lightcone.engine import run as engine_run
 from lightcone.engine.project import ProjectError, child_env
+from lightcone.engine.register import register
 
 REQUIRED_ENV = "LC_CONTAINER_TESTS_REQUIRED"
 
@@ -268,6 +269,40 @@ def test_materialize_end_to_end_in_the_image(runtime: str, cproject: Path, clust
     record = dataset._git(["log", "-1", "--format=%B"], cwd=cproject)
     body = record.partition("=== Do not change lines below ===")[2].partition("^^^")[0]
     assert json.loads(body)["extra_inputs"] == [archive.relative_to(cproject).as_posix()]
+
+
+def test_registered_input_is_read_in_place_in_the_image(
+    runtime: str, cproject: Path, cluster_id: str, tmp_path: Path,
+) -> None:
+    raw = tmp_path / "archive" / "night.fits"
+    raw.parent.mkdir()
+    raw.write_text("external exposure")
+    sibling = raw.with_name("another.fits")
+    sibling.write_text("private")
+    register(cproject, str(raw), "data/renamed.fits")
+    spec = cproject / "astra.yaml"
+    spec.write_text(spec.read_text().replace("data/catalog.fits", "data/renamed.fits")
+                    .replace("cp {inputs.seed} {output}",
+                             "cat {inputs.seed} > {output} && echo done >> {output}"))
+    dataset.save(cproject, [cproject], "use the archived exposure")
+    container.build(cproject)
+    probe = engine_run.probe(
+        cproject,
+        ["sh", "-c", 'cat data/renamed.fits && test ! -e "$1" && test ! -w data/renamed.fits',
+         "probe", str(sibling)],
+        cluster_id=cluster_id,
+    )
+    assert probe.returncode == 0, probe.notes
+    report = engine.materialize(cproject, ["catalog"], cluster_id=cluster_id)
+    assert report.ok, report.warnings
+    assert (cproject / "results/catalog.fits").read_text() == raw.read_text() + "done\n"
+    key = dataset.annexed(cproject)["data/renamed.fits"]
+    assert not dataset.locations(cproject, [key])
+    assert not dataset.status(cproject)
+    preview = publish.publish(cproject, check=True)
+    archive = image.archive_path(cproject, image.tag(cproject)).relative_to(cproject)
+    assert preview.unsent[archive.as_posix()] == "image"
+    assert "data/renamed.fits" in preview.failed
 
 
 def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(

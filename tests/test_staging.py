@@ -71,7 +71,7 @@ def test_a_file_a_recipe_reads_is_fetched_once(
 
     monkeypatch.setattr(project, "_run", capture)
     try:
-        warnings = staging.fill(tree, ["data/catalog.txt", "data/catalog.txt"])
+        warnings, _ = staging.fill(tree, ["data/catalog.txt", "data/catalog.txt"])
         assert not warnings
         linked = tree.root / "data/catalog.txt"
         assert linked.is_symlink() and linked.read_text() == "original\n"
@@ -390,7 +390,7 @@ def test_a_second_attempt_never_races_an_attempt_without_a_report(root: Path) ->
         runtime = container.runtime_for_run(root, build=False).at(tree.root)
         result = worker.materialize(
             tree.root, task, graph.checked.statuses[task.id], None,
-            worker.RunContext("unused", tree.commit, runtime), False,
+            worker.RunContext("unused", tree.commit, runtime, {}), False,
         )
         assert result.status == "failed" and "earlier attempt" in result.reason
         assert not task.path.exists()

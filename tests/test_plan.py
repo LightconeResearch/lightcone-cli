@@ -180,6 +180,16 @@ def test_an_analysis_astra_finds_invalid_is_refused_in_its_words(tmp_path: Path)
     assert "fit" in str(raised.value) and "report" in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    ("spec", "code"), [("", "WRONG_TYPE"), ("spec_version: [", "INVALID_SYNTAX")]
+)
+def test_an_error_at_the_root_of_the_spec_keeps_astras_diagnostic(
+    tmp_path: Path, spec: str, code: str,
+) -> None:
+    with pytest.raises(ProjectError, match=rf"astra\.yaml:\d+:\d+ {code} "):
+        _build(_project(tmp_path, spec))
+
+
 def test_what_astra_notes_is_kept_for_the_run_to_report(tmp_path: Path) -> None:
     """A command that runs code from outside its analysis breaks no rule,
     and a run would otherwise live with it silently."""
@@ -381,12 +391,13 @@ def test_the_graph_asks_astra_for_the_analysis_and_its_status_once_each(
     asked: list[str] = []
     resolve, status = api.resolve, api.status
 
-    def resolved(path: Path, *, commits: str) -> api.ResolvedAnalysis:
+    def resolved(path: Path, *, commits: str, offline: bool) -> api.ResolvedAnalysis:
         asked.append("resolve")
-        assert commits == plan.COMMITS
+        assert offline and commits == plan.COMMITS
         return resolve(path, commits=commits)
 
-    def checked(path: Path) -> api.StatusReport:
+    def checked(path: Path, *, offline: bool) -> api.StatusReport:
+        assert offline
         asked.append("status")
         return status(path)
 
@@ -410,7 +421,7 @@ def test_statuses_read_at_another_commit_than_the_analysis_are_refused(
     from dataclasses import replace
 
     status = api.status
-    monkeypatch.setattr(api, "status", lambda path: replace(status(path), head="0" * 40))
+    monkeypatch.setattr(api, "status", lambda path, **_: replace(status(path), head="0" * 40))
 
     with pytest.raises(ProjectError, match="moved from .* while lc was reading"):
         _build(_project(tmp_path))

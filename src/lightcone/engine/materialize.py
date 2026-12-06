@@ -29,7 +29,6 @@ from lightcone.engine import (
     container,
     content,
     dataset,
-    identity,
     plan,
     project,
     staging,
@@ -40,8 +39,6 @@ from lightcone.engine.plan import Graph, ResultId, Task
 from lightcone.engine.project import ProjectError
 
 if TYPE_CHECKING:
-    from astra.api import Status
-
     from lightcone.engine.compute.output import Forwarder
 
 #: The output types people read. Their results are committed to git itself,
@@ -134,10 +131,10 @@ def check(root: Path, targets: Sequence[str], *, refresh: bool = False) -> Mater
             target matches nothing.
     """
     report = MaterializeReport()
-    graph, environment = _graph(root, targets, report)
+    graph, environment = plan.inspect(root, report.warnings, targets=targets)
     asked = graph.resolve(list(targets)) if targets else list(graph.tasks)
     blocked: set[ResultId] = set()
-    for found in _classify(root, graph, environment, refresh=asked if refresh else ()):
+    for found in plan.classify_tasks(root, graph, environment, refresh=asked if refresh else ()):
         verdict = found.verdict
         # What a run leaves alone reads nothing, so nothing it reads blocks it.
         stale = {
@@ -163,101 +160,6 @@ def check(root: Path, targets: Sequence[str], *, refresh: bool = False) -> Mater
         else:
             report.unchanged.append(found.task.id)
     return report
-
-
-@dataclass(frozen=True)
-class _Classified:
-    """One task, and where its result stands before the run."""
-
-    task: Task
-    #: What ASTRA's checker found of the result.
-    found: Status
-    #: Where this clone lacks the bytes its record gives, the remotes that
-    #: hold them; None where nothing was asked (`plan.classify`).
-    remotes: tuple[str, ...] | None
-    #: Where it stands. Where something upstream may be remade, as the
-    #: checker found it: only the task, once that has been made, can say
-    #: more.
-    verdict: plan.Verdict
-    #: A task upstream of this one that may run, or empty.
-    upstream: ResultId
-    #: Whether this result was explicitly requested with ``--refresh``.
-    refresh: bool
-
-    def may_run(self) -> bool:
-        """Whether a run has to hand this task to a worker."""
-        return bool(self.upstream) or self.verdict.calls_for_a_remake(refresh=self.refresh)
-
-    def certain(self) -> bool:
-        """Whether a run is sure to make this result again: nothing it
-        makes first can leave it standing."""
-        through = not self.refresh and self.verdict.through_reads and bool(self.upstream)
-        return self.verdict.calls_for_a_remake(refresh=self.refresh) and not through
-
-
-def _classify(
-    root: Path, graph: Graph, environment: str, *, refresh: Collection[ResultId]
-) -> list[_Classified]:
-    """Classify every task of *graph*, upstream first.
-
-    The walk every mode shares, so there is one answer to "what is this
-    result" and not one per verb: what ASTRA's checker found of each, and
-    where git-annex finds the bytes this clone lacks, through the one
-    rule. A result that reads one a run may remake may run too, whatever
-    it is now: whether it stands once that is made is the task's to say.
-
-    Args:
-        root: The project root.
-        graph: The tasks to classify, each after the tasks it reads.
-        environment: The IRI of the project's environment.
-        refresh: The results explicitly requested with ``--refresh``. Their
-            dependencies are remade only where stale or missing.
-
-    Returns:
-        One entry per task, in the graph's order.
-
-    Raises:
-        ProjectError: If this clone lacks a result's bytes and git-annex
-            is not set up in it, to say where they are.
-    """
-    # Asked once, of every result whose place holds a git-annex stand-in
-    # for the bytes its record gives. Not of one whose place holds other
-    # bytes: a run makes that again, whoever holds the recorded ones. Not
-    # in a clone git-annex was never set up in either: asking would set it
-    # up, without the rest of what `lc init` converges.
-    away = {
-        key: plan.declared_path(root, task.path)
-        for key, task in graph.tasks.items()
-        if (found := graph.checked.statuses[key]).state != "missing"
-        and found.bytes is not None
-        and found.bytes.state == "absent"
-        and found.bytes.kept_by == "git-annex"
-        and not any(diagnostic.code == "ABSENT_RESULT" for diagnostic in found.why)
-    }
-    if away and not dataset.is_annexed(root):
-        raise ProjectError(
-            "git-annex is not set up in this clone, so lc cannot tell where the bytes of "
-            "the results it lacks are — `lc init` sets it up."
-        )
-    held = dataset.holders(root, list(away.values()))
-    refreshed = set(refresh)
-    may_run: set[ResultId] = set()
-    classified = []
-    for key, task in graph.tasks.items():
-        found = graph.checked.statuses[key]
-        remotes = held.get(away[key]) if key in away else None
-        entry = _Classified(
-            task,
-            found,
-            remotes,
-            plan.classify(found=found, environment=environment, remotes=remotes),
-            next((dep for dep in task.depends_on if dep in may_run), ""),
-            key in refreshed,
-        )
-        if entry.may_run():
-            may_run.add(key)
-        classified.append(entry)
-    return classified
 
 
 # =============================================================================
@@ -361,17 +263,16 @@ def status(root: Path) -> StatusReport:
             git-annex is not set up in a clone that lacks a result's
             bytes.
     """
-    report = MaterializeReport()
     answer = StatusReport()
     state, tag, archive = container.image_state(root)
     if state != "direct":
         answer.image = {"tag": tag, "state": state, "archive": archive}
-    graph, environment = _graph(root, [], report)
+    graph, environment = plan.inspect(root, answer.warnings)
     answer.environment = environment
     answer.online = dataset.target(root) is not None
     checked = graph.checked.to_json()["statuses"]
-    for found in _classify(root, graph, environment, refresh=()):
-        held = found.found.bytes
+    for found in plan.classify_tasks(root, graph, environment):
+        held = found.status.bytes
         unfetched = found.verdict.state in ("ok", "behind") and not (
             held is None or held.state == "present"
         )
@@ -385,131 +286,7 @@ def status(root: Path) -> StatusReport:
                 astra=checked[found.task.id],
             )
         )
-    answer.warnings = report.warnings
     return answer
-
-
-# =============================================================================
-# Fetching — the bytes of current results, into this clone
-# =============================================================================
-
-
-@dataclass
-class FetchReport:
-    """What a fetch brought into this clone, and what it did not."""
-
-    #: Each result or input whose bytes it fetched, by id.
-    fetched: list[str] = field(default_factory=list)
-    #: Those whose bytes this clone already held.
-    present: list[str] = field(default_factory=list)
-    #: Results that are stale or missing, so not fetched: a run makes them
-    #: again — id → state.
-    left: dict[str, str] = field(default_factory=dict)
-    #: Not fetched — id → why.
-    failed: dict[str, str] = field(default_factory=dict)
-    #: Which of the ids above are inputs': the ones a target named.
-    inputs: list[str] = field(default_factory=list)
-    #: The lock scan's prose, and what ASTRA notes for the author.
-    warnings: list[str] = field(default_factory=list)
-
-    @property
-    def ok(self) -> bool:
-        """Whether every result it set out to fetch is here."""
-        return not self.failed
-
-    def as_dict(self) -> dict[str, Any]:
-        """Return the report as JSON-ready data.
-
-        Returns:
-            Every field, with ``ok`` first.
-        """
-        return {"ok": self.ok, **asdict(self)}
-
-
-def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
-    """Bring the bytes of current results, and of named inputs, into this clone.
-
-    A clone, or a pull, gives each result as a stand-in for its bytes. A
-    result that is ok or behind is what the analysis asks for, so
-    its bytes are fetched from a remote that holds them; one that is stale
-    or missing is not, since a run makes it again. A declared input is
-    what its commit names, whatever reads it, and is fetched when named.
-    Nothing is made and nothing is committed: fetched bytes are the ones
-    the record or the commit names, so the tree stays as it was.
-
-    Args:
-        root: The project root.
-        targets: Each a result's id, an output's for its result in every
-            universe, or an input's; empty means every result. Only
-            these: what they read is not fetched with them, as a run
-            would make it.
-
-    Returns:
-        What was fetched, what was already here, and what was not fetched,
-        and why.
-
-    Raises:
-        ProjectError: If git-annex is not installed, or not set up in a
-            clone that lacks a result's bytes, the analysis or the lock
-            cannot be read, or a target matches nothing.
-    """
-    project.require_git_annex()
-    scan = MaterializeReport()
-    report = FetchReport()
-    graph, environment = _graph(root, [], scan)
-    report.warnings = scan.warnings
-    # ASTRA refuses an analysis in which an input and an output share an
-    # id (`AMBIGUOUS_ID`), so a target names one or the other.
-    named = {name for key, task in graph.tasks.items() for name in (key, task.name)}
-    for target in targets:
-        if target not in graph.inputs and target not in named:
-            raise ProjectError(
-                f"no result or input matches `{target}`. Results: "
-                f"{', '.join(sorted(graph.tasks)) or 'none'}. Inputs: "
-                f"{', '.join(sorted(graph.inputs)) or 'none'}."
-            )
-    report.inputs = [target for target in dict.fromkeys(targets) if target in graph.inputs]
-    results = [target for target in targets if target not in graph.inputs]
-    asked = set(graph.resolve(results)) if targets else set(graph.tasks)
-    wanted: dict[str, str] = {}
-    for name in report.inputs:
-        ref, declared = graph.inputs[name]
-        kept = graph.checked.inputs.get(ref)
-        if kept is None or kept.state == "present":
-            report.present.append(name)
-        elif kept.kept_by != "git-annex":
-            report.failed[name] = f"its bytes are kept by {kept.kept_by}, not git-annex"
-        else:
-            wanted[declared] = name
-    for found in _classify(root, graph, environment, refresh=()):
-        key, held = found.task.id, found.found.bytes
-        if key not in asked:
-            continue
-        if found.verdict.state in ("stale", "missing"):
-            report.left[key] = found.verdict.state
-        elif held is None or held.state == "present":
-            report.present.append(key)
-        elif held.kept_by != "git-annex":
-            report.failed[key] = f"its bytes are kept by {held.kept_by}, not git-annex"
-        else:
-            wanted[plan.declared_path(root, found.task.path)] = key
-    if wanted and not dataset.is_annexed(root):
-        # Asked to fetch, git-annex would set itself up, without the rest
-        # of what `lc init` converges.
-        raise ProjectError(
-            "git-annex is not set up in this clone, so nothing can be fetched into it — "
-            "`lc init` sets it up."
-        )
-    for place, why in dataset.get(root, list(wanted)).items():
-        name = wanted[place]
-        # A result no remote holds any more is one a run makes; nothing
-        # makes an input.
-        lost = why == dataset.NO_REMOTE and name not in report.inputs
-        report.failed[name] = (
-            f"{why}, and it is missing now — `lc materialize` makes it again" if lost else why
-        )
-    report.fetched = [key for key in dict.fromkeys(wanted.values()) if key not in report.failed]
-    return report
 
 
 # =============================================================================
@@ -547,14 +324,14 @@ def materialize(
     # before the image: a refusal here must not cost a minutes-long
     # build, and must not leave an archive commit behind a run that
     # "failed" on a typo in the spec.
-    graph, environment = _graph(root, targets, report)
+    graph, environment = plan.inspect(root, report.warnings, targets=targets, enable_remotes=True)
     # The declaration and environment must describe committed files before
     # either image preparation or the pinned execution checkout is made.
     if changes := dataset.status(root):
         raise ProjectError(_dirty(root, changes))
     worker.require_in_commit(root, graph.specs)
     asked = graph.resolve(list(targets)) if targets else list(graph.tasks)
-    classified = _classify(root, graph, environment, refresh=asked if refresh else ())
+    classified = plan.classify_tasks(root, graph, environment, refresh=asked if refresh else ())
     running = [found.task for found in classified if found.may_run()]
     if not running:
         # Nothing is submitted, so no allocation is needed.
@@ -589,7 +366,7 @@ def materialize(
         with staging.take(root, commit) as stage:
             prepared = replace(graph, tasks={key: task.at(stage.root)
                                              for key, task in graph.tasks.items()})
-            runtime, warnings = staging.prepare(stage, runtime, environment, files)
+            runtime, warnings, external = staging.prepare(stage, runtime, environment, files)
             report.warnings.extend(warnings)
             unreadable = _not_as_recorded(stage.root, prepared, wanted)
             # A declared input more than one task reads is hashed here, once:
@@ -597,15 +374,19 @@ def materialize(
             # record, and a multiverse reads one catalog in every universe.
             # One that cannot be read is left for the task that reads it to
             # report.
+            # A registered file read in place is verified by each task that reads it.
             readers = Counter(
                 path
                 for task in (prepared.tasks[each.id] for each in running)
                 for path in {
-                    path for entry, path in task.inputs.items() if entry not in task.produced_by
+                    task.inputs[source.entry] for source, file in task.sources
+                    if source.input is not None and file not in external
                 }
             )
             hashed: dict[Path, tuple[tuple[int, int, int], content.Digest]] = {}
-            for path in sorted(path for path, count in readers.items() if count > 1):
+            for path, count in sorted(readers.items()):
+                if count < 2:
+                    continue
                 with suppress(OSError, ProjectError):
                     content.require_fetched(path)
                     hashed[path] = content.stamp(path), content.digest_file(path)
@@ -616,6 +397,7 @@ def materialize(
                 commit=commit,
                 runtime=runtime,
                 hashed=hashed,
+                external=external,
             )
             pending: dict[ResultId, Any] = {}
             handles = []
@@ -652,9 +434,12 @@ def materialize(
                     worker.materialize,
                     stage.root,
                     task,
-                    found.found,
+                    found.status,
                     found.remotes,
-                    context,
+                    # Only what this task reads travels with it to its worker.
+                    replace(context, external={
+                        file: external[file] for _, file in task.sources if file in external
+                    }),
                     found.refresh,
                     *[pending[dep] for dep in task.depends_on],
                     key=task.id,
@@ -682,9 +467,9 @@ def materialize(
                         staging.collecting(stage, [original.path, original.record_path]),
                         staging.collect(prepared.tasks[key], original),
                     ):
-                        _consume(root, original, outcome, dsid, runtime, report)
+                        _consume(root, original, outcome, dsid, runtime, report, external)
                 else:
-                    _consume(root, original, outcome, dsid, runtime, report)
+                    _consume(root, original, outcome, dsid, runtime, report, external)
             if report.made:
                 dataset.restage(root)
             if isinstance(stopped, ProjectError):
@@ -725,9 +510,9 @@ def materialize(
     return report
 
 
-def _left_alone(found: _Classified, report: MaterializeReport) -> worker.TaskOutcome:
+def _left_alone(found: plan.Classified, report: MaterializeReport) -> worker.TaskOutcome:
     """Report a result no run has to make, as the value its dependents read."""
-    record = found.found.record
+    record = found.status.record
     assert record is not None and found.verdict.state in ("ok", "behind")
     if found.verdict.state == "behind":
         report.behind[found.task.id] = found.verdict.why
@@ -751,6 +536,7 @@ def _consume(
     dsid: str,
     runtime: container.Runtime,
     report: MaterializeReport,
+    external: Collection[plan.SourceFile],
 ) -> None:
     """Report one finished task and commit a collected success."""
     name = task.id
@@ -763,7 +549,7 @@ def _consume(
     if outcome.status == "made":
         read = task.output_type in _READ
         dataset.save(
-            root, task.pathspecs, run_record(root, task, dsid, runtime),
+            root, task.pathspecs, run_record(root, task, dsid, runtime, external=external),
             annexed=[] if read else [task.path], in_git=[task.record_path],
             named={task.path: outcome.digest}, all_in_git=read,
         )
@@ -1148,7 +934,10 @@ def _require_storable(root: Path, graph: Graph) -> None:
 # =============================================================================
 
 
-def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) -> str:
+def run_record(
+    root: Path, task: Task, dsid: str, runtime: container.Runtime, *,
+    external: Collection[plan.SourceFile],
+) -> str:
     """Build the commit message for one result a run made.
 
     A ``[DATALAD RUNCMD]`` record — datalad's format, not ours, so all of
@@ -1168,6 +957,7 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
         root: The project root.
         task: The result that was made.
         dsid: The dataset's UUID, which ``rerun`` reads.
+        external: Files the worker reads in place when DataLad replays this task.
         runtime: The run's execution world. A containerized run lists its
             committed image archive under ``extra_inputs``, which
             ``datalad rerun`` fetches before executing — so the worker
@@ -1192,7 +982,8 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
         # What datalad fetches before it reruns: the files of the dataset.
         # One at another commit is the worker's to give, as a run gives it.
         "inputs": sorted(
-            file.path for _, file in task.sources if file.commit is None
+            file.path for _, file in task.sources
+            if file.commit is None and file not in external
         ),
         "outputs": [
             plan.declared_path(root, path) for path in (task.path, task.record_path)
@@ -1253,55 +1044,6 @@ def _repository_url() -> str:
 # =============================================================================
 # Reading the project
 # =============================================================================
-
-
-def _graph(
-    root: Path, targets: Sequence[str], report: MaterializeReport
-) -> tuple[Graph, str]:
-    """The tasks a run covers, and the environment they will be compared to.
-
-    The lock scan runs here, once, for both modes: what it refuses is a
-    dependency whose bytes the lock does not pin, which makes every hash
-    below it a claim nobody can check.
-    """
-    scan = identity.scan_lock(root)
-    if scan.refusals:
-        raise ProjectError(
-            "the lock has dependencies that cannot be audited, so a result's "
-            "identity would not mean anything:\n  "
-            + "\n  ".join(scan.refusals)
-            + "\nPublish them, or vendor them into the project."
-        )
-    if scan.sdist_built:
-        report.warnings.append(
-            "built from source at sync time, so identity covers the sdist and "
-            f"not the build of it: {', '.join(scan.sdist_built)}"
-        )
-    if scan.non_default_groups:
-        report.warnings.append(
-            "dependency groups outside uv's default set are installable states "
-            f"the environment's identity does not distinguish: {', '.join(scan.non_default_groups)}"
-        )
-    if scan.machine_config:
-        report.warnings.append(
-            "machine-level uv configuration steers install settings underneath "
-            "the project's own, and env_version cannot see it: "
-            + "; ".join(scan.machine_config)
-        )
-
-    environment = identity.environment(root)
-    if dataset.is_annexed(root):
-        # Before ASTRA's checker reads the place of each result: a file
-        # whose bytes are here, left as a stand-in, reads as one to fetch.
-        dataset.populate(root)
-        # And before git-annex is asked who holds the rest: a store a pull
-        # brought is not one this clone fetches from until it is enabled.
-        dataset.enable_store(root)
-    graph = plan.build(root)
-    report.warnings.extend(graph.notes)
-    if targets:
-        graph = graph.closure(graph.resolve(list(targets)))
-    return graph, environment
 
 
 def _dirty(root: Path, changes: Sequence[tuple[str, str]]) -> str:

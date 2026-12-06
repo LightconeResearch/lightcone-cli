@@ -43,6 +43,7 @@ from lightcone.engine import (
     identity,
     plan,
     sandbox,
+    sources,
     staging,
 )
 from lightcone.engine.execution_resources import TaskResources
@@ -120,6 +121,10 @@ class RunContext:
     commit: str
     #: The execution world — the host mechanism, or the project image.
     runtime: container.Runtime
+    #: Each registered file the run reads in place, where it was found
+    #: (:func:`staging.prepare`): the recipe verifies it against its key
+    #: when it opens it.
+    external: Mapping[plan.SourceFile, sources.LocalFile]
     #: Each declared input more than one task of the run reads → the stamp
     #: of the file the driver hashed, and its digest. A task that finds
     #: that very file takes the digest; one that finds any other hashes
@@ -334,21 +339,24 @@ def execute(
     # lines of text for its data, under a record naming the real bytes.
     read = []
     watched: dict[str, tuple[Path, tuple[int, int, int]]] = {}
-    for entry, path in task.inputs.items():
+    for source, file in task.sources:
+        entry, path = source.entry, task.inputs[source.entry]
         try:
             content.require_fetched(path)
-            stamp = content.stamp(path)
-            # What was read of this very file already is taken: by the task
-            # that made or kept the result, or by the driver, for every task
-            # of the run that reads it. Any other file is hashed here.
-            known: tuple[tuple[int, int, int] | None, content.Digest] | None = (
-                context.hashed.get(path)
-            )
-            if (producer := task.produced_by.get(entry)) is not None:
-                known = upstream[producer].stamp, upstream[producer].digest
-            digest = (
-                known[1] if known is not None and known[0] == stamp else content.digest_file(path)
-            )
+            if registered := context.external.get(file):
+                stamp, digest = registered.read(path)
+            else:
+                stamp = content.stamp(path)
+                # Reuse the digest of this exact file from the driver or its producing task.
+                known: tuple[tuple[int, int, int] | None, content.Digest] | None = (
+                    context.hashed.get(path)
+                )
+                if (producer := task.produced_by.get(entry)) is not None:
+                    known = upstream[producer].stamp, upstream[producer].digest
+                if known is not None and known[0] == stamp:
+                    digest = known[1]
+                else:
+                    digest = content.digest_file(path)
         except (OSError, ProjectError) as e:
             return TaskOutcome(
                 task.id,
@@ -589,7 +597,7 @@ def main(argv: list[str]) -> int:
         with staging.take(root, dataset.head(root)) as stage:
             task = task.at(stage.root)
             environment = identity.environment(stage.root)
-            runtime, warnings = staging.prepare(
+            runtime, warnings, external = staging.prepare(
                 stage, runtime, environment, [file for _, file in task.sources]
             )
             for warning in warnings:
@@ -598,7 +606,8 @@ def main(argv: list[str]) -> int:
             # This entry point is a one-task driver; DataLad owns the final commit.
             stage.busy = True
             made = execute(
-                stage.root, task, upstream, RunContext(environment, stage.commit, runtime)
+                stage.root, task, upstream,
+                RunContext(environment, stage.commit, runtime, external),
             )
             if made.status == "made":
                 # DataLad removed/unlocked this task's destinations before calling us.

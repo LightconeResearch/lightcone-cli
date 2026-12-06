@@ -5,9 +5,10 @@ repository at the run's commit, under :data:`RUNS`. The driver alone
 prepares it and talks to git-annex. Annex filters and hooks are disabled
 in linked worktrees: otherwise git-annex populates them by copy and
 rewrites their .git file. Exact keys come from the pinned commit, and
-contentlocation names each object's file. Only requested objects are
-fetched, once per key, into the project's annex. Declared paths are
-symlinks to these objects, granted individually by the execution boundary.
+contentlocation names each object's file. A registered input can be read
+directly from its archive on the shared filesystem. Other missing objects
+are fetched once per requested key. The checkout links to the selected
+files, granted individually by the execution boundary.
 
 What a recipe reads at another commit of the project's history is placed
 under :data:`plan.COMMITS` in the checkout, and only that: no recipe runs
@@ -48,7 +49,7 @@ from pathlib import Path
 from types import TracebackType
 from uuid import uuid4
 
-from lightcone.engine import container, content, dataset, environments, plan, project
+from lightcone.engine import container, content, dataset, environments, plan, project, sources
 from lightcone.engine.project import ProjectError
 
 RUNS = ".lightcone/runs"
@@ -151,7 +152,7 @@ def prepare(
     runtime: container.Runtime,
     environment: str,
     files: Iterable[plan.SourceFile],
-) -> tuple[container.Runtime, list[str]]:
+) -> tuple[container.Runtime, list[str], dict[plan.SourceFile, sources.LocalFile]]:
     """Give a run's checkout what its recipes read, and its environment.
 
     The one sequence for whoever owns a run, the driver and the rerun
@@ -165,25 +166,33 @@ def prepare(
         files: Each file a recipe of the run reads, at the commit that owns it.
 
     Returns:
-        The runtime in the checkout, with its complete environment, and
-        what to tell the researcher: each file that could not be fetched,
-        which the task that reads it then fails on, and what
-        :func:`environments.prepare` warns of.
+        The runtime in the checkout, with its complete environment; what
+        to tell the researcher: each file that could not be fetched, which
+        the task that reads it then fails on, and what
+        :func:`environments.prepare` warns of; and each registered file
+        read in place, which the recipe verifies again when it opens it.
     """
+    files = list(files)
     read: set[str] = set()
     trees: dict[str, set[str]] = {}
     for file in files:
         (read if file.commit is None else trees.setdefault(file.commit.id, set())).add(file.path)
-    warnings = fill(stage, sorted(read))
+    warnings, here = fill(stage, sorted(read))
+    at = {}
     for commit, paths in trees.items():
-        warnings += give(stage, commit, sorted(paths))
+        more, at[commit] = give(stage, commit, sorted(paths))
+        warnings += more
+    in_place = {
+        file: source for file in files
+        if (source := (at[file.commit.id] if file.commit else here).get(file.path))
+    }
     runtime, more = environments.prepare(
         stage.project, runtime.at(stage.root), environment, stage.root
     )
-    return runtime, warnings + more
+    return runtime, warnings + more, in_place
 
 
-def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
+def fill(stage: Stage, paths: Sequence[str]) -> tuple[list[str], dict[str, sources.LocalFile]]:
     """Expose selected content using pinned annex keys and read-only symlink targets.
 
     Args:
@@ -194,25 +203,19 @@ def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
             the result is ``missing`` from then on, and made again.
 
     Returns:
-        Fetch failures, for the driver to report while independent tasks run.
+        Fetch failures, for the driver to report while independent tasks
+        run, and each registered file read in place, by path.
     """
     annexed = (
         dataset.annexed(stage.project, stage.commit) if dataset.is_annexed(stage.project) else {}
     )
     wanted = set(paths)
-    keys = sorted({annexed[path] for path in wanted & annexed.keys()})
-    locations = dataset.locations(stage.project, keys)
-    # The tree is the commit's, so a path names the same key in both.
-    absent = sorted(path for path in wanted & annexed.keys() if annexed[path] not in locations)
-    failed = dataset.get(stage.project, absent)
-    locations.update(dataset.locations(stage.project, sorted({annexed[path] for path in absent})))
-    warnings = [f"{path}: could not be fetched — {why}" for path, why in failed.items()
-                if annexed[path] not in locations]
-    for path, key in annexed.items():
-        here = stage.root / path
-        here.unlink(missing_ok=True)
-        if path in wanted and key in locations:
-            here.symlink_to(locations[key])
+    needed = {path: key for path, key in annexed.items() if path in wanted}
+    locations, warnings, in_place = _objects(stage.project, needed, by_key=False)
+    for path in annexed:
+        (stage.root / path).unlink(missing_ok=True)
+        if path in needed and needed[path] in locations:
+            (stage.root / path).symlink_to(locations[needed[path]])
     # Files another tool keeps are never mistaken for their pointers. A fetched
     # LFS file is admitted only if it matches the oid in the pinned pointer.
     for name in wanted - annexed.keys():
@@ -238,10 +241,12 @@ def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
         )
         if marked.returncode != 0:
             raise ProjectError(f"cannot prepare the checkout's index: {marked.stderr.strip()}")
-    return warnings
+    return warnings, in_place
 
 
-def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
+def give(
+    stage: Stage, commit: str, paths: Sequence[str],
+) -> tuple[list[str], dict[str, sources.LocalFile]]:
     """Place the files a run reads at another commit where ASTRA names them.
 
     Under :data:`plan.COMMITS` in the checkout, and only those files: a file
@@ -255,7 +260,8 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
         paths: The files read there, from the top of its tree.
 
     Returns:
-        Fetch failures, for the driver to report while independent tasks run.
+        Fetch failures, for the driver to report while independent tasks
+        run, and each registered file read in place, by path.
 
     Raises:
         ProjectError: If git cannot write a file of it. ASTRA has read the
@@ -267,9 +273,8 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
         if dataset.is_annexed(stage.project) else {}
     )
     annexed = {path: key for path in paths if (key := named.get(f"{commit}:{path}"))}
-    locations, warnings = _objects(
-        stage.project, {f"{commit}:{path}": key for path, key in annexed.items()}
-    )
+    # By key: a path at another commit may name another key in the working tree.
+    locations, warnings, in_place = _objects(stage.project, annexed, by_key=True)
     for path, key in annexed.items():
         if key in locations:
             (tree / path).parent.mkdir(parents=True, exist_ok=True)
@@ -284,42 +289,49 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
         )  # fmt: skip
         if written.returncode != 0:
             raise ProjectError(f"git could not give {commit}'s files: {written.stderr.strip()}")
-    return warnings
+    return warnings, in_place
 
 
-def _objects(root: Path, wanted: Mapping[str, str]) -> tuple[dict[str, Path], list[str]]:
-    """Find the object of each file in the project's annex, fetching what is absent.
-
-    By key, for a file at another commit: the working tree has no such
-    file to ask git-annex for.
+def _objects(
+    root: Path, wanted: Mapping[str, str], *, by_key: bool,
+) -> tuple[dict[str, Path], list[str], dict[str, sources.LocalFile]]:
+    """Locate pins for this revision. Only an explicit fetch transfers registered inputs.
 
     Args:
         root: The researcher's project.
-        wanted: Each file, as a failure names it → its key.
+        wanted: Each file, by path → its key.
+        by_key: Fetch what is absent by key, not by its path in the working tree.
 
     Returns:
-        Each key's object file, and a failure for each file not fetched.
+        Each key's file, a failure for each file not fetched, and each
+        registered file read in place, by path.
     """
     keys = sorted(set(wanted.values()))
-    locations = dataset.locations(root, keys)
-    warnings = []
-    if absent := [key for key in keys if key not in locations]:
-        # Let get ask its configured remotes even if a log is out of date.
-        got = project._run(
-            ["git", *dataset.reaching(root), "annex", "get", "--json", "--batch-keys"],
-            cwd=root, stdin="".join(f"{key}\n" for key in absent),
-        )
-        locations.update(dataset.locations(root, absent))
-        if lost := [key for key in absent if key not in locations]:
-            held = dataset.copies(root, lost)
-            for key in lost:
-                why = got.stderr.strip() or (
-                    dataset.NO_REMOTE if not any(held.get(key, (False, frozenset())))
-                    else "the known copies could not be fetched"
-                )
-                files = ", ".join(sorted(path for path, each in wanted.items() if each == key))
-                warnings.append(f"{files}: could not be fetched — {why}")
-    return locations, warnings
+    warnings: list[str] = []
+    local = sources.local_files(root, keys, warnings)
+    locations: dict[str, Path] = {}
+    absent = []
+    for key, source in local.items():
+        if source.external:
+            try:
+                locations[key] = source.resolve()
+            except ProjectError as error:
+                warnings.append(str(error))
+        elif source.here is not None:
+            locations[key] = source.here
+        else:
+            absent.append(key)
+    in_place = {path: local[key] for path, key in wanted.items() if local[key].external}
+    if absent and not by_key:
+        missing = set(absent)
+        paths = [path for path, key in wanted.items() if key in missing]
+        failed = dataset.get(root, paths)
+        warnings += [f"{path}: could not be fetched — {why}" for path, why in failed.items()]
+    elif absent:
+        for key, why in dataset.get(root, absent, by_key=True).items():
+            warnings.append(f"could not fetch historical content {key}: {why}")
+    locations.update(dataset.locations(root, absent))
+    return locations, warnings, in_place
 
 
 def folder(task: plan.Task) -> Path:

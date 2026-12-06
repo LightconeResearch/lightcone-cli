@@ -51,6 +51,10 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
+      - name: Install rsync for native SSH archive transfers
+        if: runner.os == 'macOS'
+        run: brew install rsync
+
       - name: Report the sandbox this runner can build
         # Printed before the suite so a failure downstream can be read
         # against what this host could actually enforce, and against the

@@ -23,46 +23,25 @@ from typing import Any
 
 import pytest
 from astra.api import Bytes
-from conftest import CLUSTER_ID, _Inline, clone_of, locked_version, with_idna
+from conftest import (
+    CHAIN,
+    CLUSTER_ID,
+    DISTINCT_RESULTS,
+    _Inline,
+    clone_of,
+    locked_version,
+    with_idna,
+)
 
 from lightcone.engine import content, dataset, identity, plan, staging
 from lightcone.engine import materialize as engine
 from lightcone.engine.project import ProjectError, child_env
 from lightcone.engine.worker import TaskOutcome
 
-_SPEC = """
-spec_version: "0.1.0"
-
-decisions:
-  method:
-    options:
-      alpha: {}
-      beta: {}
-
-outputs:
-  first:
-    type: data
-    format: txt
-    decisions: [method]
-    recipe:
-      command: echo {decisions.method} > {output}
-
-  second:
-    type: data
-    format: txt
-    inputs: [first]
-    recipe:
-      command: cat {inputs.first} > {output}
-
-universes:
-  baseline:
-    decisions: {method: alpha}
-"""
-
 
 @pytest.fixture
 def root(analysis: Callable[..., Path]) -> Path:
-    return analysis(_SPEC)
+    return analysis(CHAIN)
 
 
 _FIRST_RECORD = ".astra/records/baseline/first.txt.json"
@@ -499,7 +478,8 @@ def test_a_run_asks_astra_once_however_far_a_remake_cascades(
     asked: list[Path] = []
     status = api.status
 
-    def counted(path: Path) -> api.StatusReport:
+    def counted(path: Path, *, offline: bool) -> api.StatusReport:
+        assert offline
         asked.append(path)
         return status(path)
 
@@ -616,7 +596,7 @@ def test_project_refusals_precede_cluster_connection(
     if invalid == "dirty":
         (root / "notes.md").write_text("in progress\n")
     else:
-        (root / "astra.yaml").write_text(_SPEC.replace("    format: txt\n", ""))
+        (root / "astra.yaml").write_text(CHAIN.replace("    format: txt\n", ""))
         dataset.save(root, [root], "invalid spec")
 
     def unexpected(*args: object) -> None:
@@ -715,8 +695,8 @@ def test_an_input_more_than_one_task_reads_is_hashed_once(
 
 
 def _consuming(path: str) -> str:
-    """`_SPEC` with `first` reading a declared input at *path*."""
-    return _SPEC.replace(
+    """`CHAIN` with `first` reading a declared input at *path*."""
+    return CHAIN.replace(
         "\ndecisions:\n", f"\ninputs:\n  catalog: {{path: {path}}}\n\ndecisions:\n", 1
     ).replace("    decisions: [method]", "    inputs: [catalog]\n    decisions: [method]")
 
@@ -873,7 +853,7 @@ def test_a_failing_recipe_commits_nothing_and_leaves_the_tree_clean(
     """The invariant that makes the dirty-tree refusal survivable: the next
     run must not tell the user to commit truncated, unrecorded
     garbage."""
-    spec = _SPEC.replace("echo {decisions.method} > {output}", "exit 1")
+    spec = CHAIN.replace("echo {decisions.method} > {output}", "exit 1")
     root = analysis(spec)
     before = _commits(root)
 
@@ -892,7 +872,7 @@ def test_a_run_in_which_everything_failed_is_not_up_to_date(
     """`made` stays empty when every recipe fails, so `up_to_date` alone
     read "nothing to do" over a list of failures — and it is the second key
     of the JSON report, which is what an agent branches on."""
-    spec = _SPEC.replace("echo {decisions.method} > {output}", "exit 1")
+    spec = CHAIN.replace("echo {decisions.method} > {output}", "exit 1")
     root = analysis(spec)
 
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
@@ -909,7 +889,7 @@ def test_a_rebuild_that_fails_puts_the_previous_result_back(
 ) -> None:
     engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
     (root / "astra.yaml").write_text(
-        _SPEC.replace("echo {decisions.method} > {output}", "exit 1")
+        CHAIN.replace("echo {decisions.method} > {output}", "exit 1")
     )
     dataset.save(root, [root], "break the recipe")
     at_break = _commits(root)
@@ -928,7 +908,7 @@ def test_an_interrupted_run_retains_what_never_reported(
     """What had reported is committed before the run stops; the output
     still in flight may still have a writer, so its files are retained."""
     engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    (root / "astra.yaml").write_text(_SPEC.replace("echo {decisions.method}", "echo changed"))
+    (root / "astra.yaml").write_text(CHAIN.replace("echo {decisions.method}", "echo changed"))
     dataset.save(root, [root], "edit both recipes")
 
     class _Interrupted(_Inline):
@@ -1705,11 +1685,6 @@ def test_an_unreachable_input_is_a_warning_and_a_per_task_failure(
 _FIRST = "results/baseline/first.txt"
 _SECOND = "results/baseline/second.txt"
 
-#: :data:`_SPEC`, `second` made of other bytes than `first`: git-annex
-#: stores one object for the same bytes, and fetches them for every file.
-_TWO = _SPEC.replace("cat {inputs.first} >", "cat {inputs.first} {inputs.first} >")
-
-
 def test_a_result_a_remote_holds_is_ok_and_unfetched(
     root: Path, inline: None, tmp_path: Path
 ) -> None:
@@ -1740,10 +1715,10 @@ def test_a_file_git_left_a_stand_in_for_bytes_this_clone_holds_is_filled_in(
     clone holds its bytes, and git-annex's hooks do not fill it in
     (measured): read as it is, the result would be one to fetch from where
     it already is."""
-    root = analysis(_TWO)
+    root = analysis(DISTINCT_RESULTS)
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
-    assert engine.fetch(clone, []).ok
+    assert dataset.get(clone, [_FIRST, _SECOND]) == {}
     (clone / _FIRST).unlink()
     dataset._git(["reset", "-q", "--hard"], cwd=clone)
     with pytest.raises(content.ContentNotFetchedError):
@@ -1762,7 +1737,7 @@ def test_a_result_no_remote_holds_is_missing_and_made_again(
     """A colleague pushed the commit and not the bytes: the log names the
     repository that made them, which is no remote of this clone, so a run
     can only make them again."""
-    root = analysis(_TWO)
+    root = analysis(DISTINCT_RESULTS)
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
     dataset._git(["remote", "remove", "origin"], cwd=clone)
@@ -1780,123 +1755,6 @@ def test_a_result_no_remote_holds_is_missing_and_made_again(
     assert (clone / _SECOND).read_text() == "alpha\nalpha\n"
 
 
-def test_fetch_brings_the_bytes_of_current_results_and_not_of_stale_ones(
-    analysis: Callable[..., Path], inline: None, tmp_path: Path
-) -> None:
-    """A stale result's recorded bytes are not what the analysis asks for,
-    and a run makes it again: fetching them is a transfer for nothing."""
-    root = analysis(_TWO)
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    clone = clone_of(root, tmp_path)
-    spec = clone / "astra.yaml"
-    spec.write_text(spec.read_text().replace("cat {inputs.first}", "cat -u {inputs.first}"))
-    dataset.save(clone, [spec], "change the second recipe")
-
-    report = engine.fetch(clone, [])
-
-    assert (report.fetched, report.left, report.failed) == (
-        ["first#baseline"], {"second#baseline": "stale"}, {}
-    )
-    assert (clone / _FIRST).read_text() == "alpha\n"
-    with pytest.raises(content.ContentNotFetchedError):
-        content.require_fetched(clone / _SECOND)
-    assert [(r.state, r.unfetched) for r in engine.status(clone).results] == [
-        ("ok", False), ("stale", False)
-    ]
-    assert not dataset.status(clone)
-    assert engine.fetch(clone, ["first"]).present == ["first#baseline"]
-
-
-def test_fetch_of_a_target_fetches_it_and_not_what_it_reads(
-    analysis: Callable[..., Path], inline: None, tmp_path: Path
-) -> None:
-    root = analysis(_TWO)
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    clone = clone_of(root, tmp_path)
-
-    assert engine.fetch(clone, ["second"]).fetched == ["second#baseline"]
-    assert [r.unfetched for r in engine.status(clone).results] == [True, False]
-
-
-_READS = """
-spec_version: "0.1.0"
-inputs:
-  catalog: {path: data/catalog.txt}
-outputs:
-  fit:
-    type: data
-    format: txt
-    inputs: [catalog]
-    recipe:
-      command: cat {inputs.catalog} {inputs.catalog} > {output}
-"""
-
-
-def test_fetch_brings_an_input_named_by_its_id(
-    analysis: Callable[..., Path], inline: None, tmp_path: Path
-) -> None:
-    """An input is what its commit names, whatever reads it: fetched when
-    named, to read it, and never with a result or with no target."""
-    root = analysis(_READS, {"data/catalog.txt": "catalog v1\n"})
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    clone = clone_of(root, tmp_path)
-
-    assert engine.fetch(clone, []).fetched == ["fit"]
-    with pytest.raises(content.ContentNotFetchedError):
-        content.require_fetched(clone / "data/catalog.txt")
-
-    report = engine.fetch(clone, ["catalog"])
-
-    assert (report.fetched, report.inputs, report.ok) == (["catalog"], ["catalog"], True)
-    assert (clone / "data/catalog.txt").read_text() == "catalog v1\n"
-    again = engine.fetch(clone, ["catalog", "fit"])
-    assert (again.fetched, again.present) == ([], ["catalog", "fit"])
-    assert not dataset.status(clone)
-
-
-def test_fetch_of_what_names_nothing_says_what_there_is(
-    analysis: Callable[..., Path], inline: None
-) -> None:
-    root = analysis(_READS, {"data/catalog.txt": "catalog v1\n"})
-
-    with pytest.raises(ProjectError) as refused:
-        engine.fetch(root, ["catlog"])
-
-    assert "no result or input matches `catlog`" in str(refused.value)
-    assert "Results: fit. Inputs: catalog." in str(refused.value)
-
-
-def test_an_input_nobody_holds_is_not_said_to_be_one_a_run_makes(
-    analysis: Callable[..., Path], inline: None, tmp_path: Path
-) -> None:
-    """A clone of a clone that never fetched the input: the log names the
-    first repository, which is no remote here. A result in that state is
-    made again; nothing makes an input, so nothing says so."""
-    root = analysis(_READS, {"data/catalog.txt": "catalog v1\n"})
-    (tmp_path / "second").mkdir()
-    second = clone_of(clone_of(root, tmp_path), tmp_path / "second")
-
-    report = engine.fetch(second, ["catalog"])
-
-    assert report.failed == {"catalog": dataset.NO_REMOTE}
-
-
-def test_fetching_an_input_does_not_set_git_annex_up_behind_lc_inits_back(
-    analysis: Callable[..., Path], inline: None, tmp_path: Path
-) -> None:
-    """Asked to fetch in a clone it was never set up in, git-annex sets
-    itself up (measured), without the flag that makes a missing filter
-    loud: the next `git add` could then put raw bytes in git."""
-    root = analysis(_READS, {"data/catalog.txt": "catalog v1\n"})
-    clone = tmp_path / "plain"
-    dataset._git(["clone", "-q", str(root), str(clone)], cwd=tmp_path)
-
-    with pytest.raises(ProjectError, match="`lc init` sets it up"):
-        engine.fetch(clone, ["catalog"])
-
-    assert not dataset.is_annexed(clone)
-
-
 def test_status_says_whether_the_project_is_online_at_all(root: Path) -> None:
     """From the clone's `origin` alone, with no network: a repository on
     GitHub, or not."""
@@ -1909,36 +1767,13 @@ def test_status_says_whether_the_project_is_online_at_all(root: Path) -> None:
     assert engine.status(root).online and engine.status(root).as_dict()["online"]
 
 
-def test_a_result_its_remote_lost_is_missing_once_a_fetch_finds_out(
-    analysis: Callable[..., Path], inline: None, tmp_path: Path
-) -> None:
-    """The log says what was last heard of a remote, and `git annex get`
-    fails alike on a remote that lost a copy and on one it cannot reach.
-    Asked, the remote says which: what it lost is missing from then on."""
-    root = analysis(_TWO)
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    clone = clone_of(root, tmp_path)
-    key = dataset._git(["annex", "lookupkey", _FIRST], cwd=root).strip()
-    stored = root / dataset._git(["annex", "contentlocation", key], cwd=root).strip()
-    stored.parent.chmod(0o755)
-    stored.unlink()  # behind git-annex's back: its log still says root holds it
-
-    report = engine.fetch(clone, [])
-
-    assert (list(report.failed), report.fetched) == (["first#baseline"], ["second#baseline"])
-    assert report.failed["first#baseline"].startswith(dataset.NO_REMOTE)
-    assert "lc materialize" in report.failed["first#baseline"]
-    states = [(r.result, r.state) for r in engine.status(clone).results]
-    assert states == [("first#baseline", "missing"), ("second#baseline", "ok")]
-
-
 def test_a_run_finds_out_what_a_remote_lost_and_the_next_makes_it_again(
     analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
     """A run fetches what its recipes read as `lc fetch` does. Fetched any
     other way, the log would go on naming the remote: `first` would stay
     ok, and every run would fail on it again."""
-    root = analysis(_TWO)
+    root = analysis(DISTINCT_RESULTS)
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
     key = dataset._git(["annex", "lookupkey", _FIRST], cwd=root).strip()
@@ -1966,7 +1801,7 @@ def test_a_rerun_says_which_file_it_could_not_fetch(
     """What `datalad rerun` invokes prepares its checkout as a run does,
     and says what that found: without it, all a reader is told is that a
     file is not there. Nothing ran, so no checkout is kept."""
-    root = analysis(_TWO)
+    root = analysis(DISTINCT_RESULTS)
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
     key = dataset._git(["annex", "lookupkey", _FIRST], cwd=root).strip()
@@ -1997,24 +1832,6 @@ def test_a_result_made_with_the_bytes_of_one_not_fetched_leaves_the_tree_clean(
     assert report.made == ["first#baseline"]
     assert (clone / "results/baseline/second.txt").read_text() == "alpha\n"
     assert dataset._git(["status", "--porcelain"], cwd=clone) == ""
-
-
-def test_a_remote_that_cannot_be_reached_is_left_as_the_log_has_it(
-    root: Path, inline: None, tmp_path: Path
-) -> None:
-    """Unreachable is not lost: what the remote holds may be fetched later,
-    and calling it missing would have a run make it again."""
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    clone = clone_of(root, tmp_path)
-    dataset._git(["remote", "set-url", "origin", str(tmp_path / "gone")], cwd=clone)
-
-    report = engine.fetch(clone, ["first"])
-
-    assert list(report.failed) == ["first#baseline"]
-    assert "origin" in report.failed["first#baseline"]
-    assert not report.ok
-    first = engine.status(clone).results[0]
-    assert (first.state, first.unfetched, first.remotes) == ("ok", True, ["origin"])
 
 
 def test_status_on_a_clone_where_git_annex_was_never_set_up_says_to_set_it_up(
@@ -2177,7 +1994,7 @@ def _resource_cluster(
 def test_resource_refusal_precedes_preparation_and_all_recipes(
     analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, resource_spec: str,
 ) -> None:
-    spec = _SPEC.replace(
+    spec = CHAIN.replace(
         "command: cat", f"resources: {{{resource_spec}}}\n      command: cat"
     )
     root = analysis(spec)
@@ -2202,7 +2019,7 @@ def test_resource_refusal_precedes_preparation_and_all_recipes(
 def test_execution_only_resources_do_not_block_read_only_commands(
     analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, resource_spec: str,
 ) -> None:
-    spec = _SPEC.replace(
+    spec = CHAIN.replace(
         "command: cat", f"resources: {{{resource_spec}}}\n      command: cat",
     )
     root = analysis(spec)
@@ -2225,7 +2042,7 @@ def test_execution_only_resources_do_not_block_read_only_commands(
 def test_gpu_runtime_refusal_precedes_image_build_and_all_recipes(
     analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, runtime_name: str,
 ) -> None:
-    spec = _SPEC.replace("command: cat", "resources: {gpus: 1}\n      command: cat")
+    spec = CHAIN.replace("command: cat", "resources: {gpus: 1}\n      command: cat")
     root = analysis(spec)
     _resource_cluster(monkeypatch, gpus=1)
     pyproject = root / "pyproject.toml"
@@ -2317,7 +2134,7 @@ def test_real_dask_respects_recipe_resource_reservations(
 def test_an_unchanged_gpu_result_needs_no_gpu_to_build_a_cpu_dependent(
     analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    spec = _SPEC.replace("command: echo", "resources: {gpus: 1}\n      command: echo")
+    spec = CHAIN.replace("command: echo", "resources: {gpus: 1}\n      command: echo")
     root = analysis(spec)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     _resource_cluster(monkeypatch, gpus=1)
