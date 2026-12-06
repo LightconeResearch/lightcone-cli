@@ -162,15 +162,16 @@ def _probe(
     paths = list(paths)
     notes = []
     for name, source in readonly.items():
+        # A Dask retry reuses this view, including links from the previous attempt.
+        link = runtime.root / name
         try:
             target = source.resolve()
         except ProjectError as error:
+            link.unlink(missing_ok=True)
             notes.append(f"{name} is unavailable in this probe: {error}")
             continue
         # The private view only grants the resolved file, even inside writable results/.
-        link = runtime.root / name
         link.parent.mkdir(parents=True, exist_ok=True)
-        # Dask may run this again in the same view, after a reply it lost.
         if not (link.is_symlink() and Path(os.readlink(link)) == target):
             link.unlink(missing_ok=True)
             link.symlink_to(target)

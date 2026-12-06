@@ -444,12 +444,10 @@ def asking_astra(root: Path) -> Iterator[None]:
             # a URL is on the way through: of that analysis, or of one it leads
             # to. A commit of the project's own history this clone lacks is
             # `COMMIT_NOT_FOUND`, in ASTRA's own words below.
-            _, top, *declaration = (diagnostic.location.pointer or "").split("/")
-            if diagnostic.code == "REMOTE_UNREACHABLE" and top == "analyses" and (
-                len(declaration) == 1
-            ):
+            parent, _, name = (diagnostic.location.pointer or "").rpartition("/")
+            if diagnostic.code == "REMOTE_UNREACHABLE" and parent == "/analyses":
                 raise ProjectError(
-                    f"the analysis `{declaration[0]}` is declared from another repository, or "
+                    f"the analysis `{name}` is declared from another repository, or "
                     "leads to one that is, and lc reads other commits from the project's own "
                     "history only."
                 ) from e

@@ -180,6 +180,16 @@ def test_an_analysis_astra_finds_invalid_is_refused_in_its_words(tmp_path: Path)
     assert "fit" in str(raised.value) and "report" in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    ("spec", "code"), [("", "WRONG_TYPE"), ("spec_version: [", "INVALID_SYNTAX")]
+)
+def test_an_error_at_the_root_of_the_spec_keeps_astras_diagnostic(
+    tmp_path: Path, spec: str, code: str,
+) -> None:
+    with pytest.raises(ProjectError, match=rf"astra\.yaml:\d+:\d+ {code} "):
+        _build(_project(tmp_path, spec))
+
+
 def test_what_astra_notes_is_kept_for_the_run_to_report(tmp_path: Path) -> None:
     """A command that runs code from outside its analysis breaks no rule,
     and a run would otherwise live with it silently."""

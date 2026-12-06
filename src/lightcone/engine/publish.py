@@ -1021,14 +1021,14 @@ def _check_inputs(
     external = sources.pins(root, (item.key for item in report.inputs.values()))
     # One question per remote; only a key it does not answer for is asked
     # again on its own, for the reason.
-    pending: dict[sources.Route, list[str]] = {}
-    for check in report.inputs.values():
-        for route in external[check.key].routes:
-            if route.effective and (check.key, route) not in checked_routes:
-                pending.setdefault(route, []).append(check.key)
-    for route, keys in pending.items():
-        for key in dataset.held_by(root, route.remote, list(dict.fromkeys(keys))):
-            checked_routes[key, route] = ""
+    pending: dict[str, dict[str, sources.Route]] = {}
+    for key, pin in external.items():
+        for route in pin.routes:
+            if route.effective and (key, route) not in checked_routes:
+                pending.setdefault(route.remote, {})[key] = route
+    for remote, by_key in pending.items():
+        for key in dataset.held_by(root, remote, list(by_key)):
+            checked_routes[key, by_key[key]] = ""
     for path, check in report.inputs.items():
         pin = external[check.key]
         check.reachable.clear()

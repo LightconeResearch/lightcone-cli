@@ -797,6 +797,41 @@ def test_native_web_presence_is_enough_for_release_and_get_checks_the_bytes(
     assert (root / _PATH).read_bytes() == exposure.read_bytes()
 
 
+def test_release_checks_distinct_file_urls_in_one_web_batch(
+    analysis: Callable[..., Path], web_archive: tuple[str, list[str]], tmp_path: Path,
+) -> None:
+    root = analysis("""
+        spec_version: "0.1.0"
+        inputs:
+          raw: {path: data/raw.fits}
+          flat: {path: data/flat.fits}
+        outputs:
+          spectrum:
+            type: data
+            format: txt
+            inputs: [raw, flat]
+            recipe:
+              command: cat {inputs.raw} {inputs.flat} > {output}
+    """)
+    raw_url, _ = web_archive
+    flat_url = raw_url.rsplit("/", 1)[0] + "/flat.fits"
+    dataset._git(["config", "annex.security.allowed-ip-addresses", "127.0.0.1"], cwd=root)
+    register(root, raw_url, "data/raw.fits", sha256=hashlib.sha256(b"raw").hexdigest())
+    register(root, flat_url, "data/flat.fits", sha256=hashlib.sha256(b"flat").hexdigest())
+    dataset.save(root, [root], "pin both web inputs")
+    (tmp_path / "web/raw.fits").write_bytes(b"raw")
+
+    with patch.object(dataset, "held_by", wraps=dataset.held_by) as batch:
+        report = publish.publish(root, check=True)
+
+    batch.assert_called_once()
+    _, remote, keys = batch.call_args.args
+    assert remote == "web" and set(keys) == {item.key for item in report.inputs.values()}
+    assert report.inputs["data/raw.fits"].reachable == {"web": (raw_url,)}
+    assert set(report.failed) == {"data/flat.fits"}
+    assert flat_url in report.inputs["data/flat.fits"].errors
+
+
 def test_a_fresh_clone_can_extend_an_archive_and_distinguish_two_raw_directories(
     analysis: Callable[..., Path], exposure: Path, archive_ssh: None, tmp_path: Path,
 ) -> None:
@@ -898,20 +933,34 @@ def test_two_producers_in_folders_of_one_name_are_two_read_remotes(
     assert len({r.name for r in readers}) == 2
 
 
-def test_a_probe_run_again_in_its_view_links_its_registered_files_again(
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_retried_probe_shows_only_the_files_it_still_verifies(
     analysis: Callable[..., Path], exposure: Path, cluster_id: str,
-    capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, changed: bool,
 ) -> None:
-    """Dask may run a task again after losing its reply: the links the
-    first attempt made in the view are there already."""
+    """Two pins share a mount path. On a retry either version can be readable
+    at that path, but only its verified project name should expose it."""
     root = analysis(_SPEC)
+    original = exposure.read_bytes()
+    updated = b"revised observation\n"
     register(root, str(exposure), _PATH)
+    exposure.write_bytes(updated)
+    register(root, str(exposure), "data/revised.fits")
+    exposure.write_bytes(original)
     once = run._probe
 
     def twice(*args, **kwargs):  # type: ignore[no-untyped-def]
-        once(*args, **kwargs)
+        assert once(*args, **kwargs).returncode == 0
+        if changed:
+            exposure.write_bytes(updated)
         return once(*args, **kwargs)
 
     monkeypatch.setattr(run, "_probe", twice)
     outcome = run.probe(root, ["cat", _PATH], cluster_id=cluster_id)
-    assert outcome.returncode == 0 and "exposure" in capfd.readouterr().out
+    output = capfd.readouterr().out
+    assert original.decode() in output and updated.decode() not in output
+    if changed:
+        assert outcome.returncode != 0
+        assert any(note.startswith(f"{_PATH} is unavailable") for note in outcome.notes)
+    else:
+        assert outcome.returncode == 0
