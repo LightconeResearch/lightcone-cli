@@ -2,7 +2,7 @@
 
 A mounted archive is a directory import, optionally accessible via an rsync alias.
 HTTPS uses the native web remote. A producer checkout contributes only its committed
-key and the address of a repository that actually holds it.
+key and the advertised address of its annex.
 """
 
 from __future__ import annotations
@@ -12,13 +12,11 @@ import hashlib
 import json
 import os
 import re
-from contextlib import ExitStack
 from glob import escape
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from lightcone.engine import _archive, content, dataset, project, sources
+from lightcone.engine import dataset, project, sources
 from lightcone.engine.project import ProjectError
 
 
@@ -65,11 +63,11 @@ def _append_rule(root: Path, attr: Path, line: str) -> None:
     dataset._git(["update-index", "--add", "--cacheinfo", mode or "100644", blob, name], cwd=root)
 
 
-def _record(root: Path, key: str, field: str, *values: object) -> None:
-    origin = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+def _record(root: Path, key: str, remote: str, relative: str) -> None:
+    origin = json.dumps((remote, relative), ensure_ascii=False, separators=(",", ":"))
     command = ["annex", "metadata", "--key", key]
-    if origin not in dataset._git([*command, "--get", field], cwd=root).splitlines():
-        dataset._git([*command, "-s", f"{field}+={origin}"], cwd=root)
+    if origin not in dataset._git([*command, "--get", "lc-source"], cwd=root).splitlines():
+        dataset._git([*command, "-s", f"lc-source+={origin}"], cwd=root)
 
 
 def _archive_for(
@@ -108,6 +106,14 @@ def _archive_for(
     return folder, remote, address
 
 
+def _check_file(root: Path, source: Path, key: str) -> None:
+    """Compare a mounted file with an existing pin using git-annex's SHA-256 backend."""
+    measured = dataset._git(["annex", "calckey", "--backend=SHA256", "--", str(source)], cwd=root)
+    digest, size = sources.sha256(measured.strip())
+    assert size is not None
+    sources.verify(key, (digest, size))
+
+
 def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[str, str]:
     if not source.is_file():
         raise ProjectError(f"no mounted regular file at {source}")
@@ -115,11 +121,11 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
     declared = dataset._declared(root, automatic=False)
     folder, remote, address = _archive_for(source, dest, ssh, here, declared)
     relative = source.relative_to(folder).as_posix()
-    stamp = _archive.version(source.stat())
+    stamp = sources.file_version(source)
     cache = sources.verification_dir(root)
     if old and not sources.receipt(cache, old, stamp).is_file():
         # A conflict must leave even the archive's import tree and its shared SSH route alone.
-        sources.verify(old, content.digest_file(source))
+        _check_file(root, source, old)
     if remote in declared:
         settings = declared[remote]
         if settings.get("type") != "directory" or settings.get("importtree") != "yes":
@@ -181,22 +187,9 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         alternates = previous.routes
     elif not old and remote in declared and not sources.receipt(cache, key, stamp).is_file():
         # An existing import can reuse its key by filename and mtime.
-        sources.read_pin(source, key)
-    if _archive.version(source.stat()) != stamp:
+        _check_file(root, source, key)
+    if sources.file_version(source) != stamp:
         raise ProjectError(f"{source} changed during registration; try again")
-    replica = None
-    if address:
-        # Bind the actual SSH file to the key at registration. A later release
-        # only checks that this same file version is still readable there.
-        known = tuple(v for r in sources.pins(root, [key])[key].routes
-                      if r.address == address and r.relative == relative for v in r.versions)
-        try:
-            replica, hashed = sources.ssh_version(root, address, relative, known)
-        except (OSError, ValueError, ProjectError):
-            pass  # An offline address can still be advertised and fetched later.
-        else:
-            if hashed is not None:
-                sources.verify(key, (hashed, replica[2]))
     if address and (advertised.get("rsyncurl") != address
                     or here.get(alias, {}).get("annex-rsyncurl") != address):
         setup = (
@@ -207,25 +200,22 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         )
         dataset._git([*dataset.reaching(root), "annex", *setup, f"rsyncurl={address}"], cwd=root)
     for route in alternates:
-        dataset._git(["annex", "registerurl", key, route.address], cwd=root)
-        for final, tag in route.etags:
-            _record(root, key, "lc-url-version", route.address, final, tag)
-    _record(root, key, "lc-source", remote, relative)
+        for url in route.addresses:
+            dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)
+    _record(root, key, remote, relative)
     sources.remember(sources.receipt(cache, key, stamp))
-    if replica is not None:
-        _record(root, key, "lc-ssh-version", address, relative, replica)
     return key, f"archive {remote}" + (f" at {address} (shared read address)" if address else "")
 
 
 def _producer(root: Path, checkout: Path, file: str, key: str, ssh: str) -> str:
-    """Register the producer's durable repository only after it answers for this key."""
+    """Declare the producer as a read remote for its committed key."""
     declared = dataset._declared(root)
     if ssh:
         host, path = _ssh(ssh, checkout)
         address = f"ssh://{host}{path}"
     else:
         # A plain metadata-only clone can name its SSH origin before git-annex
-        # has assigned local UUIDs. The endpoint must still answer for the key.
+        # has assigned local UUIDs.
         holders = (
             {copy["uuid"] for copy in dataset.whereis(checkout, [key]).get(key, [])}
             if dataset.is_annexed(checkout)
@@ -257,17 +247,6 @@ def _producer(root: Path, checkout: Path, file: str, key: str, ssh: str) -> str:
     remote = next((name for name, cfg in declared.items() if cfg.get("location") == address), "")
     if not remote:
         remote = _name(Path(urlsplit(address).path))
-        url = address
-        if not url.startswith("ssh://"):
-            host, _, path = url.partition(":")
-            url = f"ssh://{host}{path}"
-        endpoint = urlsplit(url)
-        probe = dataset.via_ssh(root, endpoint, ["git-annex-shell", "inannex", endpoint.path, key])
-        answer = project._run(probe, cwd=root)
-        if answer.returncode:
-            raise ProjectError(
-                f"{address} cannot supply {key}: {answer.stderr.strip() or 'the key is absent'}"
-            )
         dataset._git(
             [*dataset.reaching(root), "annex", "initremote", remote, "type=git",
              f"location={address}", "autoenable=true"],
@@ -275,64 +254,29 @@ def _producer(root: Path, checkout: Path, file: str, key: str, ssh: str) -> str:
         )
         dataset._git(["config", f"remote.{remote}.annex-readonly", "true"], cwd=root)
         dataset._git(["annex", "group", remote, "source"], cwd=root)
-    elif why := sources.Route(remote, address).check(root, key):
-        raise ProjectError(f"{address} cannot supply {key}: {why}")
     uuid = dataset._declared(root)[remote]["uuid"]
     if uuid not in {copy["uuid"] for copy in dataset.whereis(root, [key]).get(key, [])}:
         dataset._git(["annex", "setpresentkey", key, uuid, "1"], cwd=root)
-    _record(root, key, "lc-source", remote, file)
+    _record(root, key, remote, file)
     return address
 
 
-def _url(root: Path, url: str, dest: Path, old: str, trusted: str) -> str:
+def _url(root: Path, url: str, dest: str, old: str, trusted: str) -> str:
+    """Register a web location for a known key, or let addurl download and key a new file."""
     if trusted and not re.fullmatch(r"[a-fA-F0-9]{64}", trusted):
         raise ProjectError("--sha256 takes the 64 hexadecimal digits of a SHA-256 digest")
-    if old:
-        expected, _ = sources.sha256(old)
-        if trusted and expected != "sha256:" + trusted.lower():
+    if old or trusted:
+        if old and trusted and sources.sha256(old)[0] != "sha256:" + trusted.lower():
             raise ProjectError(f"{dest} pins {old}; the supplied SHA-256 differs")
-        if any(route.address == url for route in sources.pins(root, [old])[old].routes):
-            return old
-    if trusted:
-        key = old
-        if not key:
-            # Sized SHA-256 keys let ASTRA check an unfetched input against its record.
-            # A server need not expose the size, and a trusted digest still pins the bytes.
-            size_field = ""
-            try:
-                with sources.open_url(url, method="HEAD") as reply:
-                    if (length := reply.headers.get("Content-Length", "")).isdigit():
-                        size_field = f"-s{int(length)}"
-            except OSError:
-                pass
-            key = f"SHA256{size_field}--{trusted.lower()}"
-    else:
-        # Checking an alternate for an existing pin needs only a streaming hash.
-        with ExitStack() as stack:
-            response = stack.enter_context(sources.open_url(url, method="GET"))
-            temp = None
-            if not old:
-                git_dir = dataset._git(["rev-parse", "--absolute-git-dir"], cwd=root).strip()
-                downloaded = Path(stack.enter_context(TemporaryDirectory(dir=git_dir))) / "download"
-                temp = stack.enter_context(downloaded.open("wb"))
-            hashed = hashlib.sha256()
-            size = 0
-            while block := response.read(1024 * 1024):
-                if temp is not None:
-                    temp.write(block)
-                hashed.update(block)
-                size += len(block)
-            if old:
-                sources.verify(old, ("sha256:" + hashed.hexdigest(), size))
-            key = old or f"SHA256-s{size}--{hashed.hexdigest()}"
-            if temp is not None:
-                temp.close()
-                dataset._git(["annex", "setkey", key, str(downloaded)], cwd=root)
-            tag = response.headers.get("ETag", "")
-            if re.fullmatch(r'"[^"\x00-\x20\x7f]*"', tag):
-                _record(root, key, "lc-url-version", url, response.geturl(), tag)
-    dataset._git(["annex", "registerurl", key, url], cwd=root)
-    return key
+        key = old or f"SHA256--{trusted.lower()}"
+        dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)
+        return key
+    dataset._git(
+        ["-c", "annex.largefiles=anything", "-c", "annex.dotfiles=true",
+         "annex", "addurl", "--raw", "--backend=SHA256", f"--file={dest}", "--", url],
+        cwd=root,
+    )
+    return dataset._git(["annex", "lookupkey", "--", dest], cwd=root).strip()
 
 
 def register(
@@ -407,7 +351,7 @@ def register(
         ):
             raise ProjectError(f"cannot add a rule to the linked or unmerged {attrs}")
         if remote_url:
-            key, route = _url(root, source, dest, old, sha256), source
+            key, route = _url(root, source, name, old, sha256), source
         else:
             local = (root / source).absolute()
             local = local.parent.resolve() / local.name
@@ -448,9 +392,9 @@ def register(
                 key, route = _mounted(root, local.resolve(), dest, old, ssh)
         if line:
             _append_rule(root, attrs, line)
-        if not old:
+        if not old and not (remote_url and not sha256):
             dataset._git(["annex", "fromkey", "--force", "--", key, name], cwd=root)
-        elif old != key:
+        elif old and old != key:
             dataset._git(["annex", "rekey", "--force", "--", name, key], cwd=root)
         return f"{name}  {key}  {route}"
     except (OSError, ValueError) as error:

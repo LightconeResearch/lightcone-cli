@@ -7,7 +7,6 @@ filename nor a later checkout determines where an old pin lives on the mount.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
@@ -15,43 +14,12 @@ import re
 import stat
 from collections.abc import Iterable
 from dataclasses import dataclass
-from http.client import HTTPMessage, HTTPResponse
 from pathlib import Path
-from typing import IO, cast
-from urllib.error import HTTPError
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from lightcone.engine import _archive, content, dataset, project
+from lightcone.engine import content, dataset
 from lightcone.engine.project import ProjectError
 
 _SHA256 = re.compile(r"SHA256E?(?:-s(\d+))?--([a-f0-9]{64})(?:\..*)?")
-
-
-class _HTTPSRedirect(HTTPRedirectHandler):
-    """Keep metadata requests as HEAD across a download service's redirects."""
-
-    def redirect_request(
-        self,
-        req: Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> Request | None:
-        if not newurl.startswith("https://"):
-            raise HTTPError(newurl, code, "download redirected outside HTTPS", headers, fp)
-        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if redirected is not None:
-            redirected.method = req.get_method()
-        return redirected
-
-
-def open_url(url: str, *, method: str) -> HTTPResponse:
-    """Open one versioned HTTPS download or query its headers."""
-    request = Request(url, method=method, headers={"Want-Repr-Digest": "sha-256=10"})
-    return cast(HTTPResponse, build_opener(_HTTPSRedirect()).open(request, timeout=30))
 
 
 def sha256(key: str) -> tuple[str, int | None]:
@@ -114,10 +82,10 @@ def read_pin(path: Path, key: str) -> tuple[tuple[int, int, int], content.Digest
 Version = tuple[int, int, int, int, int]
 
 
-def _version(value: object) -> Version:
-    if not isinstance(value, list) or len(value) != 5 or any(type(i) is not int for i in value):
-        raise ValueError("invalid SSH file version")
-    return tuple(value)
+def file_version(path: Path) -> Version:
+    """Identify a local file whose digest this clone has already checked."""
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def verification_dir(root: Path) -> Path:
@@ -140,86 +108,25 @@ def remember(marker: Path) -> None:
         pass  # A read-only cache just costs another verification.
 
 
-def ssh_version(
-    root: Path, address: str, relative: str, known: tuple[Version, ...] | None = None,
-) -> tuple[Version, str | None]:
-    """Inspect an SSH file. Only a registration supplies known, checked versions."""
-    host, _, folder = address.partition(":")
-    args = ["python3", "-", str(Path(folder) / relative)]
-    if known is not None:
-        args.append(json.dumps(known))
-    queried = project._run(dataset.via_ssh(root, urlsplit(f"ssh://{host}"), args), cwd=root,
-                           stdin=Path(_archive.__file__).read_text(encoding="utf-8"))
-    if queried.returncode:
-        raise ProjectError(queried.stderr.strip() or "the SSH file could not be inspected")
-    fields = json.loads(queried.stdout)
-    if not isinstance(fields, list) or len(fields) != 2:
-        raise ValueError("invalid SSH file response")
-    stamp, digest = _version(fields[0]), fields[1]
-    if known is not None and stamp not in known and (
-        not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
-    ):
-        raise ValueError("the SSH source did not return a SHA-256 for this version")
-    return stamp, digest
-
-
 @dataclass(frozen=True)
 class Route:
-    """An address that travels with the repository, and the remote that reads it."""
+    """The addresses of one read remote. Git-annex checks presence per remote."""
 
     remote: str
-    address: str
+    addresses: tuple[str, ...]
     # git-annex keeps a previously enabled remote at its old address until verified.
     effective: bool = True
-    relative: str = ""
-    versions: tuple[Version, ...] = ()
-    etags: tuple[tuple[str, str], ...] = ()
 
     def check(self, root: Path, key: str) -> str:
-        """Check presence at the advertised address without downloading content."""
+        """Ask git-annex whether this remote can supply the key."""
         if not self.effective:
             return f"this clone has not verified the advertised address for {self.remote}"
-        if self.remote == "web":
-            try:
-                with open_url(self.address, method="HEAD") as reply:
-                    length = reply.headers.get("Content-Length")
-                    size = byte_size(key)
-                    if size is not None and length is not None and int(length) != size:
-                        return f"expected {size} bytes, server reports {length}"
-                    # A HEAD response has no message content. RFC 9530's
-                    # Repr-Digest covers the file a GET would return.
-                    digest = re.search(
-                        r"(?:^|,)\s*sha-256=:([A-Za-z0-9+/=]+):\s*(?:,|$)",
-                        reply.headers.get("Repr-Digest", ""),
-                    )
-                    if digest:
-                        actual = "sha256:" + base64.b64decode(digest[1], validate=True).hex()
-                        return "" if actual == sha256(key)[0] else "advertised SHA-256 differs"
-                    if self.etags and (reply.geturl(), reply.headers.get("ETag")) in self.etags:
-                        return ""
-                    return "reachable, but the server gives no verified version for this pin"
-            except (OSError, ValueError, ProjectError) as error:
-                return f"availability unknown: {error}"
         checked = dataset._run(
-            [*dataset.reaching(root), "annex", "checkpresentkey", key, self.remote],
-            cwd=root,
+            [*dataset.reaching(root), "annex", "checkpresentkey", key, self.remote], cwd=root,
         )
-        if checked.returncode:
-            reason = checked.stderr.strip()
-            if checked.returncode == 1 and not reason and not self.relative:
-                return "the source does not hold this version"
-            return f"availability unknown: {reason or 'the source could not be checked'}"
-        if self.relative:
-            if not self.versions:
-                return "reachable, but the file version is unverified. Repeat `lc register --ssh`."
-            try:
-                stamp, _ = ssh_version(root, self.address, self.relative)
-            except (OSError, ValueError, ProjectError) as error:
-                return f"availability unknown: {error}"
-            if stamp in self.versions:
-                return ""
-            return "the imported file version has changed"
-        return ""
+        if checked.returncode == 0:
+            return ""
+        return checked.stderr.strip() or f"git-annex could not confirm presence on {self.remote}"
 
 
 @dataclass(frozen=True)
@@ -242,7 +149,7 @@ class Pin:
         # With one copy there is no choice to make or reason to hash it twice.
         for path in candidates[:-1]:
             try:
-                stamp = _archive.version(path.stat())
+                stamp = file_version(path)
                 if cache is None or not receipt(cache, self.key, stamp).is_file():
                     read_pin(path, self.key)
             except (OSError, ProjectError):
@@ -304,15 +211,7 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
         mounts: list[Path] = []
         routes: list[Route] = []
         imports: dict[str, set[str]] = {}
-        ssh_versions: dict[tuple[str, str], list[Version]] = {}
-        etags: dict[str, list[tuple[str, str]]] = {}
         try:
-            for value in item["fields"].get("lc-ssh-version", []):
-                address, relative, replica = json.loads(value)
-                ssh_versions.setdefault((address, relative), []).append(_version(replica))
-            for value in item["fields"].get("lc-url-version", []):
-                url, final, tag = json.loads(value)
-                etags.setdefault(url, []).append((final, tag))
             for value in item["fields"].get("lc-source", []):
                 remote, relative = json.loads(value)
                 if Path(relative).is_absolute() or ".." in Path(relative).parts:
@@ -346,21 +245,12 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
             ):
                 local = here.get(remote, {})
                 active = local.get("annex-rsyncurl") or local.get("url")
-                if settings.get("type") == "rsync" and settings.get("importtree") == "yes":
-                    routes.extend(
-                        Route(remote, address, active == address, rel,
-                              tuple(ssh_versions.get((address, rel), ())))
-                        for name in imports if directories[name] == uuid
-                        for rel in sorted(imports[name])
-                    )
-                else:
-                    routes.append(Route(remote, address, active == address))
-        routes.extend(
-            Route("web", url, etags=tuple(etags.get(url, ())))
-            for copy in found
-            for url in copy.get("urls", [])
-            if url.startswith("https://")
-        )
+                routes.append(Route(remote, (address,), active == address))
+        # git-annex checks the web remote as a whole. Any of its URLs can supply the key.
+        urls = tuple(dict.fromkeys(url for copy in found for url in copy.get("urls", [])
+                                  if url.startswith("https://")))
+        if urls:
+            routes.append(Route("web", urls))
         result[key] = Pin(key, tuple(origins), tuple(dict.fromkeys(mounts)), tuple(routes))
     return result
 
@@ -439,7 +329,7 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             raise ProjectError(f"no declared or staged file at {name}")
         key = annex.get(name, "")
         pin = pins_by_key.get(key)
-        routes = [r.address for r in pin.routes] if pin else []
+        routes = [url for r in pin.routes for url in r.addresses] if pin else []
         mounts = pin.mounts if pin else ()
         if key in objects:
             state, verification = "available locally", "annex object"

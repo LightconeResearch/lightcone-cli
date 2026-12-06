@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import stat
 import subprocess
 import time
@@ -30,7 +29,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import SplitResult
 
 from lightcone.engine import github, project
 
@@ -1187,17 +1185,6 @@ def ssh_location(address: str) -> bool:
     host = r"(?:[\w.-]+@)?[\w][\w.-]*"
     pattern = rf"(?:ssh://{host}(?::[0-9]+)?/|{host}:/)[^\x00-\x1f]*"
     return re.fullmatch(pattern, address) is not None
-
-
-def via_ssh(directory: Path, endpoint: SplitResult, argv: list[str]) -> list[str]:
-    """Run argv at a repository's SSH endpoint with the project's noninteractive transport."""
-    return [
-        *shlex.split(ssh(directory)),
-        *(["-p", str(endpoint.port)] if endpoint.port else []),
-        f"{endpoint.username}@{endpoint.hostname}"
-        if endpoint.username else str(endpoint.hostname),
-        shlex.join(argv),
-    ]
 
 
 def reaching(directory: Path) -> list[str]:

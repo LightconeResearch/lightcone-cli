@@ -1,8 +1,8 @@
 """Putting a project online: its commits on GitHub, its bytes in a store.
 
 ``lc publish`` converges one statement: the repository on GitHub holds the
-current branch, the output store holds its annexed results, and each required
-input can be retrieved from an advertised source. Rerunning it is always safe.
+current branch, the output store holds its annexed results, and git-annex reports
+a read remote for each required external input. Readers verify the content on use.
 
 GitHub holds git, not the bytes git-annex keeps, so those have a home of
 their own, the *store*: the repository's own Git LFS storage, or a
@@ -36,6 +36,7 @@ git-annex's log, in a repository lc creates.
 from __future__ import annotations
 
 import re
+import shlex
 import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -74,7 +75,8 @@ class InputCheck:
 
     key: str
     results: list[str]
-    verified: list[str] = field(default_factory=list)
+    #: Each reachable remote and the addresses git-annex has recorded for it.
+    reachable: dict[str, tuple[str, ...]] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
 
 
@@ -210,8 +212,8 @@ def publish(
     report.uncommitted = len(dataset.status(root))
     dataset.enable_store(root)
     files, kinds = _files(root, report)
-    verified: dict[tuple[str, sources.Route], str] = {}
-    _verify_inputs(root, report, verified)
+    checked_routes: dict[tuple[str, sources.Route], str] = {}
+    _check_inputs(root, report, checked_routes)
     if target is None or report.failed:
         report.unsent, report.nowhere = _lacking(root, _store(root), files, kinds)
         return report
@@ -324,7 +326,7 @@ def publish(
         # Neither the log nor the commits: a commit whose bytes are not in
         # the store would reach clones as results to make again.
         return report
-    _push(root, report, target, heads or {}, verified)
+    _push(root, report, target, heads or {}, checked_routes)
     if report.failed:
         return report
     report.commits = _commits(root, theirs, report.commit)
@@ -515,7 +517,7 @@ def _commits(root: Path, theirs: str, commit: str) -> int:
 
 def _push(
     root: Path, report: PublishReport, target: github.Repository, heads: dict[str, str],
-    verified: dict[tuple[str, sources.Route], str],
+    checked_routes: dict[tuple[str, sources.Route], str],
 ) -> None:
     """Send git-annex's log, then the branch, to GitHub.
 
@@ -537,7 +539,7 @@ def _push(
         annex = dataset._git(["rev-parse", "refs/heads/git-annex"], cwd=root).strip()
         # A concurrent publication may have changed an archive's address. Verify
         # the log we actually send and pin both refspecs to the checked commits.
-        _verify_inputs(root, report, verified)
+        _check_inputs(root, report, checked_routes)
         if report.failed:
             return
         current = dataset._git(["rev-parse", "HEAD", "git-annex"], cwd=root).splitlines()
@@ -745,7 +747,12 @@ def _make_store(root: Path, wanted: _Wanted) -> None:
     far = urlsplit(wanted.location) if wanted.location.startswith("ssh://") else None
     make = ["sh", "-c", _MAKE_STORE, "sh", far.path if far else wanted.location, name, address]
     if far:
-        make = dataset.via_ssh(root, far, make)
+        make = [
+            *shlex.split(dataset.ssh(root)),
+            *(["-p", str(far.port)] if far.port else []),
+            f"{far.username}@{far.hostname}" if far.username else str(far.hostname),
+            shlex.join(make),
+        ]
     made = project._run(make, cwd=root)
     if made.returncode != 0:
         raise ProjectError(
@@ -942,28 +949,25 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
     return {path: keys[path] for path in kinds}, kinds
 
 
-def _verify_inputs(
-    root: Path, report: PublishReport, verified: dict[tuple[str, sources.Route], str],
+def _check_inputs(
+    root: Path, report: PublishReport, checked_routes: dict[tuple[str, sources.Route], str],
 ) -> None:
-    """Check each advertised version once, including routes a concurrent push brings."""
+    """Ask git-annex about each read remote, including ones a concurrent push brings."""
     external = sources.pins(root, (item.key for item in report.inputs.values()))
     for path, check in report.inputs.items():
         pin = external[check.key]
-        check.verified.clear()
+        check.reachable.clear()
         check.errors.clear()
         for route in pin.routes:
             query = pin.key, route
-            if query not in verified:
-                verified[query] = route.check(root, pin.key)
-            if failure := verified[query]:
-                check.errors[route.address] = failure
+            if query not in checked_routes:
+                checked_routes[query] = route.check(root, pin.key)
+            if failure := checked_routes[query]:
+                check.errors[" or ".join(route.addresses)] = failure
             else:
-                if route.address not in check.verified:
-                    check.verified.append(route.address)
-        for address in check.verified:
-            check.errors.pop(address, None)
+                check.reachable[route.remote] = route.addresses
         failures = ", ".join(f"{address}: {why}" for address, why in check.errors.items())
-        if not check.verified:
+        if not check.reachable:
             report.failed[path] = (
                 f"{', '.join(check.results)} needs {pin.key}: "
                 f"{failures or 'no advertised read route'}. "

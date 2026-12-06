@@ -757,7 +757,7 @@ def publish(
     Supply github.com/OWNER/NAME for a first publication. Choose --private or --public
     to create the repository and --data to declare a store for annexed outputs.
 
-    Every rebuild input must travel in Git or have a verified read route. --check
+    Every rebuild input must travel in Git or have a reachable annex remote. --check
     previews the committed dependency graph, including historical pins. A release
     copies generated content, records its locations and pushes both refs atomically.
 
@@ -872,10 +872,11 @@ def _render_publish_output(report: PublishReport, *, dry_run: bool) -> None:
     target, store = report.target, escape(report.store)
     lines = []
     for path, checked in report.inputs.items():
-        if checked.verified:
+        if checked.reachable:
             lines.append(f"  {_DONE} {escape(path)}  {escape(checked.key)}"
                          f"  required by {escape(', '.join(checked.results))}")
-            lines.extend(f"      {escape(address)}" for address in checked.verified)
+            lines.extend(f"      {escape(remote)}  {escape(' or '.join(addresses))}"
+                         for remote, addresses in checked.reachable.items())
     if report.created:
         lines.append(f"  {_DONE} created  {target}, {report.visibility}")
     if report.declared:

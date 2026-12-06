@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
-import io
 import json
 import os
 import shutil
-from collections.abc import Callable
-from email.message import Message
+import ssl
+import subprocess
+import threading
+from collections.abc import Callable, Iterator
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
-from urllib.response import addinfourl
 
 import pytest
 from click.testing import CliRunner
@@ -82,6 +83,40 @@ def archive_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_SSH_COMMAND", str(ssh))
 
 
+@pytest.fixture
+def web_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, list[str]]]:
+    """Serve the test exposure over HTTPS to real git-annex clients."""
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    config = tmp_path / "openssl.conf"
+    config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\n"
+                      "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:TRUE\n")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-config", str(config), "-subj", "/CN=127.0.0.1",
+                    "-keyout", str(key), "-out", str(cert)], capture_output=True, check=True)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    monkeypatch.setenv("GIT_SSL_CAINFO", str(cert))
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    requests: list[str] = []
+
+    class Handler(SimpleHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            requests.append(self.command)
+
+    folder = tmp_path / "web"
+    folder.mkdir()
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=folder)) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"https://127.0.0.1:{server.server_port}/raw.fits", requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_mount_is_an_independent_staged_pin_and_status_never_hashes_it(
     analysis: Callable[..., Path],
     exposure: Path,
@@ -140,35 +175,22 @@ def test_a_conflict_preserves_the_pin_shared_routes_and_other_edits(
         register(root, _URL, _PATH, sha256="0" * 64)
 
 
-def test_an_offline_mount_can_gain_a_verified_versioned_url(
-    analysis: Callable[..., Path],
-    exposure: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_an_offline_mount_can_gain_a_web_address_without_reading_it(
+    analysis: Callable[..., Path], exposure: Path, web_archive: tuple[str, list[str]],
 ) -> None:
-    monkeypatch.setenv("GIT_SSH_COMMAND", "false")
     root = analysis(_SPEC)
-    register(root, str(exposure), _PATH, ssh="archive.test")
+    register(root, str(exposure), _PATH)
     key = dataset.annexed(root)[_PATH]
+    url, requests = web_archive
     digest = hashlib.sha256(exposure.read_bytes()).hexdigest()
     exposure.unlink()
-    with patch("lightcone.engine.sources.open_url", side_effect=AssertionError("download")):
-        register(root, _URL, _PATH, sha256=digest)
-        register(root, _URL, _PATH)
-    assert {route.remote for route in sources.pins(root, [key])[key].routes} == {
-        "survey-ssh",
-        "web",
-    }
-    alt = _URL + "?download=1"
-    with patch.object(sources, "open_url",
-                      return_value=addinfourl(io.BytesIO(b"forgery!\n"), Message(), alt)):
-        with pytest.raises(ProjectError, match="does not match"):
-            register(root, alt, _PATH)
-    with patch.object(sources, "open_url",
-                      return_value=addinfourl(io.BytesIO(b"exposure\n"), Message(), alt)) as get:
-        register(root, alt, _PATH)
-        get.assert_called_once()
+    register(root, url, _PATH, sha256=digest)
+    register(root, url, _PATH)
+    register(root, url + "?alternate", _PATH)
+    assert not requests
     assert not dataset.locations(root, [key])
-    assert {r.address for r in sources.pins(root, [key])[key].routes} >= {_URL, alt}
+    (web,) = sources.pins(root, [key])[key].routes
+    assert web.remote == "web" and set(web.addresses) == {url, url + "?alternate"}
 
 
 def test_workers_and_reruns_verify_registered_bytes_without_fetching(
@@ -248,7 +270,7 @@ def test_probe_verifies_the_mount_on_its_worker_and_leaves_the_reference(
     assert not dataset.locations(root, list(dataset.annexed(root).values()))
 
 
-def test_release_verifies_the_imported_version_and_sends_only_outputs(
+def test_release_checks_archive_presence_and_a_reader_rejects_replaced_bytes(
     analysis: Callable[..., Path],
     exposure: Path,
     inline: None,
@@ -284,16 +306,18 @@ def test_release_verifies_the_imported_version_and_sends_only_outputs(
     # Native git-annex uses the advertised alias and original name in a fresh clone.
     dataset._git(["annex", "get", "--from=survey-ssh", "--", _PATH], cwd=clone)
     assert (clone / _PATH).read_bytes() == exposure.read_bytes()
-    refs = dataset._git(["show-ref"], cwd=github.at("alice/analysis"))
+    dataset._git(["annex", "drop", "--force", "--", _PATH], cwd=clone)
     original_time = exposure.stat().st_mtime_ns
     exposure.write_bytes(b"forgery!\n")
     os.utime(exposure, ns=(original_time, original_time))
     (root / "notes").write_text("release 2")
     dataset.save(root, ["notes"], "another release")
     for check in (True, False):
-        failed = publish.publish(root, check=check)
-        assert not failed.ok and "version has changed" in failed.failed[_PATH]
-    assert dataset._git(["show-ref"], cwd=github.at("alice/analysis")) == refs
+        assert publish.publish(root, check=check).ok
+    attempted = dataset._run(["-c", "annex.verify=true", "annex", "get", "--from=survey-ssh",
+                              "--", _PATH], cwd=clone)
+    assert attempted.returncode != 0
+    assert not dataset.locations(clone, [key])
 
 
 def test_a_concurrent_change_to_the_advertised_route_keeps_the_release_back(
@@ -443,11 +467,19 @@ def test_a_metadata_only_producer_checkout_registers_its_durable_ssh_holder(
     dataset._git(["remote", "set-url", "origin", f"ssh://archive.test{producer}"], cwd=clone)
     key = dataset.keys(producer, ["HEAD:flat.fits"])["HEAD:flat.fits"]
     assert content.annex_key(clone / "flat.fits") == key and not (clone / "flat.fits").is_file()
-    register(root, str(clone / "flat.fits"), _PATH)
+    dataset._git(["annex", "drop", "--force", "--key", key], cwd=producer)
+    with patch.object(project, "_run", wraps=project._run) as commands:
+        register(root, str(clone / "flat.fits"), _PATH)
+    assert all(call.args[0][0] == "git" for call in commands.call_args_list)
+    assert all("checkpresentkey" not in call.args[0] for call in commands.call_args_list)
     assert dataset.is_annexed(clone) is initialized
     assert not dataset.locations(root, [key]) and not dataset.stores(root)
     (endpoint,) = sources.pins(root, [key])[key].routes
-    assert endpoint.address == f"ssh://archive.test{producer}"
+    assert endpoint.addresses == (f"ssh://archive.test{producer}",)
+    assert endpoint.check(root, key)
+    flat = tmp_path / "flat"
+    flat.write_bytes(b"flat")
+    dataset._git(["annex", "setkey", key, str(flat)], cwd=producer)
     assert not endpoint.check(root, key)
     # The temporary producer checkout is gone. Fetch uses the durable endpoint for this key.
     clone.rename(tmp_path / "retired-checkout")
@@ -487,8 +519,11 @@ def test_a_changed_mount_requires_an_explicit_fetch_from_a_working_alternate(
     tmp_path: Path,
     inline: None,
     monkeypatch: pytest.MonkeyPatch,
+    web_archive: tuple[str, list[str]],
 ) -> None:
     root = analysis(_SPEC)
+    url, _ = web_archive
+    dataset._git(["config", "annex.security.allowed-ip-addresses", "127.0.0.1"], cwd=root)
     server = tmp_path / "on-server"
     shutil.copytree(exposure.parents[1], server)
     address = f"archive.test:{server}"
@@ -499,17 +534,19 @@ def test_a_changed_mount_requires_an_explicit_fetch_from_a_working_alternate(
     assert facts["mounts"] == [str(exposure)] and facts["routes"] == [address]
     dataset.save(root, [root], "input")
     key = dataset.annexed(root)[_PATH]
-    register(root, _URL, _PATH, sha256=hashlib.sha256(exposure.read_bytes()).hexdigest())
+    register(root, url, _PATH, sha256=hashlib.sha256(exposure.read_bytes()).hexdigest())
     exposure.write_bytes(b"forgery!\n")
     blocked = materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID)
     assert blocked.failed == ["spectrum"] and key in str(blocked.warnings)
     assert "lc fetch" in str(blocked.warnings)
     assert not dataset.locations(root, [key])
-    with patch.object(sources, "open_url", side_effect=OSError("HTTPS denied")) as query:
+    with patch.object(dataset, "_run", wraps=dataset._run) as commands:
         release = publish.publish(root, check=True)
-    assert release.ok and release.inputs[_PATH].verified
-    assert "HTTPS denied" in str(release.warnings)
-    query.assert_called_once_with(_URL, method="HEAD")
+    assert release.ok and release.inputs[_PATH].reachable == {"survey-ssh": (address,)}
+    assert url in str(release.warnings)
+    queries = [call.args[0][-2:] for call in commands.call_args_list
+               if "checkpresentkey" in call.args[0]]
+    assert sorted(queries) == sorted([[key, "survey-ssh"], [key, "web"]])
     assert materialize.fetch(root, ["raw"]).fetched == ["raw"]
     assert dataset.locations(root, [key])[key].read_bytes() == b"exposure\n"
     assert materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID).ok
@@ -523,12 +560,12 @@ def test_a_trusted_url_stages_just_its_rule_and_does_not_download(
     attr.write_text(attr.read_text() + "# user edit\n")
     name = "renamed [1].fits"
     digest = hashlib.sha256(b"flat").hexdigest()
-    with patch.object(sources, "open_url") as opened:
-        opened.return_value.__enter__.return_value.headers = {"Content-Length": "4"}
+    with patch.object(project, "_run", wraps=project._run) as commands:
         register(root, _URL, name, sha256=digest)
-        opened.assert_called_once_with(_URL, method="HEAD")
-    assert dataset.annexed(root)[name] == f"SHA256-s4--{digest}"
-    assert not dataset.locations(root, [f"SHA256-s4--{digest}"])
+    assert all("addurl" not in call.args[0] for call in commands.call_args_list)
+    key = dataset.annexed(root)[name]
+    assert key == f"SHA256--{digest}"
+    assert not dataset.locations(root, [key])
     assert "user edit" in attr.read_text()
     assert "user edit" not in dataset._git(["show", ":.gitattributes"], cwd=root)
     for path, want in ((name, "anything"), ("renamed 1.fits", "nothing")):
@@ -640,81 +677,85 @@ def test_an_ssh_fetch_can_be_retried_after_access_is_restored(
     assert (clone / _PATH).read_bytes() == exposure.read_bytes()
 
 
-def test_an_offline_ssh_registration_needs_version_evidence_before_release(
+def test_ssh_registration_only_advertises_the_directory(
     analysis: Callable[..., Path], exposure: Path, archive_ssh: None,
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     root = analysis(_SPEC)
+    log = tmp_path / "ssh-attempts"
+    server = tmp_path / "srv/survey"
+    address = f"archive.test:{server}"
+    sentinel = tmp_path / "offline/ssh"
+    sentinel.parent.mkdir()
+    sentinel.write_text('#!/bin/sh\necho called >> "$LC_SSH_TRACE"\nexit 255\n')
+    sentinel.chmod(0o755)
     with monkeypatch.context() as offline:
-        offline.setenv("GIT_SSH_COMMAND", "false")
-        register(root, str(exposure), _PATH, ssh="archive.test")
+        offline.setenv("LC_SSH_TRACE", str(log))
+        offline.setenv("GIT_SSH_COMMAND", str(sentinel))
+        offline.setenv("PATH", str(sentinel.parent) + os.pathsep + os.environ["PATH"])
+        register(root, str(exposure), _PATH, ssh=address)
+        assert not log.exists()
     dataset.save(root, [root], "advertise the offline archive")
-    assert "unverified" in publish.publish(root, check=True).failed[_PATH]
-    register(root, str(exposure), _PATH, ssh="archive.test")
-    assert publish.publish(root, check=True).inputs[_PATH].verified == [
-        f"archive.test:{exposure.parents[1]}"
-    ]
+    shutil.copytree(exposure.parents[1], server)
+    check = publish.publish(root, check=True)
+    assert check.inputs[_PATH].reachable == {"survey-ssh": (address,)}
 
 
-@pytest.mark.parametrize("with_size", [True, False])
+@pytest.mark.parametrize("trusted", [True, False])
 def test_a_url_first_pin_gains_a_native_archive_and_keeps_its_url(
-    with_size: bool, analysis: Callable[..., Path], exposure: Path, archive_ssh: None,
-    tmp_path: Path,
+    trusted: bool, analysis: Callable[..., Path], exposure: Path, archive_ssh: None,
+    tmp_path: Path, web_archive: tuple[str, list[str]],
 ) -> None:
     root = analysis(_SPEC)
+    url, requests = web_archive
+    dataset._git(["config", "annex.security.allowed-ip-addresses", "127.0.0.1"], cwd=root)
+    (tmp_path / "web/raw.fits").write_bytes(exposure.read_bytes())
     digest = hashlib.sha256(exposure.read_bytes()).hexdigest()
-    with patch.object(sources, "open_url") as head:
-        headers = {"Content-Length": "9"} if with_size else {}
-        head.return_value.__enter__.return_value.headers = headers
-        register(root, _URL, _PATH, sha256=digest)
+    register(root, url, _PATH, sha256=digest if trusted else "")
+    assert ("GET" in requests) is (not trusted)
     original = dataset.annexed(root)[_PATH]
+    if not trusted:
+        another = "references/one [v1].fits"
+        register(root, url, another)
+        assert dataset.annexed(root)[another] == original
+        assert (root / another).read_bytes() == exposure.read_bytes()
     register(root, str(exposure), _PATH, ssh="archive.test")
     key = dataset.annexed(root)[_PATH]
-    if with_size:
+    if not trusted:
         assert key == original
     assert sources.sha256(key)[0] == sources.sha256(original)[0]
     routes = sources.pins(root, [key])[key].routes
     assert {route.remote for route in routes} == {"web", "survey-ssh"}
-    assert not dataset.locations(root, [key])
     dataset.save(root, [root], "two independent read routes")
     clone = clone_of(root, tmp_path)
     dataset._git(["annex", "get", "--from=survey-ssh", "--", _PATH], cwd=clone)
     assert (clone / _PATH).read_bytes() == exposure.read_bytes()
 
 
-def test_https_publication_requires_evidence_of_the_exact_bytes(
-    analysis: Callable[..., Path], exposure: Path, inline: None,
+def test_native_web_presence_is_enough_for_release_and_get_checks_the_bytes(
+    analysis: Callable[..., Path], exposure: Path, web_archive: tuple[str, list[str]],
+    tmp_path: Path,
 ) -> None:
     root = analysis(_SPEC)
+    url, requests = web_archive
+    dataset._git(["config", "annex.security.allowed-ip-addresses", "127.0.0.1"], cwd=root)
     register(root, str(exposure), _PATH)
-    digest = hashlib.sha256(exposure.read_bytes()).digest()
-    register(root, _URL, _PATH, sha256=digest.hex())
-    dataset.save(root, [root], "publish through HTTPS")
-    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    with patch.object(sources, "open_url") as query:
-        reply = query.return_value.__enter__.return_value
-        reply.headers = {"Content-Length": "9", "ETag": '"new"'}
-        assert "no verified version" in publish.publish(root, check=True).failed[_PATH]
-        reply.headers["Content-Digest"] = f"sha-256=:{base64.b64encode(digest).decode()}:"
-        assert not publish.publish(root, check=True).ok
-        reply.headers["Repr-Digest"] = reply.headers["Content-Digest"]
-        assert publish.publish(root, check=True).inputs[_PATH].verified == [_URL]
-        reply.headers["Repr-Digest"] = "sha-256=:" + base64.b64encode(bytes(32)).decode() + ":"
-        assert "SHA-256 differs" in publish.publish(root, check=True).failed[_PATH]
-
-    alt = _URL + "?alternate"
-    headers = Message()
-    headers["ETag"] = '"known"'
-    with patch.object(sources, "open_url",
-                      return_value=addinfourl(io.BytesIO(exposure.read_bytes()), headers, alt)):
-        register(root, alt, _PATH)
-    with patch.object(sources, "open_url") as head:
-        reply = head.return_value.__enter__.return_value
-        reply.geturl.return_value = alt
-        reply.headers = {"ETag": '"known"'}
-        assert publish.publish(root, check=True).inputs[_PATH].verified == [alt]
-        reply.headers["ETag"] = 'W/"known"'
-        assert not publish.publish(root, check=True).ok
+    register(root, url, _PATH)
+    register(root, url + "/absent", _PATH)
+    assert not requests
+    dataset.save(root, [root], "web addresses for the pinned exposure")
+    key = dataset.annexed(root)[_PATH]
+    assert _PATH in publish.publish(root, check=True).failed
+    (tmp_path / "web/raw.fits").write_bytes(b"forgery!\n")
+    report = publish.publish(root, check=True)
+    assert report.ok and set(report.inputs[_PATH].reachable["web"]) == {url, url + "/absent"}
+    assert "GET" not in requests
+    attempt = dataset._run(["-c", "annex.verify=true", "annex", "get", "--from=web",
+                            "--", _PATH], cwd=root)
+    assert attempt.returncode != 0 and not dataset.locations(root, [key])
+    (tmp_path / "web/raw.fits").write_bytes(exposure.read_bytes())
+    dataset._git(["annex", "get", "--from=web", "--", _PATH], cwd=root)
+    assert (root / _PATH).read_bytes() == exposure.read_bytes()
 
 
 def test_a_fresh_clone_can_extend_an_archive_and_distinguish_two_raw_directories(

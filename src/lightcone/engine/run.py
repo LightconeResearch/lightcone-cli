@@ -48,7 +48,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from lightcone.engine import (
-    _archive,
     container,
     content,
     dataset,
@@ -166,11 +165,11 @@ def _probe(
     for name, key in pins.items():
         path = runtime.root / name
         try:
-            stamp = _archive.version(path.stat())
+            stamp = sources.file_version(path)
             marker = sources.receipt(cache, key, stamp)
             if not marker.is_file():
                 sources.read_pin(path, key)
-                if _archive.version(path.stat()) != stamp:
+                if sources.file_version(path) != stamp:
                     raise ProjectError("the file changed during verification")
                 sources.remember(marker)
             paths.append(path.resolve(strict=True))
