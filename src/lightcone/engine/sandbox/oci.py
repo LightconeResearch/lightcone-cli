@@ -8,6 +8,12 @@ image itself is the OS baseline and the exec set — everything present in
 it was declared, which is why the containerized policy carries no
 baseline and no exec tier to translate.
 
+A mount table can also show a file at another place than its own, which
+no host mechanism can: the backend's ``over``, how a probe is shown the
+bytes of a file the project holds only a stand-in for. It is the
+backend's and no part of the policy, which says what a command may
+touch under every mechanism.
+
 Unlike the host mechanisms, this wrap owns the whole command line
 (``contains_prefix``): the ``uv run`` hop executes *inside* the world
 being entered, and the env overlay is applied through the runtime's own
@@ -62,6 +68,14 @@ class OCIBackend:
     #: resolved by the caller so the wrap stays a pure function of its
     #: fields (``--userns=keep-id`` / ``--user uid:gid``).
     user_flags: tuple[str, ...] = ()
+    #: Files shown read-only at another place than their own, each as
+    #: ``(file, place)``. A place has to hold a file already, which the
+    #: mount covers: a runtime makes a missing one, in the tree the place
+    #: is in, and follows a link there to do it (measured, podman with
+    #: runc: the container does not start when that tree is read-only).
+    #: No place may be a mount of the policy's as well: a runtime refuses
+    #: two mounts of one destination (measured).
+    over: tuple[tuple[Path, Path], ...] = ()
     contains_prefix: bool = True
 
     @property
@@ -75,7 +89,8 @@ class OCIBackend:
         Pure: no temporary files, no file descriptors, no global state.
         Read roots mount ``:ro`` before write roots mount ``:rw``, so a
         writable directory nested in a read-only tree lands in the order
-        the runtimes resolve natively. ``/tmp`` is a fresh tmpfs (the
+        the runtimes resolve natively, and ``over`` after both, since a
+        place may lie in either. ``/tmp`` is a fresh tmpfs (the
         policy's ``tmp_home`` is a bind inside it), ``/dev/shm`` gets a
         real size because the 64 MB default is a scientific-workload
         footgun, and the environment is an allowlist — the policy's
@@ -97,6 +112,7 @@ class OCIBackend:
         # host-layout collision `_write_roots` documents for direct mode.
         mounts = [f"--volume={path.resolve()}:{path}:ro" for path in policy.read]
         mounts += [f"--volume={path.resolve()}:{path}:rw" for path in policy.write]
+        mounts += [f"--volume={file}:{place}:ro" for file, place in self.over]
         gpu_mask = policy.env.get("CUDA_VISIBLE_DEVICES", "")
         environment = dict(policy.env)
         if not gpu_mask:

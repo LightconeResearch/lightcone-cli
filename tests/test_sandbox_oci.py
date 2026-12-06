@@ -117,6 +117,27 @@ def test_reads_mount_ro_and_writes_mount_rw(root: Path, policy: Policy) -> None:
     )
 
 
+def test_a_file_shown_at_another_place_mounts_over_it_read_only(
+    root: Path, policy: Policy, tmp_path: Path
+) -> None:
+    """The one thing only a mount table says: a file's bytes at another
+    file's place. After the policy's own mounts, since the place may lie
+    in the read-only tree or in the writable directory nested in it."""
+    stored = tmp_path / "store" / "object"
+    places = (root / "data" / "survey.fits", root / "results" / "earlier.h5")
+    backend = OCIBackend(
+        runtime="podman", image_id=_IMAGE_ID, workdir=root,
+        over=tuple((stored, place) for place in places),
+    )
+    argv = backend.wrap(policy, ["true"])
+    results = root / "results"
+    for place in places:
+        assert argv.index(f"--volume={stored}:{place}:ro") > argv.index(
+            f"--volume={results.resolve()}:{results}:rw"
+        )
+    assert not [arg for arg in _backend(root).wrap(policy, ["true"]) if str(stored) in arg]
+
+
 def test_a_symlinked_input_mounts_at_its_declared_path(root: Path, tmp_path: Path) -> None:
     """The HPC case: `/data` is a symlink into a shared store. The bind's
     source must be the real file, but the destination is the path the

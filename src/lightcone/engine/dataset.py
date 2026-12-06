@@ -20,11 +20,11 @@ from __future__ import annotations
 
 import json
 import os
-import posixpath
 import re
+import stat
 import subprocess
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -155,7 +155,9 @@ def annex_filter_required(directory: Path) -> bool:
 # =============================================================================
 
 
-def status(directory: Path, *, untracked_files: bool = False) -> list[tuple[str, str]]:
+def status(
+    directory: Path, paths: Sequence[str] = (), *, untracked_files: bool = False
+) -> list[tuple[str, str]]:
     """List *directory*'s uncommitted changes.
 
     Honours ``.gitignore``, so ``.venv/`` never counts; ``data/`` and
@@ -165,54 +167,44 @@ def status(directory: Path, *, untracked_files: bool = False) -> list[tuple[str,
     Untracked files count whatever ``status.showUntrackedFiles`` says:
     set to ``no``, in the repository or in the user's own config, it
     would hide a file a recipe reads but no commit holds. The setting is
-    passed on the command line, which is also what reaches the ``git
-    status`` git runs inside each submodule.
-
-    A submodule counts as changed whenever its commit, its files or its
-    untracked files differ, whatever ``.gitmodules`` asks git to ignore:
-    a recipe that reads from it would otherwise run on bytes the commit
-    does not name.
-
-    Scoped to *directory* and reported relative to it, both deliberately.
-    A project can sit inside a larger repository — ``lc init subdir/``
-    adopts an enclosing work tree rather than nesting a new one — and
-    porcelain otherwise covers that whole tree and names paths from *its*
-    root: an edit somewhere else in the repository would refuse every run,
-    and lc's own writes would arrive as ``subdir/results/…``, which no
-    caller sorting by path class can recognise.
+    passed on the command line.
 
     Read NUL-separated and with renames off, so each entry is one path as
     it is on disk: git otherwise quotes a name holding a space or an
     accent, and pairs a renamed file with where it came from.
 
+    git calls a file modified without reading it when its size is not the
+    one its index has (measured). A stand-in is in that state once
+    git-annex has filled it in while another git command held the index,
+    as a ``git add`` of the same bytes elsewhere does, and stays in it
+    until :func:`restage`. So where git calls a file modified, git-annex
+    is asked to put the index right, and git is asked again. Never ``git
+    diff``: it runs the clean filter on a file that did change, which
+    hashes it and copies it into the annex (measured).
+
     Args:
-        directory: The project to inspect.
+        directory: The project, the top of its repository.
+        paths: The files to ask about, from the project root, each taken
+            literally; all of them when empty.
         untracked_files: List each untracked file, where git otherwise
             names only the outermost untracked folder — for a caller that
             sorts changes by whose files they are.
 
     Returns:
-        ``(status code, path)`` for each change, paths relative to
-        *directory*, empty when clean. An untracked folder is one entry
-        ending in ``/``, and a wholly untracked project collapses to
-        ``.``, which is git's own summary of it and what the caller would
-        tell the user to add.
+        ``(status code, path)`` for each change, from the project root,
+        empty when clean. An untracked folder is one entry ending in ``/``.
     """
-    prefix = _git(["rev-parse", "--show-prefix"], cwd=directory).strip()
-    listed = _git(
-        [
-            "-c", f"status.showUntrackedFiles={'all' if untracked_files else 'normal'}",
-            "status", "--porcelain", "-z", "--no-renames", "--ignore-submodules=none",
-            "--", ".",
-        ],
-        cwd=directory,
-    )  # fmt: skip
-    changes = []
-    for entry in filter(None, listed.split("\0")):
-        path = posixpath.relpath(entry[3:], prefix or ".")
-        # An untracked folder keeps the slash that says it is one.
-        changes.append((entry[:2], f"{path}/" if entry.endswith("/") and path != "." else path))
-    return changes
+    argv = [
+        "--literal-pathspecs",
+        "-c", f"status.showUntrackedFiles={'all' if untracked_files else 'normal'}",
+        "status", "--porcelain", "-z", "--no-renames", "--", *paths,
+    ]  # fmt: skip
+    listed = _git(argv, cwd=directory)
+    # Asked of git-annex only where it is set up: asking sets it up.
+    if "\0 M " in f"\0{listed}" and is_annexed(directory):
+        restage(directory)
+        listed = _git(argv, cwd=directory)
+    return [(entry[:2], entry[3:]) for entry in filter(None, listed.split("\0"))]
 
 
 def require_committer(directory: Path) -> None:
@@ -357,6 +349,7 @@ def save(
     *,
     annexed: Iterable[Path] = (),
     in_git: Iterable[Path] = (),
+    named: Mapping[Path, tuple[str, int]] | None = None,
 ) -> bool:
     """Commit *paths*.
 
@@ -379,6 +372,14 @@ def save(
     reach declared inputs instead, which a researcher adds with their own
     `git add` and whose tools very much do open files for update, so it is
     passed per-add and never written to the repository's config.
+
+    A command of the researcher's does write a result in place, in the
+    project or in a probe, which shows it the same file. So what *annexed*
+    names is left read-only once committed: writing it in place is
+    refused, and removing it to write it again leaves the object as it
+    was. The file and its object are one, so this is the mode git-annex
+    gives any object it keeps. Nothing lc runs makes it writable again;
+    of git-annex's own commands a ``fsck`` of the clone does (measured).
 
     ``annex.dotfiles`` is set for the same reason ``annex.thin`` is:
     without it, git-annex routes any file under a dot-directory to git
@@ -418,6 +419,7 @@ def save(
         message: The commit message.
         annexed: Files among *paths* whose bytes have to go to the annex.
         in_git: Files among *paths* that have to stay in git.
+        named: Expected result hashes and sizes, checked against what was staged.
 
     Returns:
         False if there was nothing to commit.
@@ -451,6 +453,21 @@ def save(
                  for path in to_annex if not key.get(path)]
         wrong += [f"{path} was staged in the annex, where a clone with no content cannot read it"
                   for path in to_git if key.get(path)]
+        for path, expected in (named or {}).items():
+            stored = key.get(_rel(directory, path), "")
+            if not stored:
+                continue  # already named by the storage routing check
+            sha = re.match(r"SHA256E?-s([0-9]+)--([0-9a-f]{64})(?:\.|$)", stored)
+            if sha:
+                actual = (f"sha256:{sha[2]}", int(sha[1]))
+            else:
+                from lightcone.engine.content import digest_file
+
+                actual = digest_file(locations(directory, [stored])[stored])
+            if actual != expected:
+                wrong.append(
+                    f"{_rel(directory, path)} was staged with bytes its record does not name"
+                )
         if wrong:
             _git(["reset", "-q", "--", *relative], cwd=directory)
             raise project.ProjectError(
@@ -462,13 +479,37 @@ def save(
     # The annex config rides on the commit too: a partial commit takes
     # the paths' content through the clean filter again, and without the
     # flags that pass would route the bytes by stock rules.
-    _git([*annex, "commit", "-q", "-m", message, "--", *relative], cwd=directory)
+    committed = _run([*annex, "commit", "-q", "-m", message, "--", *relative], cwd=directory)
+    if committed.returncode != 0:
+        _git(["reset", "-q", "--", *relative], cwd=directory)
+        raise project.ProjectError(f"git could not commit the result: {committed.stderr.strip()}")
+    for kept in (directory / name for name in to_annex):
+        kept.chmod(stat.S_IMODE(kept.stat().st_mode) & ~0o222)
     _git(
         ["annex", "sync", "-q", "--only-annex", "--no-pull", "--no-push", "--no-content",
          "--no-commit"],
         cwd=directory,
     )  # fmt: skip
     return True
+
+
+def restage(directory: Path) -> None:
+    """Have git see as unchanged each stand-in git-annex filled in under a ``git add``.
+
+    The add of a result brings its bytes into the annex, and git-annex
+    gives them to every other stand-in for the same bytes, a result that
+    came out identical in another universe say. The add holds the index,
+    so git-annex leaves it as it was, and ``git status`` shows those files
+    modified until git-annex is asked to put it right: neither its sync
+    nor ``smudge --update`` does (measured). A file that did change stays
+    modified, unread. While another git command holds the index this does
+    nothing, and says nothing (measured): :func:`status` asks again
+    whenever it matters.
+
+    Args:
+        directory: The repository root.
+    """
+    project._run(["git", "annex", "restage"], cwd=directory)
 
 
 def restore(directory: Path, paths: Iterable[Path | str]) -> None:
@@ -856,21 +897,24 @@ def confirm(directory: Path, remote: str, declared: dict[str, str]) -> None:
     _git(["annex", "verifyremote", remote, "--safe", code[1]], cwd=directory)
 
 
-def annexed(directory: Path, commit: str) -> dict[str, str]:
-    """List the files of *commit* that git-annex keeps the bytes of.
+def annexed(directory: Path, commit: str | None = None) -> dict[str, str]:
+    """List the files git-annex keeps the bytes of.
 
-    Asked of the commit, not of the working tree: what is published is
-    what the commit names, whatever has been edited since.
+    Those of *commit*, whatever has been edited since: what is published
+    is what the commit names. With none, those of the working tree, as
+    its index has them, which a repository with no commit yet answers
+    too (measured).
 
     Args:
         directory: The repository root.
-        commit: The commit.
+        commit: The commit, or None for the working tree.
 
     Returns:
         Each such file, from the top of the repository → the key
         git-annex keeps its bytes under.
     """
-    listed = _git(["annex", "find", f"--branch={commit}", "--anything", "--json"], cwd=directory)
+    where = [f"--branch={commit}"] if commit else []
+    listed = _git(["annex", "find", *where, "--anything", "--json"], cwd=directory)
     return {
         entry["file"]: entry["key"]
         for entry in map(json.loads, filter(None, listed.splitlines()))
@@ -1187,7 +1231,9 @@ _MANY = 1000
 _PATIENCE = 60.0
 
 
-def _run(argv: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run(
+    argv: list[str], *, cwd: Path, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run git, waiting out another git command's hold on the index.
 
     git refuses a second writer of the index at once, and the project's
@@ -1197,7 +1243,7 @@ def _run(argv: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
     """
     deadline = time.monotonic() + _PATIENCE
     while True:
-        proc = project._run(["git", *argv], cwd=cwd)
+        proc = project._run(["git", *argv], cwd=cwd, stdin=stdin)
         if (
             proc.returncode == 0
             or "index.lock" not in (proc.stderr or "")
@@ -1255,3 +1301,94 @@ def _rel(directory: Path, path: Path | str) -> str:
     if resolved.is_absolute():
         resolved = resolved.relative_to(directory.resolve())
     return resolved.as_posix()
+
+
+# Filters and hooks must never populate a linked execution worktree.
+PLAIN = [
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "filter.annex.smudge=",
+    "-c", "filter.annex.clean=",
+    "-c", "filter.annex.process=",
+    "-c", "filter.annex.required=false",
+    "-c", "filter.lfs.smudge=",
+    "-c", "filter.lfs.clean=",
+    "-c", "filter.lfs.process=",
+    "-c", "filter.lfs.required=false",
+]  # fmt: skip
+
+
+def plain_env(ambient: Mapping[str, str]) -> dict[str, str]:
+    """Give :data:`PLAIN` as environment, for every git a command runs by itself.
+
+    Numbered after whatever configuration *ambient* already gives git that
+    way: a CI's ``safe.directory``, or the address its credentials are for.
+
+    Args:
+        ambient: The environment the command would otherwise run in.
+
+    Returns:
+        The variables to add to it.
+    """
+    given = ambient.get("GIT_CONFIG_COUNT", "")
+    first = int(given) if given.isdigit() else 0
+    options = [option.split("=", 1) for option in PLAIN[1::2]]
+    return {
+        "GIT_CONFIG_COUNT": str(first + len(options)),
+        **{f"GIT_CONFIG_KEY_{first + n}": key for n, (key, _) in enumerate(options)},
+        **{f"GIT_CONFIG_VALUE_{first + n}": value for n, (_, value) in enumerate(options)},
+    }
+
+
+def beside(directory: Path) -> list[Path]:
+    """Name the repositories on this machine that this clone has as remotes.
+
+    A store in a directory of a cluster's filesystem is one, and so is
+    another clone on the same disk. What one holds can be read where it
+    is (:func:`locations`, asked there), with nothing transferred. Only a
+    remote git-annex has an id for counts: asked in a repository it was
+    never set up in, it refuses (measured). A remote at an address, ssh
+    or https, is no folder here, and a special remote has no address in a
+    clone's configuration at all.
+
+    Args:
+        directory: The repository root.
+
+    Returns:
+        Each such repository's folder, resolved, in the order of its
+        remote's name.
+    """
+    here = _configured(directory)
+    return [
+        (directory / url).resolve()
+        for name in sorted(_remotes(directory).values())
+        if (url := here[name].get("url", "").removeprefix("file://"))
+        and (directory / url).is_dir()
+    ]
+
+
+def locations(directory: Path, keys: Sequence[str]) -> dict[str, Path]:
+    """Ask git-annex for the local filename of each exact content key.
+
+    Asked in a repository this clone only reads, it answers the same and
+    writes nothing there (measured, in one it may not write to).
+
+    Args:
+        directory: The repository owning the object store.
+        keys: Keys, deduplicated by the caller.
+
+    Returns:
+        Existing content files by key. Absent objects have no local filename.
+    """
+    if not keys:
+        return {}
+    asked = project._run(
+        ["git", "annex", "contentlocation", "--batch"], cwd=directory,
+        stdin="".join(f"{key}\n" for key in keys),
+    )
+    if asked.returncode != 0:
+        raise project.ProjectError(f"`git annex contentlocation` failed:\n{asked.stderr.strip()}")
+    return {
+        key: path.resolve()
+        for key, name in zip(keys, asked.stdout.splitlines(), strict=True)
+        if name and (path := directory / name).is_file()
+    }

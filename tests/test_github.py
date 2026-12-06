@@ -119,10 +119,12 @@ def test_gh_is_asked_only_where_it_is_installed_and_gives_its_token(
 
     monkeypatch.setattr(github, "has_gh", lambda: True)
     monkeypatch.setattr(
-        project, "_run", lambda argv, *, cwd: MagicMock(returncode=0, stdout="from-gh\n")
+        project, "_run", lambda argv, *, cwd, **_: MagicMock(returncode=0, stdout="from-gh\n")
     )
     assert github.token(tmp_path) == "from-gh"
-    monkeypatch.setattr(project, "_run", lambda argv, *, cwd: MagicMock(returncode=1, stdout=""))
+    monkeypatch.setattr(
+        project, "_run", lambda argv, *, cwd, **_: MagicMock(returncode=1, stdout="")
+    )
     assert github.token(tmp_path) is None
 
 

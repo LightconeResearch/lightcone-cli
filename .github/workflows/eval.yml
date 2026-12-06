@@ -58,7 +58,16 @@ jobs:
         # an end user's would.
         run: |
           uv tool install --python 3.12 "$GITHUB_WORKSPACE"
-          uv tool install --python 3.12 "astra-tools$(grep -oP '"astra-tools\K[^"]+' pyproject.toml)"
+          python3 - <<'PYTHON'
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          dependencies = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
+          tools = next(dep for dep in dependencies if dep.startswith("astra-tools"))
+          spec = next(dep for dep in dependencies if dep.startswith("astra-spec"))
+          subprocess.run(["uv", "tool", "install", "--python", "3.12", "--with", spec, tools], check=True)
+          PYTHON
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Install Claude Code + astra plugin

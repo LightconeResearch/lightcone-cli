@@ -1,11 +1,9 @@
 """The specification's ways of composing analyses, run end to end.
 
-An analysis declares others: by path, to drive one or read the results of
-its universes, or with a `commit`, to read the results it had there, from
-the project's own history or another repository's. Each is run here on a
-real project, and what it leaves is looked at: where each result's bytes
-and record are, what each recipe read, and that ASTRA's checker finds it
-all unchanged afterwards.
+An analysis declares sub-analyses by path, or reads another commit of the
+project's own history. Each runs on a real project: we check where its
+results and records land, what each recipe read, and whether ASTRA finds
+it all unchanged afterwards.
 """
 
 from __future__ import annotations
@@ -19,12 +17,12 @@ from pathlib import Path
 import pytest
 from conftest import CLUSTER_ID, FIRST, clone_of, since
 
-from lightcone.engine import dataset, plan, templates, worker
+from lightcone.engine import dataset, plan, staging, templates, worker
 from lightcone.engine import materialize as engine
 from lightcone.engine.project import ProjectError, child_env
 
 #: An analysis another declares: an output per universe, which says where
-#: its recipe ran, and a universe of its own.
+#: its recipe ran.
 _STAGE = """
 spec_version: "0.1.0"
 decisions:
@@ -37,13 +35,9 @@ outputs:
     decisions: [d]
     recipe:
       command: echo {decisions.d} > {output} && pwd >> {output}
-universes:
-  v1:
-    decisions: {d: b}
 """
 
-#: A project that drives `stage` in a universe of its own, and reads the
-#: result `stage` makes in its own.
+#: The root defines every universe, and reads `stage` with and without a pin.
 _DRIVES = """
 spec_version: "0.1.0"
 analyses:
@@ -58,6 +52,8 @@ outputs:
 universes:
   u1:
     decisions: {stage.d: a}
+  v1:
+    decisions: {stage.d: b}
 """
 
 
@@ -68,14 +64,12 @@ def _lines(path: Path) -> list[str]:
 # ---- analyses declared by path ------------------------------------------------
 
 
-def test_a_declared_analysis_is_built_in_its_own_folder_driven_or_not(
+def test_sub_analysis_results_have_one_task_and_place_for_all_readers(
     analysis: Callable[..., Path], inline: None
 ) -> None:
-    """Driven in the project's universe or built in its own, `stage`'s
-    recipe runs in `stage`'s folder; a driven result is the project's, at
-    its place, and one of `stage`'s own universe is at `stage`'s. Each is
-    committed with its record, and ASTRA's checker finds them all
-    unchanged."""
+    """All universes belong to the project, and sub-analysis results stay
+    in their producer's folder. Reading one twice makes it once. Each
+    record is committed with its result and ASTRA finds it unchanged."""
     root = analysis(
         _DRIVES,
         {
@@ -88,26 +82,98 @@ def test_a_declared_analysis_is_built_in_its_own_folder_driven_or_not(
 
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
-    assert sorted(report.made) == ["both#u1", "stage.out#u1", "stage:out#v1"], report.warnings
-    driven, own = tasks["stage.out#u1"], tasks["stage:out#v1"]
-    assert driven.path.is_relative_to(root / "results")
-    assert own.path.is_relative_to(root / "stage" / "results")
-    assert _lines(driven.path) == ["a", str(root / "stage")]
-    assert _lines(own.path) == ["b", str(root / "stage")]
-    assert _lines(tasks["both#u1"].path) == ["a", str(root / "stage"), "b", str(root / "stage")]
-    assert all(record.is_file() for task in tasks.values() for record in task.record_paths)
+    assert sorted(report.made) == [
+        "both#u1", "both#v1", "stage.out#u1", "stage.out#v1",
+    ], report.warnings
+    first, second = tasks["stage.out#u1"], tasks["stage.out#v1"]
+    assert first.path.is_relative_to(root / "stage" / "results")
+    assert second.path.is_relative_to(root / "stage" / "results")
+    workdir = Path(_lines(first.path)[1])
+    assert workdir.name == "stage" and workdir.is_relative_to(root / staging.RUNS)
+    assert _lines(first.path) == ["a", str(workdir)]
+    assert _lines(second.path) == ["b", str(workdir)]
+    assert _lines(tasks["both#u1"].path) == ["a", str(workdir), "b", str(workdir)]
+    assert all(task.record_path.is_file() for task in tasks.values())
     assert not dataset.status(root)
     assert engine.check(root, []).up_to_date
 
 
-def test_what_an_interrupted_run_left_in_a_declared_analysis_is_discarded_not_committed(
+def test_switches_and_multiple_routes_use_astras_single_result(
     analysis: Callable[..., Path], inline: None
 ) -> None:
-    """`stage` keeps the results of its own universe, and their records, in
-    its own folder. What an interrupted run leaves there is lc's to
-    discard like what it leaves in the project's `results/`, and the
-    command given undoes it; a note beside `stage`'s analysis is still the
-    researcher's to commit."""
+    """ASTRA resolves switch inputs and duplicate declarations; lc schedules
+    each producer once and records the bytes each authored entry read."""
+    from astra import api
+
+    spec = _DRIVES.replace(
+        "  stage: {path: stage}", "  stage: {path: stage}\n  via: {path: stage}"
+    ).replace(
+        "outputs:",
+        "decisions:\n  choice:\n    options: {current: {}, pinned: {}, other: {}}\n"
+        "switches:\n  chosen:\n    decision: choice\n"
+        "    cases: {current: via.out, pinned: stage.out#v1, other: extra}\noutputs:\n"
+        "  extra:\n    type: report\n    format: txt\n    recipe: {command: 'echo x > {output}'}",
+    ).replace("[stage.out, stage.out#v1]", "[chosen, via.out#v1]")
+    spec = spec.replace("{stage.d: a}", "{stage.d: a, choice: current}").replace(
+        "{stage.d: b}", "{stage.d: b, choice: pinned}"
+    )
+    root = analysis(spec, {
+        "stage/astra.yaml": _STAGE,
+        ".gitattributes": templates.read("gitattributes.tmpl")
+        + "stage/results/** annex.largefiles=anything\n",
+    })
+    graph = plan.build(root)
+    assert graph.tasks["both#u1"].produced_by == {
+        "chosen": "stage.out#u1", "via.out#v1": "stage.out#v1",
+    }
+    assert graph.tasks["both#v1"].depends_on == ("stage.out#v1",)
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    # An untargeted lc run also builds an output that no switch case takes.
+    assert set(report.made) == {"both#u1", "both#v1", "stage.out#u1", "stage.out#v1", "extra"}
+    for universe, words in (("u1", ["a", "b"]), ("v1", ["b", "b"])):
+        result = graph.tasks[f"both#{universe}"]
+        assert _lines(result.path)[::2] == words
+        recorded = json.loads(result.record_path.read_text())
+        assert [item["entry"] for item in recorded["generated_by"]["inputs"]] == [
+            "chosen", "via.out#v1",
+        ]
+    assert all(state.state == "unchanged" for state in api.status(root).statuses.values())
+    assert not dataset.status(root)
+
+
+def test_a_sub_analysis_result_at_a_commit_is_read_without_running_its_recipe(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A historical declaration names the repository root; the staged
+    reader reaches its sub-analysis there, with no task for that result."""
+    root = analysis(_DRIVES, {
+        "stage/astra.yaml": _STAGE,
+        ".gitattributes": templates.read("gitattributes.tmpl")
+        + "stage/results/** annex.largefiles=anything\n",
+    })
+    assert engine.materialize(root, ["stage.out#v1"], cluster_id=CLUSTER_ID).ok
+    at = dataset.head(root)
+    original = (root / "stage/results/v1/out.txt").read_bytes()
+    spec = root / "astra.yaml"
+    spec.write_text(_READS_AN_INPUT.replace("previous.catalog", "previous.stage.out#v1") % at)
+    dataset.save(root, [spec], "read the historical sub-analysis result")
+    assert set(plan.build(root).tasks) == {"copy"}
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["copy"], (report.failed, report.warnings)
+    assert (root / "results/copy.txt").read_bytes() == original
+    assert engine.check(root, []).up_to_date
+    assert not dataset.status(root)
+
+
+def test_edits_in_a_sub_analysis_are_left_for_the_user_to_commit(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A dirty result or note in a sub-analysis is the researcher's work,
+    so a run refuses it without changing anything."""
     root = analysis(
         _DRIVES,
         {
@@ -117,7 +183,7 @@ def test_what_an_interrupted_run_left_in_a_declared_analysis_is_discarded_not_co
         },
     )
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    (root / "stage/.astra/records/v1/out.json").unlink()
+    (root / "stage/.astra/records/v1/out.txt.json").unlink()
     (root / "stage/results/v1/out.txt").unlink()
     (root / "stage/results/v1/out.txt").write_text("hal")
     (root / "stage/results/v1/out.tmp").write_text("partial\n")
@@ -127,17 +193,8 @@ def test_what_an_interrupted_run_left_in_a_declared_analysis_is_discarded_not_co
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     message = str(raised.value)
-    theirs, _, ours = message.partition("discard these")
-    assert "commit these" in theirs and "stage/notes.md" in theirs
-    assert "stage/" not in theirs.replace("stage/notes.md", "")
-    for left in ("stage/.astra/records/v1/out.json", "stage/results/v1/out.txt"):
-        assert left in ours
-    [command] = [line.strip() for line in message.splitlines() if "git restore" in line]
-    assert "git clean -fd stage/results/" in command
-    (root / "stage/notes.md").unlink()
-    subprocess.run(command, shell=True, cwd=root, check=True, capture_output=True)
-    assert not dataset.status(root)
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).up_to_date
+    assert "stage/notes.md" in message and "stage/results/v1/out.tmp" in message
+    assert "discard" not in message
 
 
 def test_a_file_left_beside_a_declared_analysiss_result_is_not_called_an_edit(
@@ -155,11 +212,11 @@ def test_a_file_left_beside_a_declared_analysiss_result_is_not_called_an_edit(
         },
     )
 
-    report = engine.materialize(root, ["stage:out#v1"], cluster_id=CLUSTER_ID)
+    report = engine.materialize(root, ["stage.out#v1"], cluster_id=CLUSTER_ID)
 
-    assert report.made == ["stage:out#v1"], (report.failed, report.warnings)
+    assert report.made == ["stage.out#v1"], (report.failed, report.warnings)
     [left] = [w for w in report.warnings if "stage/results/v1/out.txt.idx" in w]
-    assert "left uncommitted where results go" in left
+    assert "discarded undeclared files" in left
     assert not any("edited while the run was in flight" in w for w in report.warnings)
 
 
@@ -173,16 +230,14 @@ def test_a_declared_analysis_whose_results_nothing_annexes_is_refused(
     with pytest.raises(ProjectError) as raised:
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
-    assert "stage/results/v1/out.txt would be committed to git itself" in str(raised.value)
+    assert "stage/results/u1/out.txt would be committed to git itself" in str(raised.value)
     assert "add `stage/results/** annex.largefiles=anything`" in str(raised.value)
 
 
-def test_a_driven_result_is_stored_by_the_projects_own_results_line(
+def test_root_and_sub_analysis_results_each_need_an_annex_rule(
     analysis: Callable[..., Path],
 ) -> None:
-    """A driven recipe runs in `stage`, but its result is the project's, in
-    the project's `results/`: where no line annexes that, the refusal names
-    the result, and no line for `stage` would help."""
+    """A rule for the sub-analysis does not annex the root's results."""
     attributes = templates.read("gitattributes.tmpl").replace(
         "results/** annex.largefiles=anything\n", ""
     )
@@ -193,12 +248,12 @@ def test_a_driven_result_is_stored_by_the_projects_own_results_line(
             ".gitattributes": attributes + "stage/results/** annex.largefiles=anything\n",
         },
     )
-    driven = plan.declared_path(root, plan.build(root).tasks["stage.out#u1"].path)
+    result = plan.declared_path(root, plan.build(root).tasks["both#u1"].path)
 
     with pytest.raises(ProjectError) as raised:
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
-    assert f"{driven} would be committed to git itself" in str(raised.value)
+    assert f"{result} would be committed to git itself" in str(raised.value)
     assert "stage/results/v1" not in str(raised.value)
     assert "add `" not in str(raised.value)
 
@@ -238,12 +293,12 @@ outputs:
 """
 
 
-def test_a_commits_tree_changed_since_a_run_made_it_is_made_again(
+def test_a_new_run_does_not_read_what_a_leftover_run_was_given(
     analysis: Callable[..., Path], inline: None
 ) -> None:
-    """The tree of a commit is kept from run to run, and a file in it is
-    what a recipe reads: a tree that is no longer that commit's is made
-    again from the repository rather than trusted."""
+    """Each run places what it reads at another commit in its own tree: a
+    file a leftover run was given, edited since, is never what a new run's
+    recipe reads."""
     root = analysis(
         'spec_version: "0.1.0"\ninputs:\n  catalog: {path: data/catalog.txt}\n',
         {"data/catalog.txt": "stars\n"},
@@ -253,7 +308,10 @@ def test_a_commits_tree_changed_since_a_run_made_it_is_made_again(
     spec.write_text(_READS_AN_INPUT % at)
     dataset.save(root, [spec], "copy the catalog as it was")
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    cached = root / plan.COMMITS / at / "data" / "catalog.txt"
+    leftover = staging.take(root, dataset.head(root))
+    staging.give(leftover, at, ["data/catalog.txt"])
+    cached = leftover.root / plan.COMMITS / at / "data/catalog.txt"
+    cached.unlink()  # never edit an annex object in place
     cached.write_text("tampered\n")
     spec.write_text(spec.read_text().replace("cat {inputs}", "cat -u {inputs}"))
     dataset.save(root, [spec], "copy it again")
@@ -262,7 +320,8 @@ def test_a_commits_tree_changed_since_a_run_made_it_is_made_again(
 
     assert report.made == ["copy"], (report.failed, report.warnings)
     assert (root / "results" / "copy.txt").read_text() == "stars\n"
-    assert cached.read_text() == "stars\n"
+    assert cached.read_text() == "tampered\n"
+    leftover.close()
 
 
 def test_a_bytes_free_clone_gives_the_tree_of_a_past_commit_from_what_it_fetches(
@@ -270,7 +329,7 @@ def test_a_bytes_free_clone_gives_the_tree_of_a_past_commit_from_what_it_fetches
 ) -> None:
     """The clone holds pointers only. The content of the past commit's
     result is fetched into the clone, from wherever the clone fetches its
-    own, and the commit's tree takes it from there."""
+    own, and linked where the recipe reads it."""
     root = analysis(FIRST)
     since(root)
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
@@ -300,43 +359,37 @@ outputs:
 """
 
 
-def test_a_result_of_another_repository_is_read_from_a_clone_of_it_at_its_commit(
+def test_an_analysis_declared_from_another_repository_is_refused(
     analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
-    """The same as for the project's own history, from the repository the
-    declaration names."""
+    """lc reads other commits from the project's own history only."""
     upstream = analysis(FIRST)
-    assert engine.materialize(upstream, [], cluster_id=CLUSTER_ID).ok
     made_at = dataset.head(upstream)
     upstream = upstream.rename(tmp_path / "upstream")
     root = analysis(_READS_UPSTREAM % (upstream.as_uri(), made_at))
 
-    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
-
-    assert report.made == ["copy"], (report.failed, report.warnings)
-    assert _lines(root / "results" / "copy.txt") == ["first"]
-    assert (root / plan.COMMITS / made_at / ".git").is_dir()
-    assert not dataset.status(root)
+    with pytest.raises(ProjectError, match="`upstream` is declared from another repository"):
+        engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
 
 def test_the_recorded_command_gives_a_past_commits_tree_on_a_fresh_clone(
     analysis: Callable[..., Path],
     inline: None,
     tmp_path: Path,
-    engine_dist: tuple[str, Path],
+    engine_dist: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`datalad rerun` knows nothing of another commit's tree: it fetches
+    """`datalad rerun` knows nothing of another commit's files: it fetches
     the files of the dataset the run record lists, and runs the worker,
-    which gives the tree as a run does. On a fresh clone there is none
-    until it does."""
+    which gives what the recipe reads at the past commit as a run does."""
     pytest.importorskip("datalad")
-    version, dist = engine_dist
-    monkeypatch.setattr(engine, "_engine_requirement", lambda: f"lightcone-cli=={version}")
+    monkeypatch.setattr(
+        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
+    )
     root = analysis(FIRST)
-    made_at = since(root)
+    since(root)
     assert engine.materialize(root, ["compare"], cluster_id=CLUSTER_ID).ok
-    original = json.loads((root / ".astra/records/compare.json").read_text())
+    original = json.loads((root / ".astra/records/compare.txt.json").read_text())
     clone = clone_of(root, tmp_path)
     assert not (clone / plan.COMMITS).exists()
 
@@ -345,132 +398,11 @@ def test_the_recorded_command_gives_a_past_commits_tree_on_a_fresh_clone(
         cwd=clone,
         capture_output=True,
         text=True,
-        env={**child_env(), "UV_FIND_LINKS": str(dist)},
+        env=child_env(),
     )
 
     assert proc.returncode == 0, proc.stderr
-    assert (clone / plan.COMMITS / made_at / ".git").is_dir()
-    rerun = json.loads((clone / ".astra/records/compare.json").read_text())
+    assert not (clone / plan.COMMITS).exists()
+    rerun = json.loads((clone / ".astra/records/compare.txt.json").read_text())
     assert rerun["content_hash"] == original["content_hash"]
     assert _lines(clone / "results" / "compare.txt") == ["second", "first"]
-
-
-_READS_A_SUBMODULE = """
-spec_version: "0.1.0"
-analyses:
-  module: {path: module, commit: "%s"}
-outputs:
-  copy:
-    type: data
-    format: txt
-    inputs: [module.fit]
-    recipe:
-      command: cat {inputs} > {output}
-"""
-
-
-def test_a_commit_only_a_submodule_holds_is_not_taken_from_the_project(
-    analysis: Callable[..., Path], inline: None, tmp_path: Path
-) -> None:
-    """`module` is a submodule, read at the commit its gitlink pins, which
-    only its checkout holds, and astra-tools names no repository for it:
-    the project's does not hold it, so it is not asked for there, and what
-    reads it is blocked, saying why."""
-    # `fit` made and recorded in the module, so that ASTRA's checker finds
-    # it unchanged at the commit its gitlink pins.
-    module = analysis(FIRST)
-    assert engine.materialize(module, [], cluster_id=CLUSTER_ID).ok
-    module = module.rename(tmp_path / "module")
-    root = analysis(FIRST)
-    dataset._git(
-        ["-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module), "module"],
-        cwd=root,
-    )
-    dataset._git(["commit", "-q", "-m", "add the module"], cwd=root)
-    spec = root / "astra.yaml"
-    spec.write_text(_READS_A_SUBMODULE % dataset.head(root))
-    dataset.save(root, [spec], "read the module at a commit")
-    pinned = dataset._git(["rev-parse", "HEAD"], cwd=root / "module").strip()
-
-    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
-
-    assert report.blocked == ["copy"], (report.made, report.warnings)
-    assert any(
-        w.startswith(f"{pinned}: ") and "not in the project's repository" in w
-        for w in report.warnings
-    ), report.warnings
-    assert not (root / plan.COMMITS / pinned).exists()
-
-
-#: An analysis with nothing but an input, for another to read at a commit.
-_AN_INPUT = 'spec_version: "0.1.0"\ninputs:\n  catalog: {path: data/catalog.txt}\n'
-
-
-def test_a_commits_tree_git_cannot_read_is_made_again(
-    analysis: Callable[..., Path], inline: None
-) -> None:
-    """A tree git cannot even inspect, its index damaged, is not known to
-    be its commit's: it is made again, and the recipe reads the commit's
-    bytes."""
-    root = analysis(_AN_INPUT, {"data/catalog.txt": "stars\n"})
-    at = dataset.head(root)
-    spec = root / "astra.yaml"
-    spec.write_text(_READS_AN_INPUT % at)
-    dataset.save(root, [spec], "copy the catalog as it was")
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    (root / plan.COMMITS / at / ".git" / "index").write_bytes(b"not an index")
-    spec.write_text(spec.read_text().replace("cat {inputs}", "cat -u {inputs}"))
-    dataset.save(root, [spec], "copy it again")
-
-    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
-
-    assert report.made == ["copy"], (report.blocked, report.warnings)
-    assert (root / "results" / "copy.txt").read_text() == "stars\n"
-
-
-_READS_UPSTREAMS_INPUT = """
-spec_version: "0.1.0"
-analyses:
-  upstream: {url: "%s", commit: "%s"}
-outputs:
-  copy:
-    type: data
-    format: txt
-    inputs: [upstream.catalog]
-    recipe:
-      command: cat {inputs} > {output}
-  own:
-    type: data
-    format: txt
-    recipe:
-      command: echo own > {output}
-"""
-
-
-def test_a_commits_tree_that_cannot_be_given_blocks_only_what_reads_it(
-    analysis: Callable[..., Path], inline: None, tmp_path: Path
-) -> None:
-    """The tree of `upstream`'s commit is no longer its commit's, and the
-    repository it came from is gone: nothing reads a file of it, whatever
-    is on disk there, and what reads nothing of it still runs."""
-    upstream = analysis(_AN_INPUT, {"data/catalog.txt": "stars\n"})
-    at = dataset.head(upstream)
-    upstream = upstream.rename(tmp_path / "upstream")
-    root = analysis(_READS_UPSTREAMS_INPUT % (upstream.as_uri(), at))
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    (root / plan.COMMITS / at / ".git" / "index").write_bytes(b"not an index")
-    upstream.rename(tmp_path / "gone")
-    spec = root / "astra.yaml"
-    spec.write_text(
-        spec.read_text()
-        .replace("cat {inputs}", "cat -u {inputs}")
-        .replace("echo own", "echo own again")
-    )
-    dataset.save(root, [spec], "make both again")
-
-    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
-
-    assert (report.made, report.blocked) == (["own"], ["copy"]), report.warnings
-    assert any(w.startswith(f"{at}: ") for w in report.warnings), report.warnings
-    assert (root / "results" / "copy.txt").read_text() == "stars\n"
-    assert not dataset.status(root)

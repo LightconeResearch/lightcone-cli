@@ -237,7 +237,7 @@ def tools(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     # forgot the write would report the same item repaired forever.
     config: dict[tuple[Path, str], str] = {}
 
-    def fake_run(argv: list[str], *, cwd: Path) -> MagicMock:
+    def fake_run(argv: list[str], *, cwd: Path, **_: object) -> MagicMock:
         calls.append(list(argv))
         project = _project(argv) if "--project" in argv else cwd
         if argv[0] == "uv" and "--check" in argv:
@@ -545,16 +545,16 @@ def probes(calls: list[list[str]]) -> list[list[str]]:
 
 
 @pytest.fixture(scope="session")
-def engine_dist(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, Path]:
-    """Build the engine under test into a wheel the pinned record can find.
+def engine_dist(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Build the exact working code for DataLad replay.
 
-    The record pins ``lightcone-cli==<v>`` and the suite's build is not
-    published, so the rerun's ephemeral environment is pointed here via
-    ``UV_FIND_LINKS`` — which is what lets the suite execute the same
-    record shape every real commit carries, rather than a test-only one.
+    Development records install the engine from a direct git requirement.
+    Here the corresponding direct wheel requirement includes uncommitted
+    code too. uv permits URL dependencies of a direct requirement, whereas
+    an index release cannot carry them.
 
     Returns:
-        The wheel's exact version, and the directory serving it.
+        The built wheel, installed by its URI in the rerun.
     """
     dist = tmp_path_factory.mktemp("engine-dist")
     subprocess.run(
@@ -564,5 +564,4 @@ def engine_dist(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, Path]:
         capture_output=True,
         text=True,
     )
-    wheel = next(dist.glob("*.whl"))
-    return wheel.name.split("-")[1], dist
+    return next(dist.glob("*.whl"))

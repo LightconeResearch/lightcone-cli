@@ -61,11 +61,8 @@ def require_fetched(path: Path) -> None:
             bytes.
         OSError: If *path* cannot be read.
     """
-    if path.is_symlink():
-        # A link git-annex makes is relative; ASTRA reads no other as its.
-        target = os.readlink(path)
-        annexed = not os.path.isabs(target) and _ANNEX_OBJECTS in f"/{target}"
-        tool = "git-annex" if annexed and not path.exists() else None
+    if locked(path):
+        tool = None if path.exists() else "git-annex"
     else:
         tool = standin(path)
     if tool == "git-annex":
@@ -78,6 +75,25 @@ def require_fetched(path: Path) -> None:
             f"{path}: the content is not in this clone — Git LFS holds a "
             "reference to it, not the data. Fetch it with `git lfs pull`."
         )
+
+
+def locked(path: str | os.PathLike[str]) -> bool:
+    """Say whether *path* is a link into git-annex's object store.
+
+    The shape of a locked file, with its content or without. A link
+    git-annex makes is relative; ASTRA reads no other as its.
+
+    Args:
+        path: A path, which need not exist.
+
+    Returns:
+        Whether it is such a link.
+    """
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return False
+    return not os.path.isabs(target) and _ANNEX_OBJECTS in f"/{target}"
 
 
 def standin(path: Path) -> str | None:

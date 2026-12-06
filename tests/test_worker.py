@@ -83,8 +83,8 @@ outputs:
 
 _FIRST = "results/baseline/first.txt"
 _SECOND = "results/baseline/second.txt"
-_FIRST_RECORD = ".astra/records/baseline/first.json"
-_SECOND_RECORD = ".astra/records/baseline/second.json"
+_FIRST_RECORD = ".astra/records/baseline/first.txt.json"
+_SECOND_RECORD = ".astra/records/baseline/second.txt.json"
 
 
 @pytest.fixture
@@ -186,7 +186,7 @@ def test_a_result_built_once_has_no_universe_directory(analysis: Callable[..., P
 
     assert result.status == "made", result.reason
     assert (root / "results/fit.txt").read_text() == "measured\n"
-    record = _record(root, ".astra/records/fit.json")
+    record = _record(root, ".astra/records/fit.txt.json")
     assert record["address"] == "fit"
     content_hash, size = _digest(b"measured\n")
     assert record["generated_by"]["inputs"] == [
@@ -420,8 +420,11 @@ def test_a_task_asks_astra_nothing_about_the_project(
     for question in ("status", "resolve", "validate"):
         monkeypatch.setattr(api, question, refuse)
 
+    stale = _stale_through_first(root, first.digest)
+    git_trace = root.parent / "worker-git.log"
+    monkeypatch.setenv("GIT_TRACE", str(git_trace))
     left = worker.materialize(
-        root, graph.tasks["second#baseline"], _stale_through_first(root, first.digest),
+        root, graph.tasks["second#baseline"], stale,
         None, context, False, first,
     )
     made = worker.materialize(
@@ -431,6 +434,7 @@ def test_a_task_asks_astra_nothing_about_the_project(
 
     assert left.status == "ok"
     assert made.status == "made", made.reason
+    assert not git_trace.exists()
     assert (root / _SECOND).read_text() == "one\n"
 
 
@@ -611,7 +615,7 @@ def test_a_task_takes_the_digest_the_driver_took_of_the_file_it_reads(
 
     assert result.status == "made", result.reason
     assert "catalog.txt" not in asked
-    [read] = _record(root, ".astra/records/fit.json")["generated_by"]["inputs"]
+    [read] = _record(root, ".astra/records/fit.txt.json")["generated_by"]["inputs"]
     assert (read["content_hash"], read["size"]) == _digest(b"stars\n")
 
 
@@ -634,7 +638,7 @@ def test_a_digest_taken_of_another_file_is_not_the_tasks(
 
     assert result.status == "made", result.reason
     assert "catalog.txt" in asked
-    [read] = _record(root, ".astra/records/fit.json")["generated_by"]["inputs"]
+    [read] = _record(root, ".astra/records/fit.txt.json")["generated_by"]["inputs"]
     assert (read["content_hash"], read["size"]) == _digest(b"stars\n")
 
 

@@ -433,43 +433,57 @@ def test_the_dataset_id_is_generated_once(tmp_path: Path) -> None:
     assert (project / ".datalad" / "config").read_text() == first
 
 
-def test_does_not_nest_a_repository_inside_one(tmp_path: Path, tools: list[list[str]]) -> None:
-    """`lc init subdir/` inside an existing repository must not create a
-    nested one — the check walks up, it doesn't just look in the directory."""
+@pytest.mark.parametrize("write", [True, False])
+def test_a_folder_inside_a_repository_is_refused_untouched(
+    tmp_path: Path, tools: list[list[str]], write: bool
+) -> None:
+    """lc runs only at the top of a repository: `lc init subdir/` inside one
+    writes nothing, there or in the enclosing repository, and says why."""
     (tmp_path / ".git").mkdir()
-    report = converge(tmp_path / "nested" / "proj")
+    report = converge(tmp_path / "nested" / "proj", write=write)
 
-    assert not any(c[:2] == ["git", "init"] for c in tools)
-    assert ".git" in report.unchanged
-    assert not (tmp_path / "nested" / "proj" / ".git").exists()
+    assert report.blocked == [".git"] and not report.converged
+    assert any(f"inside the git repository at {tmp_path}" in w for w in report.warnings)
+    assert not tools
+    assert not (tmp_path / "nested").exists()
+
+
+def test_a_repository_with_submodules_is_refused(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / ".git").mkdir()
+    (project / ".gitmodules").write_text('[submodule "m"]\n\tpath = m\n')
+
+    report = converge(project)
+
+    assert report.blocked == [".git"]
+    assert any("has submodules" in w for w in report.warnings)
 
 
 def test_a_linked_worktree_counts_as_version_controlled(tmp_path: Path) -> None:
-    """In a linked worktree or submodule `.git` is a *file*, not a
-    directory."""
-    (tmp_path / ".git").write_text("gitdir: /elsewhere/.git/worktrees/wt\n")
-    assert ".git" in converge(tmp_path / "proj").unchanged
+    """In a linked worktree `.git` is a *file*, not a directory."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / ".git").write_text("gitdir: /elsewhere/.git/worktrees/wt\n")
+    assert ".git" in converge(project).unchanged
 
 
 def test_check_mode_can_ask_about_a_directory_that_does_not_exist_yet(
     tmp_path: Path,
 ) -> None:
-    """Check mode creates nothing, so inside an enclosing repository the
-    walk-up says "in a repository" for a directory that is not there — and
-    running git with a cwd that does not exist raises out of `Popen`
-    rather than answering anything."""
-    (tmp_path / ".git").mkdir()
-
+    """Check mode creates nothing, and running git with a cwd that does not
+    exist raises out of `Popen` rather than answering anything: what git
+    would be asked is reported as what a real run would make."""
     report = converge(tmp_path / "newproj", write=False)
 
-    assert ".git" in report.unchanged
+    assert ".git" in report.created
     assert "git-annex" in report.created
     assert not (tmp_path / "newproj").exists()
 
 
 def test_an_existing_annex_is_adopted(tmp_path: Path, tools: list[list[str]]) -> None:
-    """The annex is asked about the way git-annex asks itself, so an
-    enclosing repository that already has one is not re-initialized."""
+    """The annex is asked about the way git-annex asks itself, so a
+    repository that already has one is not re-initialized."""
     project = tmp_path / "proj"
     converge(project)
     tools.clear()
@@ -503,7 +517,7 @@ def test_surfaces_a_git_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
     from lightcone.engine import project as project_mod
 
-    def fake_run(argv: list[str], *, cwd: Path) -> MagicMock:
+    def fake_run(argv: list[str], *, cwd: Path, **_: object) -> MagicMock:
         if argv[0] == "git":
             return MagicMock(returncode=128, stdout="", stderr="fatal: cannot mkdir")
         if argv[:2] == ["uv", "lock"]:
@@ -717,10 +731,10 @@ def test_a_stale_lock_is_repaired_not_ignored(
     # uv now reports the lock as stale; the environment still matches it.
     real_run = project_mod._run
 
-    def drifted(argv: list[str], *, cwd: Path) -> MagicMock:
+    def drifted(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
         if argv[:3] == ["uv", "lock", "--check"]:
             return MagicMock(returncode=1, stdout="", stderr="")
-        return real_run(argv, cwd=cwd)  # type: ignore[no-any-return]
+        return real_run(argv, cwd=cwd, **options)  # type: ignore[no-any-return]
 
     monkeypatch.setattr(project_mod, "_run", drifted)
 
@@ -743,10 +757,10 @@ def test_a_stale_environment_is_repaired_not_ignored(
     converge(project)
     real_run = project_mod._run
 
-    def drifted(argv: list[str], *, cwd: Path) -> MagicMock:
+    def drifted(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
         if argv[:2] == ["uv", "sync"] and "--check" in argv:
             return MagicMock(returncode=1, stdout="", stderr="")
-        return real_run(argv, cwd=cwd)  # type: ignore[no-any-return]
+        return real_run(argv, cwd=cwd, **options)  # type: ignore[no-any-return]
 
     monkeypatch.setattr(project_mod, "_run", drifted)
     tools_before = converge(project)
@@ -851,7 +865,7 @@ def test_relays_uv_warnings_into_the_report(
         "Installed 117 packages in 34ms\n"
     )
 
-    def fake_run(argv: list[str], *, cwd: Path) -> MagicMock:
+    def fake_run(argv: list[str], *, cwd: Path, **_: object) -> MagicMock:
         if argv[:2] == ["uv", "lock"]:
             (cwd / "uv.lock").write_text("version = 1\n")
         return MagicMock(returncode=0, stdout="", stderr=stderr)
@@ -903,7 +917,7 @@ def test_surfaces_a_lock_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         project_mod,
         "_run",
-        lambda argv, *, cwd: MagicMock(returncode=1, stdout="", stderr="no solution found"),
+        lambda argv, *, cwd, **_: MagicMock(returncode=1, stdout="", stderr="no solution found"),
     )
     with pytest.raises(ProjectError, match="no solution found"):
         converge(tmp_path / "proj")
@@ -920,11 +934,11 @@ def _origin_on_github(monkeypatch: pytest.MonkeyPatch) -> None:
 
     stubbed = project._run
 
-    def run(argv: list[str], *, cwd: Path) -> object:
+    def run(argv: list[str], *, cwd: Path, **options: object) -> object:
         if argv == ["git", "config", "--get", "remote.origin.url"]:
-            stubbed(argv, cwd=cwd)  # recorded, like every other call
+            stubbed(argv, cwd=cwd, **options)  # recorded, like every other call
             return MagicMock(returncode=0, stdout="https://github.com/lcr/analysis\n", stderr="")
-        return stubbed(argv, cwd=cwd)
+        return stubbed(argv, cwd=cwd, **options)
 
     monkeypatch.setattr(project, "_run", run)
 
