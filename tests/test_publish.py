@@ -1117,3 +1117,41 @@ def test_datalad_push_sends_bytes_before_commits_as_lc_publish_does(
     clone = _join(tmp_path)
     assert fetch(clone, ["fit"]).fetched == ["fit"]
     assert (clone / _FIT).read_text() == "catalog v1\nagain\n"
+
+
+def test_a_result_edited_by_hand_is_published_without_its_bytes(
+    made: Path, store: str, github: GitHub
+) -> None:
+    """The store receives a result only where its bytes are its record's;
+    the rest of the release, code and other results, still goes."""
+    fit = made / _FIT
+    fit.unlink()  # never write an annex object in place
+    fit.write_text("edited by hand\n")
+    dataset._git(["add", _FIT], cwd=made)
+    dataset._git(["commit", "-qm", "edit the fit by hand"], cwd=made)
+
+    report = publish.publish(made, _URL, visibility="private", data=store)
+
+    assert report.ok, report.failed
+    assert _FIT not in report.sent and report.sent.get(_SUMMARY) == "result"
+    assert any(w.startswith(_FIT) and "edited by hand" in w for w in report.warnings)
+    assert _heads(github)["main"] == dataset.head(made)
+
+
+def test_a_rewritten_history_is_refused_and_a_refresh_publishes_it(
+    made: Path, inline: None
+) -> None:
+    """A record names the commit its run started at, which a squash takes
+    off the branch: every clone would find the result stale."""
+    started = dataset._git(
+        ["rev-list", "-1", "--grep", "what lc init scaffolds", "HEAD"], cwd=made
+    ).strip()
+    dataset._git(["reset", "-q", "--soft", f"{started}~1"], cwd=made)
+    dataset._git(["commit", "-qm", "squashed"], cwd=made)
+
+    refused = publish.publish(made, check=True)
+
+    why = refused.failed[started]
+    assert "history was rewritten" in why and "`lc materialize --refresh fit" in why
+    assert materialize.materialize(made, [], cluster_id=CLUSTER_ID, refresh=True).ok
+    assert not publish.publish(made, check=True).failed

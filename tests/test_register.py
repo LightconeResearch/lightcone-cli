@@ -621,12 +621,17 @@ def test_an_external_file_at_an_output_path_never_enters_the_store(
     dataset.save(root, [root], "cached external file at the result path")
     assert not dataset.get(root, [_OUTPUT])
     store = tmp_path / "store"
-    for check in (True, False):
-        report = publish.publish(root, "github.com/alice/private", visibility="private",
-                                 data=str(store), check=check)
-        assert "record" in report.failed[_OUTPUT]
-        assert _OUTPUT not in report.unsent and not report.sent
-    assert not store.exists() and not github.at("alice/private").exists()
+    # Not its record's bytes, so published as the commit has it, unsent.
+    report = publish.publish(root, "github.com/alice/private", visibility="private",
+                             data=str(store))
+    assert report.ok, report.failed
+    assert _OUTPUT not in report.sent
+    assert any(w.startswith(_OUTPUT) and "record" in w for w in report.warnings)
+    key = dataset.annexed(root)[_OUTPUT]
+    (output_store,) = dataset.stores(root)
+    assert output_store.uuid not in dataset.copies(root, [key])[key][1]
+    again = publish.publish(root, check=True)
+    assert _OUTPUT not in again.unsent and not again.failed
 
 
 def test_a_stale_saved_result_still_needs_its_original_private_input(

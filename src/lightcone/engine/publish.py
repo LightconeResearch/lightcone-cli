@@ -894,6 +894,7 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
     made = {each for r in analysis.results if not r.commit
             for place in r.places for each in (place.file_path, place.record_path)}
     read_at: dict[str, tuple[api.ResolvedAnalysis, api.StatusReport] | None] = {}
+    rewritten: dict[str, set[str]] = {}
     while original:
         commit, requests = original.popitem()
         paths = {}
@@ -905,7 +906,7 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
         if not paths:
             continue
         if not carries(commit):
-            report.failed[commit] = "the release branch does not carry the producing revision"
+            rewritten.setdefault(commit, set()).update(paths)
             continue
         if commit not in read_at:
             changed = dataset._git(["diff", "--name-only", "-z", "--no-renames", commit,
@@ -927,9 +928,25 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
             report.failed[path] = "the producing revision has no such result. Run `lc materialize`."
         walk(earlier, earlier_status, {by_path[p]: outputs for p, outputs in paths.items()
                                        if p in by_path}, commit)
-    for commit in sorted(set(historical.values())):
+    # ASTRA's checker compares a result with the commit its record names; a
+    # clone without that commit finds it stale and rebuilds it. Published,
+    # every reader would make again what this clone calls ok.
+    ids = {path: rid for rid, path in outputs.items()}
+    for commit, made_there in sorted(rewritten.items()):
+        named = sorted(ids.get(path, path) for path in made_there)
+        report.failed[commit] = (
+            f"the records of {', '.join(named)} name {commit[:12]}, the commit they were made "
+            "at, and the branch no longer holds it: its history was rewritten, by a rebase or "
+            "a squash-merge. Every clone would find them stale. "
+            f"`lc materialize --refresh {' '.join(named)}` makes them again at a commit of "
+            "the branch."
+        )
+    for commit in sorted(set(historical.values()) - rewritten.keys()):
         if not carries(commit):
-            report.failed[commit] = "the release branch does not carry this input revision"
+            report.failed[commit] = (
+                f"the analysis reads files at {commit[:12]}, which the branch does not hold: "
+                "declare a commit of the branch's history"
+            )
     if unmade := sum(checked.statuses[r.id].state in ("stale", "missing")
                      for r in analysis.results if not r.commit):
         report.warnings.append(f"{unmade} result(s) are stale or missing; `lc materialize` "
@@ -949,23 +966,35 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                               and content.key_fields(keys[path])[1] is not None)})
     held = dataset.locations(root, unsized)
     cache = sources.verification_dir(root) if held else Path()
+    # The store receives a result only where its bytes are its record's. One
+    # that is not is published as the commit has it, without them: clones
+    # find it as the checker does, and a run makes it again.
     for path in sorted(products.keys() & keys.keys()):
         record = products[path].record
-        if record is None:
-            report.failed[path] = "the annexed file has no valid ASTRA result record"
-            continue
         key = keys[path]
-        try:
-            if content.key_sha256(key) and content.key_fields(key)[1] is not None:
+        why = ""
+        if record is None:
+            why = "it has no valid ASTRA record. `lc materialize` makes it again"
+        elif content.key_sha256(key) and content.key_fields(key)[1] is not None:
+            try:
                 content.verify_key(key, (record.content_hash, record.size))
+            except ProjectError:
+                why = ("its bytes are not the ones its record names, as when it was edited by "
+                       "hand. `lc materialize` makes it again")
+        elif (obj := held.get(key)) is None:
+            why = ("its key gives no SHA-256 to check against its record, and this clone "
+                   "lacks its bytes. `lc fetch` brings them")
+        else:
+            try:
+                found = sources.LocalFile(key, obj, (obj,), True, cache).read(obj)[1]
+            except ProjectError as error:
+                why = f"its bytes could not be checked against its record: {error}"
             else:
-                if (obj := held.get(key)) is None:
-                    raise ProjectError(f"fetch {key} to verify its recorded SHA-256")
-                found = sources.LocalFile(key, obj, (obj,), True, cache)
-                if found.read(obj)[1] != (record.content_hash, record.size):
-                    raise ProjectError("the bytes differ")
-        except ProjectError as error:
-            report.failed[path] = f"the annex key does not match the ASTRA result record: {error}"
+                if found != (record.content_hash, record.size):
+                    why = ("its bytes are not the ones its record names. `lc materialize` makes "
+                           "it again")
+        if why:
+            report.warnings.append(f"{path} is published without sending its bytes: {why}.")
             continue
         kinds[path] = "result"
     kinds.update((path, "image") for path in images if path in current)
