@@ -128,7 +128,7 @@ class RunContext:
     hashed: Mapping[Path, tuple[tuple[int, int, int], content.Digest]] = field(
         default_factory=dict
     )
-    pins: Mapping[Path, sources.Pin] = field(default_factory=dict)
+    pins: Mapping[Path, str] = field(default_factory=dict)
 
 
 def require_in_commit(root: Path, specs: Sequence[str]) -> None:
@@ -337,9 +337,9 @@ def execute(
     read = []
     watched: dict[str, tuple[Path, tuple[int, int, int]]] = {}
     for entry, path in task.inputs.items():
-        pin = context.pins.get(path)
+        key = context.pins.get(path)
         try:
-            verified = pin.read(path) if pin else None
+            verified = sources.read_pin(path, key) if key else None
             content.require_fetched(path)
             stamp = verified[0] if verified else content.stamp(path)
             # What was read of this very file already is taken: by the task

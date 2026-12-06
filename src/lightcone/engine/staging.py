@@ -5,9 +5,10 @@ repository at the run's commit, under :data:`RUNS`. The driver alone
 prepares it and talks to git-annex. Annex filters and hooks are disabled
 in linked worktrees: otherwise git-annex populates them by copy and
 rewrites their .git file. Exact keys come from the pinned commit, and
-contentlocation names each object's file. Only requested objects are
-fetched, once per key, into the project's annex. Declared paths are
-symlinks to these objects, granted individually by the execution boundary.
+contentlocation names each object's file. A registered input can be read
+directly from its archive on the shared filesystem. Other missing objects
+are fetched once per requested key. The checkout links to the selected
+files, granted individually by the execution boundary.
 
 What a recipe reads at another commit of the project's history is placed
 under :data:`plan.COMMITS` in the checkout, and only that: no recipe runs
@@ -75,8 +76,8 @@ class Stage:
     branch: str
     #: A task may still be writing here, or it holds uncollected results.
     busy: bool = False
-    # The worker checks these pins against the files on its own machine.
-    pins: dict[Path, sources.Pin] = field(default_factory=dict)
+    #: Registered inputs in this checkout and the keys their readers must verify.
+    pins: dict[Path, str] = field(default_factory=dict)
 
     def __enter__(self) -> Stage:
         return self
@@ -293,11 +294,10 @@ def _objects(
     borrowed = (sources.local_objects(dataset.beside(root), missing, warnings)
                 if (missing := external.keys() - locations.keys()) else {})
     locations.update(borrowed)
-    for path, key in wanted.items():
-        if key in external:
-            stage.pins[tree / path] = external[key]
-            if external[key].mounts:
-                locations.setdefault(key, external[key].mounts[0])
+    for key, pin in external.items():
+        if file := pin.local_file(locations.get(key)):
+            locations[key] = file
+    stage.pins.update((tree / path, key) for path, key in wanted.items() if key in external)
     absent = [key for key in keys if key not in locations and key not in external]
     if absent and tree == stage.root:
         paths = [path for path, key in wanted.items() if key in absent]

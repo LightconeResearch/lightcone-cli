@@ -20,7 +20,6 @@ from tempfile import NamedTemporaryFile
 from typing import IO, cast
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-from uuid import uuid4
 
 from lightcone.engine import content, dataset, project
 from lightcone.engine.project import ProjectError
@@ -66,39 +65,42 @@ def verify(key: str, digest: content.Digest) -> None:
     """Require the digest of the bytes about to be consumed to match their pin."""
     expected, size = sha256(key)
     if digest[0] != expected or size is not None and digest[1] != size:
-        raise ProjectError(f"content does not match {key}; use `lc fetch` to obtain the pin")
+        raise ProjectError(f"content does not match {key}")
 
 
 def read_pin(path: Path, key: str) -> tuple[tuple[int, int, int], content.Digest]:
     """Verify the key against the readable file and return the SHA-256 ASTRA records."""
-    version = content.stamp(path)
-    if not path.is_file():
-        raise ProjectError(f"{path} is not a regular file")
-    backend, _, value = key.partition("--")
-    algorithm, _, size = backend.partition("-s")
-    algorithm = algorithm.removesuffix("E").lower()
-    if size and (not size.isdigit() or version[1] != int(size)):
-        raise ProjectError(f"{path} has a different size than {key}")
-    if algorithm == "sha256":
-        digest = content.digest_file(path)
-        verify(key, digest)
-    else:
-        # A producer may use another hash backend, such as DataLad's MD5E.
-        # Check its exact key and compute the record's SHA-256 in the same pass.
-        try:
-            original = hashlib.new(algorithm)
-        except ValueError as error:
-            raise ProjectError(f"{key} does not give a verifiable content digest") from error
-        recorded = hashlib.sha256()
-        with path.open("rb") as stream:
-            while block := stream.read(1024 * 1024):
-                original.update(block)
-                recorded.update(block)
-        if original.hexdigest() != value.partition(".")[0]:
-            raise ProjectError(f"content does not match {key}")
-        digest = ("sha256:" + recorded.hexdigest(), version[1])
-    if content.stamp(path) != version:
-        raise ProjectError(f"{path} changed while verifying {key}")
+    try:
+        version = content.stamp(path)
+        if not path.is_file():
+            raise ProjectError(f"{path} is not a regular file")
+        backend, _, value = key.partition("--")
+        algorithm, _, size = backend.partition("-s")
+        algorithm = algorithm.removesuffix("E").lower()
+        if size and (not size.isdigit() or version[1] != int(size)):
+            raise ProjectError(f"{path} has a different size")
+        if algorithm == "sha256":
+            digest = content.digest_file(path)
+            verify(key, digest)
+        else:
+            # A producer may use another hash backend, such as DataLad's MD5E.
+            # Check its exact key and compute the record's SHA-256 in the same pass.
+            try:
+                original = hashlib.new(algorithm)
+            except ValueError as error:
+                raise ProjectError(f"{key} does not give a verifiable content digest") from error
+            recorded = hashlib.sha256()
+            with path.open("rb") as stream:
+                while block := stream.read(1024 * 1024):
+                    original.update(block)
+                    recorded.update(block)
+            if original.hexdigest() != value.partition(".")[0]:
+                raise ProjectError(f"content does not match {key}")
+            digest = ("sha256:" + recorded.hexdigest(), version[1])
+        if content.stamp(path) != version:
+            raise ProjectError(f"{path} changed during verification")
+    except (OSError, ProjectError) as error:
+        raise ProjectError(f"cannot supply {key} ({error}). Run `lc fetch`.") from error
     return version, digest
 
 
@@ -171,27 +173,22 @@ class Pin:
     mounts: tuple[Path, ...]
     routes: tuple[Route, ...]
 
-    def read(self, path: Path) -> tuple[tuple[int, int, int], content.Digest]:
-        """Verify the run's link on this worker, including mounts absent on the driver."""
-        target = path.resolve()
-        failure = ""
-        for candidate in dict.fromkeys((target, *self.mounts)):
+    def local_file(self, annex_object: Path | None) -> Path | None:
+        """Choose the shared file to stage. Its reader verifies it before use."""
+        if not self.mounts:
+            return annex_object
+        candidates = [
+            path for path in (annex_object, *self.mounts)
+            if path is not None and os.path.isfile(path) and os.access(path, os.R_OK)
+        ]
+        # With one copy there is no choice to make or reason to hash it twice.
+        for path in candidates[:-1]:
             try:
-                checked = read_pin(candidate, self.key)
-            except (OSError, ProjectError) as error:
-                failure = str(error)
+                read_pin(path, self.key)
+            except ProjectError:
                 continue
-            if candidate != target:
-                # The tree is private to the run. Concurrent readers can replace
-                # this link only with a file verified against the very same key.
-                link = path.with_name(f".lc-{uuid4().hex}")
-                link.symlink_to(candidate)
-                try:
-                    link.replace(path)
-                finally:
-                    link.unlink(missing_ok=True)
-            return checked
-        raise ProjectError(f"cannot supply {self.key}; use `lc fetch`: {failure}")
+            return path
+        return candidates[-1] if candidates else None
 
     @property
     def registered(self) -> bool:
@@ -200,12 +197,19 @@ class Pin:
 
 
 def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
-    """Read source metadata, mount hints and advertised routes. All queries are local."""
+    """Read source metadata, local directories and advertised routes without contacting them."""
     wanted = list(dict.fromkeys(keys))
     if not wanted:
         return {}
     declared = dataset._declared(root, automatic=False)
     here = dataset._configured(root)
+    ssh_dirs = {
+        alias["uuid"]: alias["rsyncurl"].partition(":")[2]
+        for alias in declared.values()
+        if alias.get("type") == "rsync"
+        and alias.get("importtree") == "yes"
+        and alias.get("rsyncurl")
+    }
     holders = dataset.whereis(root, wanted)
     metadata = dataset._git(
         ["annex", "metadata", "--batch", "--json"],
@@ -224,7 +228,7 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
         imports: dict[str, list[tuple[str, int]]] = {}
         for value in item["fields"].get("lc-source", []):
             try:
-                remote, relative, hint, mtime = json.loads(value)
+                remote, relative, mtime = json.loads(value)
                 if (
                     not isinstance(relative, str)
                     or Path(relative).is_absolute()
@@ -236,20 +240,12 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
                 if settings.get("type") == "directory" and settings.get("importtree") == "yes":
                     uuid = settings["uuid"]
                     imports.setdefault(uuid, []).append((relative, int(mtime)))
-                    ssh = next(
-                        (
-                            alias.get("rsyncurl", "")
-                            for alias in declared.values()
-                            if alias["uuid"] == uuid and alias.get("type") == "rsync"
-                        ),
-                        "",
-                    )
-                    for mount in (
-                        here.get(remote, {}).get("annex-directory"),
-                        hint or ssh.partition(":")[2],
-                    ):
-                        if mount and Path(mount).is_absolute():
-                            mounts.append(Path(mount) / relative)
+                    directory = here.get(remote, {}).get("annex-directory")
+                    # A fresh clone on the cluster may already share the SSH host's directory.
+                    if not directory and (shared := ssh_dirs.get(uuid)) and os.path.isdir(shared):
+                        directory = shared
+                    if directory and Path(directory).is_absolute():
+                        mounts.append(Path(directory) / relative)
             except (TypeError, ValueError) as error:
                 raise ProjectError(f"unreadable source metadata for {key}: {error}") from error
         for remote, settings in declared.items():

@@ -146,7 +146,7 @@ Each of these was learned from a real failure or a measurement, and most are not
 - lc never imports datalad and never parses `.datalad/`. It writes there (dataset id, image archives, container config) and reads back only through `git config -f`. datalad is a dev dependency because the run record's format is datalad's: the suite parses it with datalad and runs a real `datalad rerun`, since a malformed record makes `rerun` skip and exit 0.
 
 - Directory imports use a SHA256E key and retain the original archive-relative name and modification time in git-annex metadata. A source may be renamed in the project. Its SSH alias shares the directory remote's UUID. An rsync import's native presence check accepts a replacement of a different size (*measured*), so publication compares the imported size and modification time with an rsync dry run. The publisher needs rsync 3.1.3 or later for nanosecond comparisons. A worker verifies the content digest before use.
-- `lc status --files` reads index and historical pins and checks local readability. It never hashes a mount or queries a remote. The run checkout or probe view links only the verified file, including when a worker uses a different mount from its driver.
+- `lc status --files` reads index and historical pins and checks local readability. It never hashes a mount or queries a remote. The login node and workers share filesystem paths. The driver links a locally available input into the run checkout or probe view, and its reader verifies the pinned content before use.
 
 ### Identity and classification
 

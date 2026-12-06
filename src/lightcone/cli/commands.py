@@ -467,7 +467,7 @@ def materialize(
 
 
 # =============================================================================
-# lc status
+# lc register
 # =============================================================================
 
 
@@ -476,8 +476,7 @@ def materialize(
 @click.argument("project_path")
 @click.option("--ssh", default="", metavar="HOST[:/PATH]", help="Advertise an SSH read address.")
 @click.option("--sha256", default="", metavar="HEX", help="Trusted digest of this HTTPS version.")
-@click.option("--mount", default="", metavar="/PATH", help="Shared mount hint for this archive.")
-def register(source: str, project_path: str, ssh: str, sha256: str, mount: str) -> None:
+def register(source: str, project_path: str, ssh: str, sha256: str) -> None:
     """Stage an external file at PROJECT_PATH for recipes or independent use.
 
     SOURCE may be a mounted file, a direct HTTPS download URL, or an annexed file
@@ -487,7 +486,12 @@ def register(source: str, project_path: str, ssh: str, sha256: str, mount: str) 
     from lightcone.engine.project import declared_project
     from lightcone.engine.register import register as pin
 
-    click.echo(pin(declared_project(), source, project_path, ssh=ssh, sha256=sha256, mount=mount))
+    click.echo(pin(declared_project(), source, project_path, ssh=ssh, sha256=sha256))
+
+
+# =============================================================================
+# lc status
+# =============================================================================
 
 
 @main.command()

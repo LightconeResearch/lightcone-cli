@@ -182,7 +182,7 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     with staging.take(root, dataset.head(root)) as stage:
         assert not staging.give(stage, original, [_PATH])
         historical = stage.root / ".lightcone/commits" / original / _PATH
-        assert historical.samefile(exposure) and stage.pins[historical].key == key
+        assert historical.samefile(exposure) and stage.pins[historical] == key
     # Change bytes between dispatch and execution. Driver-side hashing would miss this.
     execute = worker.execute
 
@@ -199,28 +199,24 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     assert not dataset.locations(root, [key])
 
 
-def test_worker_can_use_a_mount_hint_that_differs_from_the_login_node(
+def test_staging_chooses_a_matching_copy_from_two_registered_archives(
     analysis: Callable[..., Path],
     exposure: Path,
     tmp_path: Path,
-    inline: None,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = analysis(_SPEC)
-    mount = tmp_path / "compute-node"
-    shutil.copytree(exposure.parents[1], mount)
-    register(root, str(exposure), _PATH, mount=str(mount))
-    dataset.save(root, [root], "use the worker mount")
-    execute = worker.execute
-
-    def on_worker(*args, **kwargs):  # type: ignore[no-untyped-def]
-        exposure.unlink()
-        return execute(*args, **kwargs)
-
-    monkeypatch.setattr(worker, "execute", on_worker)
-    report = materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID)
-    assert report.made == ["spectrum"], report.warnings
-    assert (root / _OUTPUT).read_text() == "exposure\nprocessed\n"
+    copy = tmp_path / "backup" / exposure.name
+    copy.parent.mkdir()
+    shutil.copyfile(exposure, copy)
+    register(root, str(exposure), _PATH)
+    register(root, str(copy), _PATH)
+    dataset.save(root, [root], "pin both copies")
+    key = dataset.annexed(root)[_PATH]
+    first, second = sources.pins(root, [key])[key].mounts
+    first.write_bytes(b"forgery!\n")
+    with staging.take(root, dataset.head(root)) as stage:
+        assert not staging.fill(stage, [_PATH])
+        assert (stage.root / _PATH).samefile(second)
 
 
 def test_probe_verifies_the_mount_on_its_worker_and_leaves_the_reference(
@@ -441,20 +437,24 @@ def test_a_changed_mount_requires_an_explicit_fetch_from_a_working_alternate(
     archive_ssh: None,
     tmp_path: Path,
     inline: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = analysis(_SPEC)
-    # The SSH side and the worker have different archive roots.
     server = tmp_path / "on-server"
     shutil.copytree(exposure.parents[1], server)
-    register(
-        root, str(exposure), _PATH, ssh=f"archive.test:{server}", mount=str(exposure.parents[1])
-    )
+    address = f"archive.test:{server}"
+    monkeypatch.chdir(root)
+    result = CliRunner().invoke(main, ["register", str(exposure), _PATH, "--ssh", address])
+    assert result.exit_code == 0, result.output
+    facts = sources.file_status(root, (_PATH,))[0]
+    assert facts["mounts"] == [str(exposure)] and facts["routes"] == [address]
     dataset.save(root, [root], "input")
     key = dataset.annexed(root)[_PATH]
     register(root, _URL, _PATH, sha256=hashlib.sha256(exposure.read_bytes()).hexdigest())
     exposure.write_bytes(b"forgery!\n")
     blocked = materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID)
     assert blocked.failed == ["spectrum"] and key in str(blocked.warnings)
+    assert "lc fetch" in str(blocked.warnings)
     assert not dataset.locations(root, [key])
     with patch.object(sources, "open_url", side_effect=OSError("HTTPS denied")) as query:
         release = publish.publish(root, check=True)

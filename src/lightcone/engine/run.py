@@ -6,8 +6,9 @@ bytes of each annexed file this clone holds only a stand-in for, wherever
 they are on this machine: in the clone's own annex, or in a repository
 the clone has as a remote that is a folder here, such as a store on a
 cluster's filesystem. git-annex says where (``contentlocation``, asked in
-each). Nothing is fetched and nothing is copied, so a file of any size
-costs a link.
+each). A registered file can also be read directly from its shared archive.
+The probe verifies its pin before starting the command. Nothing is fetched
+or copied.
 
 Without a container, the command runs in a *view* of the project
 (:func:`view`): a folder under ``.lightcone/runs/`` holding a hard link to
@@ -28,8 +29,8 @@ exit status, is one it made, and is moved to the project's ``results/``.
 A file it removed is still in the project. The view is then removed,
 unless the command may still be running in it.
 
-In a container the command runs on the project itself, mounted as a
-recipe's checkout is, with the bytes of each stand-in mounted over it.
+A container mounts this same view for registered files. Otherwise it mounts
+the project itself, with the bytes of each stand-in mounted over it.
 
 The environment and the boundary are those a recipe gets, so what a probe
 is denied a recipe would be.
@@ -154,15 +155,15 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
 
 def _probe(
     runtime: container.Runtime, paths: list[Path], over: Over, command: tuple[str, ...],
-    use_gpus: bool, pins: dict[str, sources.Pin],
+    use_gpus: bool, pins: dict[str, str],
     *, output: Callable[[str, bytes], None],
 ) -> sandbox.Outcome:
     """Execute the prepared probe; the driver alone converges its environment."""
     paths = list(paths)
-    for name, pin in pins.items():
+    for name, key in pins.items():
         path = runtime.root / name
         try:
-            pin.read(path)
+            sources.read_pin(path, key)
             paths.append(path.resolve(strict=True))
         except (OSError, ProjectError) as error:
             raise ProjectError(f"{name}: {error}") from error
@@ -177,7 +178,7 @@ def _probe(
 
 def _held(
     project: Path, notes: list[str],
-) -> tuple[dict[str, Path | None], list[Path], dict[str, sources.Pin]]:
+) -> tuple[dict[str, Path | None], list[Path], dict[str, str]]:
     """Locate stand-ins without transfer. Registered pins are verified on the worker."""
     places = [project.resolve()]
     if not dataset.is_annexed(project):
@@ -195,10 +196,9 @@ def _held(
         elif not path.exists():
             absent[name] = key
     pins = sources.pins(project, files.values())
-    registered = {name: pins[key] for name, key in files.items() if pins[key].registered}
+    registered = {name: key for name, key in files.items() if pins[key].registered}
     objects = sources.local_objects(places, absent.values(), notes)
-    held = {name: objects.get(key, next(iter(pins[key].mounts), None))
-            for name, key in absent.items()}
+    held = {name: pins[key].local_file(objects.get(key)) for name, key in absent.items()}
     return held, places, registered
 
 

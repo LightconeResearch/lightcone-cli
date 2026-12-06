@@ -64,28 +64,14 @@ def _append_rule(root: Path, attr: Path, line: str) -> None:
     dataset._git(["update-index", "--add", "--cacheinfo", mode or "100644", blob, name], cwd=root)
 
 
-def _record(
-    root: Path,
-    key: str,
-    remote: str,
-    relative: str,
-    hint: str = "",
-    mtime: int | None = None,
-) -> None:
-    origin = json.dumps([remote, relative, hint, mtime], ensure_ascii=False, separators=(",", ":"))
+def _record(root: Path, key: str, remote: str, relative: str, mtime: int | None = None) -> None:
+    origin = json.dumps([remote, relative, mtime], ensure_ascii=False, separators=(",", ":"))
     command = ["annex", "metadata", "--key", key]
     if origin not in dataset._git([*command, "--get", "lc-source"], cwd=root).splitlines():
         dataset._git([*command, "-s", "lc-source+=" + origin], cwd=root)
 
 
-def _mounted(
-    root: Path,
-    source: Path,
-    dest: Path,
-    old: str,
-    ssh: str,
-    hint: str,
-) -> tuple[str, str]:
+def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[str, str]:
     if not source.is_file():
         raise ProjectError(f"no mounted regular file at {source}")
     # data/survey/ identifies the archive when the source has that ancestor. For a
@@ -165,7 +151,7 @@ def _mounted(
                   "importtree=yes", "autoenable=true"]
         )
         dataset._git([*dataset.reaching(root), "annex", *setup, f"rsyncurl={address}"], cwd=root)
-    _record(root, key, remote, relative, hint, stamp[2])
+    _record(root, key, remote, relative, stamp[2])
     return key, f"archive {remote}" + (f" at {address} (shared read address)" if address else "")
 
 
@@ -232,7 +218,7 @@ def _producer(root: Path, checkout: Path, file: str, key: str, ssh: str) -> str:
     uuid = dataset._declared(root)[remote]["uuid"]
     if uuid not in {copy["uuid"] for copy in dataset.whereis(root, [key]).get(key, [])}:
         dataset._git(["annex", "setpresentkey", key, uuid, "1"], cwd=root)
-    _record(root, key, remote, file, "")
+    _record(root, key, remote, file)
     return address
 
 
@@ -285,7 +271,6 @@ def register(
     *,
     ssh: str = "",
     sha256: str = "",
-    mount: str = "",
 ) -> str:
     """Stage an external pin and report the archive or URL used for reads.
 
@@ -295,7 +280,6 @@ def register(
         path: The destination relative to the project root.
         ssh: Optional advertised SSH host and archive root.
         sha256: Optional trusted digest of the bytes at a versioned HTTPS URL.
-        mount: Optional shared mount hint for a directory import.
     """
     dest = Path(path)
     if (
@@ -315,10 +299,10 @@ def register(
         remote_url.scheme != "https" or not remote_url.hostname or remote_url.username is not None
     ):
         raise ProjectError("register a direct HTTPS file URL without embedded credentials")
-    if sha256 and not remote_url or remote_url and (ssh or mount):
-        raise ProjectError("--sha256 is for HTTPS sources; --ssh and --mount are for local paths")
-    if mount and not Path(mount).is_absolute():
-        raise ProjectError("--mount takes an absolute archive directory")
+    if sha256 and not remote_url:
+        raise ProjectError("--sha256 requires an HTTPS source")
+    if ssh and remote_url:
+        raise ProjectError("--ssh requires a local source")
     name = dest.as_posix()
     git_dir = dataset._git(["rev-parse", "--git-common-dir"], cwd=root).strip()
     lock = (root / git_dir / "lc-register.lock").open("a")
@@ -390,7 +374,7 @@ def register(
                     raise ProjectError(f"{name} pins {old}; the producer pins {key}")
                 route = _producer(root, checkout, file, key, ssh)
             else:
-                key, route = _mounted(root, local.resolve(), dest, old, ssh, mount)
+                key, route = _mounted(root, local.resolve(), dest, old, ssh)
         if line:
             _append_rule(root, attrs, line)
         if not old:
