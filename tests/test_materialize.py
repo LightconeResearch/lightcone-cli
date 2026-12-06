@@ -499,7 +499,8 @@ def test_a_run_asks_astra_once_however_far_a_remake_cascades(
     asked: list[Path] = []
     status = api.status
 
-    def counted(path: Path) -> api.StatusReport:
+    def counted(path: Path, *, offline: bool) -> api.StatusReport:
+        assert offline
         asked.append(path)
         return status(path)
 
@@ -1743,7 +1744,7 @@ def test_a_file_git_left_a_stand_in_for_bytes_this_clone_holds_is_filled_in(
     root = analysis(_TWO)
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
-    assert engine.fetch(clone, []).ok
+    assert dataset.get(clone, [_FIRST, _SECOND]) == {}
     (clone / _FIRST).unlink()
     dataset._git(["reset", "-q", "--hard"], cwd=clone)
     with pytest.raises(content.ContentNotFetchedError):
@@ -1780,6 +1781,13 @@ def test_a_result_no_remote_holds_is_missing_and_made_again(
     assert (clone / _SECOND).read_text() == "alpha\nalpha\n"
 
 
+def _remote_origin(root: Path, clone: Path) -> None:
+    """Reach the fixture as a network remote so the test exercises a transfer."""
+    url = "https://example.test/analysis"
+    dataset._git(["config", f"url.{root}.insteadOf", url], cwd=clone)
+    dataset._git(["remote", "set-url", "origin", url], cwd=clone)
+
+
 def test_fetch_brings_the_bytes_of_current_results_and_not_of_stale_ones(
     analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
@@ -1788,6 +1796,7 @@ def test_fetch_brings_the_bytes_of_current_results_and_not_of_stale_ones(
     root = analysis(_TWO)
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
+    _remote_origin(root, clone)
     spec = clone / "astra.yaml"
     spec.write_text(spec.read_text().replace("cat {inputs.first}", "cat -u {inputs.first}"))
     dataset.save(clone, [spec], "change the second recipe")
@@ -1813,6 +1822,7 @@ def test_fetch_of_a_target_fetches_it_and_not_what_it_reads(
     root = analysis(_TWO)
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
+    _remote_origin(root, clone)
 
     assert engine.fetch(clone, ["second"]).fetched == ["second#baseline"]
     assert [r.unfetched for r in engine.status(clone).results] == [True, False]
@@ -1840,6 +1850,7 @@ def test_fetch_brings_an_input_named_by_its_id(
     root = analysis(_READS, {"data/catalog.txt": "catalog v1\n"})
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
+    _remote_origin(root, clone)
 
     assert engine.fetch(clone, []).fetched == ["fit"]
     with pytest.raises(content.ContentNotFetchedError):
@@ -1918,6 +1929,7 @@ def test_a_result_its_remote_lost_is_missing_once_a_fetch_finds_out(
     root = analysis(_TWO)
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     clone = clone_of(root, tmp_path)
+    _remote_origin(root, clone)
     key = dataset._git(["annex", "lookupkey", _FIRST], cwd=root).strip()
     stored = root / dataset._git(["annex", "contentlocation", key], cwd=root).strip()
     stored.parent.chmod(0o755)

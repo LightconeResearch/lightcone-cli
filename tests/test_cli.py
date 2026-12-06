@@ -31,7 +31,7 @@ def test_help_advertises_exactly_the_verbs_that_work(runner: CliRunner) -> None:
     assert result.exit_code == 0
     listed = re.findall(r"^  (\S+)  ", result.output.partition("Commands:")[2], re.MULTILINE)
     assert listed == [
-        "build", "compute", "fetch", "init", "materialize", "publish", "run", "status",
+        "build", "compute", "fetch", "init", "materialize", "publish", "register", "run", "status",
     ]
 
 
@@ -937,6 +937,7 @@ def test_fetch_json_is_machine_readable(
         "ok": True,
         "fetched": ["fit#baseline"],
         "present": ["summary#baseline"],
+        "in_place": [],
         "left": {},
         "failed": {},
         "inputs": [],
@@ -1011,7 +1012,8 @@ def test_a_first_publication_says_what_it_created_sent_and_how_to_clone_it(
         _published(
             created=True,
             declared=True,
-            sent={"results/fit.txt": "result", "results/all.txt": "result", "data/c.txt": "input"},
+            sent={"results/fit.txt": "result", "results/all.txt": "result",
+                  ".datalad/environments/lc-env-test/image": "image"},
             commits=4,
         ),
     )
@@ -1020,7 +1022,7 @@ def test_a_first_publication_says_what_it_created_sent_and_how_to_clone_it(
 
     assert result.exit_code == 0
     assert "created  github.com/alice/analysis, private" in result.output
-    assert "data     2 results, 1 input → GitHub LFS of" in result.output
+    assert "data     2 results, 1 image → GitHub LFS of" in result.output
     assert "commits  main at 3f2a1c8 → github.com/alice/analysis" in result.output
     assert "git clone https://github.com/alice/analysis" in result.output
 
@@ -1037,7 +1039,7 @@ def test_a_publication_with_nothing_to_send_says_so(
     assert "2 uncommitted change(s) are not published" in result.output
 
 
-def test_what_could_not_be_sent_fails_the_publication_and_what_nobody_holds_does_not(
+def test_publish_names_unavailable_outputs_and_blocked_files(
     runner: CliRunner, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _publish_stub(monkeypatch, _published(nowhere=["results/old.txt"], commits=1))
@@ -1050,7 +1052,7 @@ def test_what_could_not_be_sent_fails_the_publication_and_what_nobody_holds_does
     assert "results/old.txt" in held_nowhere.output
     assert refused.exit_code == 1
     assert "results/big.h5 — over the quota [x]" in refused.output
-    assert "publishing again" in refused.output
+    assert "Release blocked" in refused.output
 
 
 def test_check_exits_1_while_anything_is_unpublished(

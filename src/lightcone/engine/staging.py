@@ -43,12 +43,12 @@ import os
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
 from uuid import uuid4
 
-from lightcone.engine import container, content, dataset, environments, plan, project
+from lightcone.engine import container, content, dataset, environments, plan, project, sources
 from lightcone.engine.project import ProjectError
 
 RUNS = ".lightcone/runs"
@@ -75,6 +75,8 @@ class Stage:
     branch: str
     #: A task may still be writing here, or it holds uncollected results.
     busy: bool = False
+    # The worker checks these pins against the files on its own machine.
+    pins: dict[Path, sources.Pin] = field(default_factory=dict)
 
     def __enter__(self) -> Stage:
         return self
@@ -200,19 +202,12 @@ def fill(stage: Stage, paths: Sequence[str]) -> list[str]:
         dataset.annexed(stage.project, stage.commit) if dataset.is_annexed(stage.project) else {}
     )
     wanted = set(paths)
-    keys = sorted({annexed[path] for path in wanted & annexed.keys()})
-    locations = dataset.locations(stage.project, keys)
-    # The tree is the commit's, so a path names the same key in both.
-    absent = sorted(path for path in wanted & annexed.keys() if annexed[path] not in locations)
-    failed = dataset.get(stage.project, absent)
-    locations.update(dataset.locations(stage.project, sorted({annexed[path] for path in absent})))
-    warnings = [f"{path}: could not be fetched — {why}" for path, why in failed.items()
-                if annexed[path] not in locations]
-    for path, key in annexed.items():
-        here = stage.root / path
-        here.unlink(missing_ok=True)
-        if path in wanted and key in locations:
-            here.symlink_to(locations[key])
+    needed = {path: key for path, key in annexed.items() if path in wanted}
+    locations, warnings = _objects(stage, stage.root, needed)
+    for path in annexed:
+        (stage.root / path).unlink(missing_ok=True)
+        if path in needed and needed[path] in locations:
+            (stage.root / path).symlink_to(locations[needed[path]])
     # Files another tool keeps are never mistaken for their pointers. A fetched
     # LFS file is admitted only if it matches the oid in the pinned pointer.
     for name in wanted - annexed.keys():
@@ -267,9 +262,7 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
         if dataset.is_annexed(stage.project) else {}
     )
     annexed = {path: key for path in paths if (key := named.get(f"{commit}:{path}"))}
-    locations, warnings = _objects(
-        stage.project, {f"{commit}:{path}": key for path, key in annexed.items()}
-    )
+    locations, warnings = _objects(stage, tree, annexed)
     for path, key in annexed.items():
         if key in locations:
             (tree / path).parent.mkdir(parents=True, exist_ok=True)
@@ -287,38 +280,36 @@ def give(stage: Stage, commit: str, paths: Sequence[str]) -> list[str]:
     return warnings
 
 
-def _objects(root: Path, wanted: Mapping[str, str]) -> tuple[dict[str, Path], list[str]]:
-    """Find the object of each file in the project's annex, fetching what is absent.
-
-    By key, for a file at another commit: the working tree has no such
-    file to ask git-annex for.
-
-    Args:
-        root: The researcher's project.
-        wanted: Each file, as a failure names it → its key.
-
-    Returns:
-        Each key's object file, and a failure for each file not fetched.
-    """
+def _objects(
+    stage: Stage, tree: Path, wanted: Mapping[str, str],
+) -> tuple[dict[str, Path], list[str]]:
+    """Locate pins for this revision. Only an explicit fetch transfers registered inputs."""
+    root = stage.project
     keys = sorted(set(wanted.values()))
+    pins = sources.pins(root, keys)
+    external = {key: pin for key, pin in pins.items() if pin.registered}
     locations = dataset.locations(root, keys)
-    warnings = []
-    if absent := [key for key in keys if key not in locations]:
-        # Let get ask its configured remotes even if a log is out of date.
-        got = project._run(
-            ["git", *dataset.reaching(root), "annex", "get", "--json", "--batch-keys"],
-            cwd=root, stdin="".join(f"{key}\n" for key in absent),
-        )
-        locations.update(dataset.locations(root, absent))
-        if lost := [key for key in absent if key not in locations]:
-            held = dataset.copies(root, lost)
-            for key in lost:
-                why = got.stderr.strip() or (
-                    dataset.NO_REMOTE if not any(held.get(key, (False, frozenset())))
-                    else "the known copies could not be fetched"
-                )
-                files = ", ".join(sorted(path for path, each in wanted.items() if each == key))
-                warnings.append(f"{files}: could not be fetched — {why}")
+    warnings: list[str] = []
+    borrowed = (sources.local_objects(dataset.beside(root), missing, warnings)
+                if (missing := external.keys() - locations.keys()) else {})
+    locations.update(borrowed)
+    for path, key in wanted.items():
+        if key in external:
+            stage.pins[tree / path] = external[key]
+            if external[key].mounts:
+                locations.setdefault(key, external[key].mounts[0])
+    absent = [key for key in keys if key not in locations and key not in external]
+    if absent and tree == stage.root:
+        paths = [path for path, key in wanted.items() if key in absent]
+        failed = dataset.get(root, paths)
+        warnings += [f"{path}: could not be fetched — {why}" for path, why in failed.items()]
+    elif absent:
+        # A historical path may name a different key in the working tree.
+        got = dataset._run([*dataset.reaching(root), "annex", "get", "--json", "--batch-keys"],
+                           cwd=root, stdin="".join(f"{key}\n" for key in absent))
+        if got.returncode:
+            warnings.append(f"could not fetch historical content: {got.stderr.strip()}")
+    locations.update(dataset.locations(root, absent))
     return locations, warnings
 
 

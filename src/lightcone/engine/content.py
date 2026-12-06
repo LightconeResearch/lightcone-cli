@@ -134,6 +134,15 @@ def standin(path: Path) -> str | None:
     return None
 
 
+def annex_key(path: Path) -> str | None:
+    """Read the key from the working entry, including an edited or staged stand-in."""
+    if locked(path):
+        return os.path.basename(os.readlink(path))
+    if standin(path) == "git-annex":
+        return path.read_text().rstrip("\n").rsplit("/", 1)[-1]
+    return None
+
+
 def digest_file(path: Path) -> Digest:
     """Hash a file the way a record names content.
 

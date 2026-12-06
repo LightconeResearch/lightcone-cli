@@ -43,7 +43,7 @@ from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
 if TYPE_CHECKING:
-    from astra.api import Commit, Place, Result, Source, Status, StatusReport
+    from astra.api import Commit, Place, ResolvedAnalysis, Result, Source, Status, StatusReport
 
 #: A result's id, as ASTRA gives it — ``fit#baseline``, or ``fit`` for an
 #: output built once; ``stage.fit#u1`` for a sub-analysis's result — which
@@ -58,6 +58,9 @@ COMMITS = ".lightcone/commits"
 #: Of what ASTRA notes for an author, the two a run would silently live
 #: with: an output nothing plans, and a command that runs code from outside
 #: its analysis.
+_FOREIGN = ("the analysis `{}` is declared from another repository, and lc reads other "
+            "commits from the project's own history only.")
+
 _NOTED = ("UNPLANNED_OUTPUT", "CODE_OUTSIDE_ANALYSIS")
 
 
@@ -67,6 +70,11 @@ class SourceFile:
 
     path: str
     commit: Commit | None
+
+    @property
+    def qualified(self) -> str:
+        """The project path, qualified by its revision for historical files."""
+        return f"{self.commit.id}:{self.path}" if self.commit else self.path
 
     @property
     def run_path(self) -> str:
@@ -256,6 +264,25 @@ class Graph:
 # =============================================================================
 
 
+def resolved(root: Path) -> ResolvedAnalysis:
+    """Resolve local and historical declarations without contacting a remote."""
+    from astra import api
+
+    with asking_astra(root):
+        analysis = api.resolve(root, commits=COMMITS, offline=True)
+    if elsewhere := sorted(
+        each.key for each in analysis.analyses if each.commit and each.commit.repository
+    ):
+        raise ProjectError(_FOREIGN.format(elsewhere[0]))
+    return analysis
+
+
+def input_files(analysis: ResolvedAnalysis) -> dict[str, SourceFile]:
+    """Look up each resolved input by its ref, at its owning revision."""
+    return {item.ref: SourceFile(item.path, each.commit)
+            for each in analysis.analyses for item in each.inputs}
+
+
 def build(root: Path) -> Graph:
     """Read a project's analysis into a graph of tasks.
 
@@ -273,29 +300,19 @@ def build(root: Path) -> Graph:
     """
     from astra import api
 
+    analysis = resolved(root)
     with asking_astra(root):
-        analysis = api.resolve(root, commits=COMMITS)
-        report = api.status(root)
+        report = api.status(root, offline=True)
     if report.head != analysis.head:
         # The statuses are of another commit's results than the ones resolved.
         raise ProjectError(
             f"The repository moved from {analysis.head} to {report.head} while lc was "
             "reading the analysis. Run again."
         )
-    if elsewhere := sorted(
-        each.key for each in analysis.analyses if each.commit and each.commit.repository
-    ):
-        raise ProjectError(
-            f"the analysis `{elsewhere[0]}` is declared from another repository, and lc "
-            "reads other commits from the project's own history only."
-        )
     outputs = {
         output.ref: (each.folder, output) for each in analysis.analyses for output in each.outputs
     }
-    input_files = {
-        item.ref: SourceFile(item.path, each.commit)
-        for each in analysis.analyses for item in each.inputs
-    }
+    inputs = input_files(analysis)
     result_files = {
         result.id: SourceFile(result.places[0].file_path, result.commit)
         for result in analysis.results
@@ -310,7 +327,7 @@ def build(root: Path) -> Graph:
         sources = []
         for source in result.inputs:
             if source.input is not None:
-                file = input_files[source.input]
+                file = inputs[source.input]
             else:
                 assert source.result is not None
                 file = result_files[source.result]
@@ -367,6 +384,10 @@ def asking_astra(root: Path) -> Iterator[None]:
     try:
         yield
     except api.InvalidAnalysisError as e:
+        for diagnostic in e.report.diagnostics:
+            where = diagnostic.location.pointer or ""
+            if diagnostic.code == "REMOTE_UNREACHABLE" and where.startswith("/analyses/"):
+                raise ProjectError(_FOREIGN.format(where.rsplit("/", 1)[-1])) from e
         # In ASTRA's own words: one line per broken rule, placed in its file.
         listed = "\n".join(
             f"  {d.location.file}:{d.location.line or 0}:{d.location.column or 0} "

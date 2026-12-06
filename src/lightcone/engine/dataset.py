@@ -22,13 +22,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import SplitResult
 
 from lightcone.engine import github, project
 
@@ -685,7 +687,9 @@ def holders(directory: Path, paths: Sequence[str]) -> dict[str, tuple[str, ...]]
         found = [*answer.get("whereis", []), *answer.get("untrusted", [])]
         # By name: git-annex lists copies by repository id, which says nothing.
         held[answer["file"]] = tuple(
-            sorted({remotes[copy["uuid"]] for copy in found if copy["uuid"] in remotes})
+            sorted({remotes[copy["uuid"]] for copy in found if copy["uuid"] in remotes}
+                   | {"web" for copy in found if any(u.startswith("https://")
+                                                     for u in copy.get("urls", []))})
         )
     return held
 
@@ -713,7 +717,7 @@ def get(directory: Path, paths: Sequence[str]) -> dict[str, str]:
         return {}
     reach = reaching(directory)
     got = project._run(
-        ["git", *reach, "annex", "get", "--json", "--batch"],
+        ["git", *reach, "-c", "annex.verify=true", "annex", "get", "--json", "--batch"],
         cwd=directory,
         stdin="".join(f"{path}\n" for path in paths),
     )
@@ -835,11 +839,13 @@ def stores(directory: Path) -> list[Store]:
     here = _configured(directory)
     kinds: dict[str, Literal["github-lfs", "directory"] | None] = {}
     reached: dict[str, dict[str, tuple[str, bool]]] = {}
+    sources = {uuid for uuid, groups in _annex_log(directory, "group.log").items()
+               if "source" in groups}
     # A store's own declaration before another address of it.
     for name, settings in sorted(
         _declared(directory).items(), key=lambda item: ("sameas-uuid" in item[1], item[0])
     ):
-        if name not in here:
+        if name not in here or settings.get("importtree") == "yes" or settings["uuid"] in sources:
             continue
         kinds.setdefault(settings["uuid"], _KINDS.get(settings.get("type", "")))
         reached.setdefault(settings["uuid"], {})[name] = (
@@ -850,6 +856,38 @@ def stores(directory: Path) -> list[Store]:
         Store(kinds[uuid], next(iter(remotes.values()))[0], uuid, remotes)
         for uuid, remotes in sorted(reached.items())
     ]
+
+
+def confirm_readers(directory: Path) -> None:
+    """Let git publish the log of an inherited source while keeping that source read-only.
+
+    git-annex's pre-push hook requires verification even for a remote used only for
+    reads. Keep that hook and verify only the exact import or producer declaration.
+    A changed address still needs the clone's explicit acceptance.
+    """
+    here = _configured(directory)
+    readers = _annex_log(directory, "group.log")
+    for name, cfg in _declared(directory).items():
+        local = here.get(name, {})
+        if local.get("annex-verified") not in _UNCONFIRMED:
+            continue
+        if cfg.get("type") == "rsync" and cfg.get("importtree") == "yes":
+            address = cfg["rsyncurl"]
+            expected = {"type": "rsync", "importtree": "yes", "rsyncurl": address,
+                        "encryption": "none", "autoenable": "true"}
+            active = local.get("annex-rsyncurl")
+        elif cfg.get("type") == "git" and "source" in readers.get(cfg["uuid"], []):
+            address = cfg["location"]
+            expected = {"type": "git", "location": address, "autoenable": "true"}
+            active = local.get("url")
+        else:
+            continue
+        if not ssh_location(address):
+            raise project.ProjectError(f"{name} does not advertise an SSH read address")
+        if address != active:
+            raise project.ProjectError(f"the advertised read address for {name} has changed")
+        _git(["config", f"remote.{name}.annex-readonly", "true"], cwd=directory)
+        confirm(directory, name, expected)
 
 
 def unsettled(directory: Path) -> dict[str, str]:
@@ -966,17 +1004,10 @@ def keys(directory: Path, files: Sequence[str]) -> dict[str, str]:
     """
     if not files:
         return {}
-    looked = project._run(
-        ["git", "annex", "lookupkey", "--ref", "--batch"],
-        cwd=directory,
-        stdin="".join(f"{name}\n" for name in files),
-    )
-    # One line out per file in: its key, or empty.
-    return {
-        name: key
-        for name, key in zip(files, looked.stdout.split("\n"), strict=False)
-        if key.strip()
-    }
+    looked = _git(["annex", "lookupkey", "--ref", "--batch", "-z"], cwd=directory,
+                  stdin="".join(f"{name}\0" for name in files))
+    return {name: key for name, key in zip(files, looked.splitlines(), strict=True) if key}
+
 
 
 def copies(directory: Path, wanted: Iterable[str]) -> dict[str, tuple[bool, frozenset[str]]]:
@@ -994,22 +1025,24 @@ def copies(directory: Path, wanted: Iterable[str]) -> dict[str, tuple[bool, froz
         Each key → whether this clone holds its bytes, and the id of each
         other repository the log says does.
     """
-    asked = project._run(
-        ["git", "annex", "whereis", "--json", "--batch-keys"],
-        cwd=directory,
-        stdin="".join(f"{key}\n" for key in wanted),
-    )
-    held = {}
-    for line in asked.stdout.splitlines():
-        if not line.strip():
-            continue
-        answer = json.loads(line)
-        found = [*answer.get("whereis", []), *answer.get("untrusted", [])]
-        held[answer["key"]] = (
-            any(copy["here"] for copy in found),
-            frozenset(copy["uuid"] for copy in found if not copy["here"]),
-        )
-    return held
+    return {
+        key: (any(copy["here"] for copy in found),
+              frozenset(copy["uuid"] for copy in found if not copy["here"]))
+        for key, found in whereis(directory, wanted).items()
+    }
+
+
+def whereis(directory: Path, keys: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
+    """Read the recorded holders and URLs for exact keys in one offline query."""
+    batch = "".join(f"{key}\n" for key in dict.fromkeys(keys))
+    if not batch:
+        return {}
+    asked = _run(["annex", "whereis", "--json", "--batch-keys"], cwd=directory, stdin=batch)
+    # An untrusted archive is still a read route. whereis exits 1 if it is the only copy.
+    return {
+        answer["key"]: [*answer.get("whereis", []), *answer.get("untrusted", [])]
+        for answer in map(json.loads, filter(None, asked.stdout.splitlines()))
+    }
 
 
 def send(directory: Path, remote: str, wanted: Sequence[str]) -> dict[str, str]:
@@ -1138,6 +1171,24 @@ def ssh(directory: Path) -> str:
     return f"{own.strip() or 'ssh'} -o BatchMode=yes"
 
 
+def ssh_location(address: str) -> bool:
+    """Whether an advertised source is an SSH host with an absolute repository path."""
+    host = r"(?:[\w.-]+@)?[\w][\w.-]*"
+    pattern = rf"(?:ssh://{host}(?::[0-9]+)?/|{host}:/)[^\x00-\x1f]*"
+    return re.fullmatch(pattern, address) is not None
+
+
+def via_ssh(directory: Path, endpoint: SplitResult, argv: list[str]) -> list[str]:
+    """Run argv at a repository's SSH endpoint with the project's noninteractive transport."""
+    return [
+        *shlex.split(ssh(directory)),
+        *(["-p", str(endpoint.port)] if endpoint.port else []),
+        f"{endpoint.username}@{endpoint.hostname}"
+        if endpoint.username else str(endpoint.hostname),
+        shlex.join(argv),
+    ]
+
+
 def reaching(directory: Path) -> list[str]:
     """Give git's options for a command that reaches a remote.
 
@@ -1186,6 +1237,15 @@ def _remotes(directory: Path) -> dict[str, str]:
     for name in sorted(here):
         if uuid := here[name].get("annex-uuid") or declared.get(name, {}).get("uuid"):
             remotes.setdefault(uuid, name)
+    # A pull may bring a remote this clone has yet to enable. Reading status
+    # must not contact it just to learn its name.
+    waiting = declared.keys() - here.keys()
+    if waiting:
+        trust = _annex_log(directory, "trust.log")
+        for name in sorted(waiting):
+            uuid = declared[name]["uuid"]
+            if trust.get(uuid, [])[:1] != ["X"]:
+                remotes.setdefault(uuid, name)
     return remotes
 
 
@@ -1194,7 +1254,8 @@ def _configured(directory: Path) -> dict[str, dict[str, str]]:
     it: its ``url``, git-annex's id for what it reaches (``annex-uuid``),
     and where confirming it stands (``annex-verified``)."""
     listed = _ask(
-        ["config", "--get-regexp", r"^remote\..+\.(url|annex-uuid|annex-verified)$"],
+        ["config", "--get-regexp",
+         r"^remote\..+\.(url|annex-uuid|annex-verified|annex-directory|annex-rsyncurl)$"],
         cwd=directory,
     )
     found: dict[str, dict[str, str]] = {}
@@ -1205,7 +1266,7 @@ def _configured(directory: Path) -> dict[str, dict[str, str]]:
     return found
 
 
-def _declared(directory: Path) -> dict[str, dict[str, str]]:
+def _declared(directory: Path, *, automatic: bool = True) -> dict[str, dict[str, str]]:
     """Each remote the project declares for git-annex to enable by itself,
     by name → its declaration, with ``uuid``, the id of the repository it
     reaches.
@@ -1217,8 +1278,11 @@ def _declared(directory: Path) -> dict[str, dict[str, str]]:
     for uuid, fields in _annex_log(directory, "remote.log").items():
         settings = dict(field.split("=", 1) for field in fields if "=" in field)
         name = settings.get("sameas-name") or settings.get("name")
-        if name and settings.get("autoenable") == "true":
-            declared[name] = {**settings, "uuid": settings.get("sameas-uuid", uuid)}
+        if name and (not automatic or settings.get("autoenable") == "true"):
+            declared[name] = {
+                **{k: re.sub(r"&(\d+);", lambda m: chr(int(m[1])), v) for k, v in settings.items()},
+                "uuid": settings.get("sameas-uuid", uuid),
+            }
     return declared
 
 
@@ -1304,9 +1368,9 @@ def _ask(argv: list[str], *, cwd: Path) -> str | None:
     return str(proc.stdout or "")
 
 
-def _git(argv: list[str], *, cwd: Path) -> str:
+def _git(argv: list[str], *, cwd: Path, stdin: str | None = None) -> str:
     """Run git in *cwd*, returning its stdout; a nonzero exit raises."""
-    proc = _run(argv, cwd=cwd)
+    proc = _run(argv, cwd=cwd, stdin=stdin)
     if proc.returncode != 0:
         raise project.ProjectError(f"`git {' '.join(argv)}` failed:\n{proc.stderr.strip()}")
     return str(proc.stdout or "")
@@ -1393,7 +1457,7 @@ def beside(directory: Path) -> list[Path]:
     return [
         (directory / url).resolve()
         for name in sorted(_remotes(directory).values())
-        if (url := here[name].get("url", "").removeprefix("file://"))
+        if (url := here.get(name, {}).get("url", "").removeprefix("file://"))
         and (directory / url).is_dir()
     ]
 

@@ -43,6 +43,7 @@ from lightcone.engine import (
     identity,
     plan,
     sandbox,
+    sources,
     staging,
 )
 from lightcone.engine.execution_resources import TaskResources
@@ -127,6 +128,7 @@ class RunContext:
     hashed: Mapping[Path, tuple[tuple[int, int, int], content.Digest]] = field(
         default_factory=dict
     )
+    pins: Mapping[Path, sources.Pin] = field(default_factory=dict)
 
 
 def require_in_commit(root: Path, specs: Sequence[str]) -> None:
@@ -335,9 +337,11 @@ def execute(
     read = []
     watched: dict[str, tuple[Path, tuple[int, int, int]]] = {}
     for entry, path in task.inputs.items():
+        pin = context.pins.get(path)
         try:
+            verified = pin.read(path) if pin else None
             content.require_fetched(path)
-            stamp = content.stamp(path)
+            stamp = verified[0] if verified else content.stamp(path)
             # What was read of this very file already is taken: by the task
             # that made or kept the result, or by the driver, for every task
             # of the run that reads it. Any other file is hashed here.
@@ -346,9 +350,12 @@ def execute(
             )
             if (producer := task.produced_by.get(entry)) is not None:
                 known = upstream[producer].stamp, upstream[producer].digest
-            digest = (
-                known[1] if known is not None and known[0] == stamp else content.digest_file(path)
-            )
+            if verified is not None:
+                digest = verified[1]
+            elif known is not None and known[0] == stamp:
+                digest = known[1]
+            else:
+                digest = content.digest_file(path)
         except (OSError, ProjectError) as e:
             return TaskOutcome(
                 task.id,
@@ -598,7 +605,8 @@ def main(argv: list[str]) -> int:
             # This entry point is a one-task driver; DataLad owns the final commit.
             stage.busy = True
             made = execute(
-                stage.root, task, upstream, RunContext(environment, stage.commit, runtime)
+                stage.root, task, upstream,
+                RunContext(environment, stage.commit, runtime, pins=stage.pins),
             )
             if made.status == "made":
                 # DataLad removed/unlocked this task's destinations before calling us.

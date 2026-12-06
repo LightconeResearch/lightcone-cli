@@ -32,6 +32,7 @@ from lightcone.engine import (
     identity,
     plan,
     project,
+    sources,
     staging,
     worker,
 )
@@ -402,6 +403,8 @@ class FetchReport:
     fetched: list[str] = field(default_factory=list)
     #: Those whose bytes this clone already held.
     present: list[str] = field(default_factory=list)
+    #: Verified local sources that can be read without transferring content.
+    in_place: list[str] = field(default_factory=list)
     #: Results that are stale or missing, so not fetched: a run makes them
     #: again — id → state.
     left: dict[str, str] = field(default_factory=dict)
@@ -456,7 +459,7 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     project.require_git_annex()
     scan = MaterializeReport()
     report = FetchReport()
-    graph, environment = _graph(root, [], scan)
+    graph, environment = _graph(root, [], scan, enable_remotes=True)
     report.warnings = scan.warnings
     # ASTRA refuses an analysis in which an input and an output share an
     # id (`AMBIGUOUS_ID`), so a target names one or the other.
@@ -471,16 +474,18 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     report.inputs = [target for target in dict.fromkeys(targets) if target in graph.inputs]
     results = [target for target in targets if target not in graph.inputs]
     asked = set(graph.resolve(results)) if targets else set(graph.tasks)
-    wanted: dict[str, str] = {}
+    wanted: dict[str, list[str]] = {}
+    local: dict[str, list[str]] = {}
+    present_results = []
     for name in report.inputs:
         ref, declared = graph.inputs[name]
         kept = graph.checked.inputs.get(ref)
         if kept is None or kept.state == "present":
-            report.present.append(name)
+            local.setdefault(declared, []).append(name)
         elif kept.kept_by != "git-annex":
             report.failed[name] = f"its bytes are kept by {kept.kept_by}, not git-annex"
         else:
-            wanted[declared] = name
+            wanted.setdefault(declared, []).append(name)
     for found in _classify(root, graph, environment, refresh=()):
         key, held = found.task.id, found.found.bytes
         if key not in asked:
@@ -488,27 +493,71 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
         if found.verdict.state in ("stale", "missing"):
             report.left[key] = found.verdict.state
         elif held is None or held.state == "present":
-            report.present.append(key)
+            present_results.append(key)
         elif held.kept_by != "git-annex":
             report.failed[key] = f"its bytes are kept by {held.kept_by}, not git-annex"
         else:
-            wanted[plan.declared_path(root, found.task.path)] = key
-    if wanted and not dataset.is_annexed(root):
-        # Asked to fetch, git-annex would set itself up, without the rest
-        # of what `lc init` converges.
+            wanted.setdefault(plan.declared_path(root, found.task.path), []).append(key)
+    paths = [f":{path}" for path in (*local, *wanted)]
+    annex = dataset.is_annexed(root) if paths else False
+    if wanted and not annex:
         raise ProjectError(
             "git-annex is not set up in this clone, so nothing can be fetched into it — "
             "`lc init` sets it up."
         )
-    for place, why in dataset.get(root, list(wanted)).items():
-        name = wanted[place]
-        # A result no remote holds any more is one a run makes; nothing
-        # makes an input.
-        lost = why == dataset.NO_REMOTE and name not in report.inputs
-        report.failed[name] = (
-            f"{why}, and it is missing now — `lc materialize` makes it again" if lost else why
-        )
-    report.fetched = [key for key in dict.fromkeys(wanted.values()) if key not in report.failed]
+    keys = dataset.keys(root, paths) if annex else {}
+    pins = sources.pins(root, keys.values())
+    for path, names in local.items():
+        pin = pins.get(keys.get(f":{path}", ""))
+        if pin and pin.registered:
+            try:
+                sources.read_pin(root / path, pin.key)
+            except (OSError, ProjectError):
+                wanted[path] = names
+                continue
+        report.present.extend(names)
+    report.present.extend(present_results)
+    if not wanted:
+        return report
+    needed = [keys[f":{p}"] for p in wanted if f":{p}" in keys]
+    nearby = sources.local_objects([root, *dataset.beside(root)], needed, report.warnings)
+    suspect: set[str] = set()
+    for path, names in list(wanted.items()):
+        if (pin := pins.get(keys.get(f":{path}", ""))) is None:
+            continue
+        candidates = ([nearby[pin.key]] if pin.key in nearby else []) + list(pin.mounts)
+        for candidate in candidates:
+            try:
+                if pin.registered or pin.key.startswith(("SHA256-", "SHA256E-")):
+                    sources.read_pin(candidate, pin.key)
+                elif not candidate.is_file():
+                    continue
+            except (OSError, ProjectError):
+                if candidate == nearby.get(pin.key):
+                    suspect.add(pin.key)
+                continue
+            report.in_place.extend(names)
+            del wanted[path]
+            break
+    failed = dataset.get(root, list(wanted))
+    for path, names in wanted.items():
+        key = keys.get(f":{path}", "")
+        why = failed.get(path, "")
+        if not why and key in suspect:
+            # get may have found the corrupt object already in this clone.
+            try:
+                sources.read_pin(root / path, key)
+            except (OSError, ProjectError) as error:
+                why = str(error)
+        for name in names:
+            if not why:
+                report.fetched.append(name)
+            elif why == dataset.NO_REMOTE and name not in report.inputs:
+                report.failed[name] = (
+                    f"{why}, and it is missing now — `lc materialize` makes it again"
+                )
+            else:
+                report.failed[name] = f"{key}: {why}" if key and pins[key].registered else why
     return report
 
 
@@ -547,7 +596,7 @@ def materialize(
     # before the image: a refusal here must not cost a minutes-long
     # build, and must not leave an archive commit behind a run that
     # "failed" on a typo in the spec.
-    graph, environment = _graph(root, targets, report)
+    graph, environment = _graph(root, targets, report, enable_remotes=True)
     # The declaration and environment must describe committed files before
     # either image preparation or the pinned execution checkout is made.
     if changes := dataset.status(root):
@@ -605,7 +654,9 @@ def materialize(
                 }
             )
             hashed: dict[Path, tuple[tuple[int, int, int], content.Digest]] = {}
-            for path in sorted(path for path, count in readers.items() if count > 1):
+            for path, count in sorted(readers.items()):
+                if count < 2 or path in stage.pins:
+                    continue
                 with suppress(OSError, ProjectError):
                     content.require_fetched(path)
                     hashed[path] = content.stamp(path), content.digest_file(path)
@@ -616,6 +667,7 @@ def materialize(
                 commit=commit,
                 runtime=runtime,
                 hashed=hashed,
+                pins=stage.pins,
             )
             pending: dict[ResultId, Any] = {}
             handles = []
@@ -674,6 +726,7 @@ def materialize(
             # Dask's delivery order need not be dependency order: collection
             # follows ASTRA's, one result at a time, so another run's can land
             # between two of this one's.
+            external = {path.relative_to(stage.root) for path in stage.pins}
             for key, original in graph.tasks.items():
                 if (outcome := outcomes.get(key)) is None:
                     continue
@@ -682,9 +735,9 @@ def materialize(
                         staging.collecting(stage, [original.path, original.record_path]),
                         staging.collect(prepared.tasks[key], original),
                     ):
-                        _consume(root, original, outcome, dsid, runtime, report)
+                        _consume(root, original, outcome, dsid, runtime, report, external)
                 else:
-                    _consume(root, original, outcome, dsid, runtime, report)
+                    _consume(root, original, outcome, dsid, runtime, report, external)
             if report.made:
                 dataset.restage(root)
             if isinstance(stopped, ProjectError):
@@ -751,6 +804,7 @@ def _consume(
     dsid: str,
     runtime: container.Runtime,
     report: MaterializeReport,
+    external: Collection[Path],
 ) -> None:
     """Report one finished task and commit a collected success."""
     name = task.id
@@ -763,7 +817,7 @@ def _consume(
     if outcome.status == "made":
         read = task.output_type in _READ
         dataset.save(
-            root, task.pathspecs, run_record(root, task, dsid, runtime),
+            root, task.pathspecs, run_record(root, task, dsid, runtime, external=external),
             annexed=[] if read else [task.path], in_git=[task.record_path],
             named={task.path: outcome.digest}, all_in_git=read,
         )
@@ -1148,7 +1202,10 @@ def _require_storable(root: Path, graph: Graph) -> None:
 # =============================================================================
 
 
-def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) -> str:
+def run_record(
+    root: Path, task: Task, dsid: str, runtime: container.Runtime, *,
+    external: Collection[Path] = (),
+) -> str:
     """Build the commit message for one result a run made.
 
     A ``[DATALAD RUNCMD]`` record — datalad's format, not ours, so all of
@@ -1168,6 +1225,7 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
         root: The project root.
         task: The result that was made.
         dsid: The dataset's UUID, which ``rerun`` reads.
+        external: Files the worker reads in place when DataLad replays this task.
         runtime: The run's execution world. A containerized run lists its
             committed image archive under ``extra_inputs``, which
             ``datalad rerun`` fetches before executing — so the worker
@@ -1192,7 +1250,8 @@ def run_record(root: Path, task: Task, dsid: str, runtime: container.Runtime) ->
         # What datalad fetches before it reruns: the files of the dataset.
         # One at another commit is the worker's to give, as a run gives it.
         "inputs": sorted(
-            file.path for _, file in task.sources if file.commit is None
+            file.path for _, file in task.sources
+            if file.commit is None and Path(file.path) not in external
         ),
         "outputs": [
             plan.declared_path(root, path) for path in (task.path, task.record_path)
@@ -1256,7 +1315,7 @@ def _repository_url() -> str:
 
 
 def _graph(
-    root: Path, targets: Sequence[str], report: MaterializeReport
+    root: Path, targets: Sequence[str], report: MaterializeReport, *, enable_remotes: bool = False,
 ) -> tuple[Graph, str]:
     """The tasks a run covers, and the environment they will be compared to.
 
@@ -1294,9 +1353,8 @@ def _graph(
         # Before ASTRA's checker reads the place of each result: a file
         # whose bytes are here, left as a stand-in, reads as one to fetch.
         dataset.populate(root)
-        # And before git-annex is asked who holds the rest: a store a pull
-        # brought is not one this clone fetches from until it is enabled.
-        dataset.enable_store(root)
+        if enable_remotes:
+            dataset.enable_store(root)
     graph = plan.build(root)
     report.warnings.extend(graph.notes)
     if targets:

@@ -1,8 +1,8 @@
 """Putting a project online: its commits on GitHub, its bytes in a store.
 
 ``lc publish`` converges one statement: the repository on GitHub holds the
-current branch, and the project's data store holds the bytes of every
-file the commit it is at names. Rerunning it is always safe.
+current branch, the output store holds its annexed results, and each required
+input can be retrieved from an advertised source. Rerunning it is always safe.
 
 GitHub holds git, not the bytes git-annex keeps, so those have a home of
 their own, the *store*: the repository's own Git LFS storage, or a
@@ -36,15 +36,13 @@ git-annex's log, in a repository lc creates.
 from __future__ import annotations
 
 import re
-import shlex
 import tomllib
-from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from lightcone.engine import dataset, github, materialize, plan, project
+from lightcone.engine import dataset, github, image, plan, project, sources, staging
 from lightcone.engine.project import ProjectError
 
 #: The first git-annex that sends nothing to a store a clone has not
@@ -71,6 +69,16 @@ _WHERE = """\
 
 
 @dataclass
+class InputCheck:
+    """The results that need a pin and the advertised routes checked for it."""
+
+    key: str
+    results: list[str]
+    verified: list[str] = field(default_factory=list)
+    errors: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class PublishReport:
     """What a publication sent, or — in check mode — what one would."""
 
@@ -91,13 +99,14 @@ class PublishReport:
     declared: bool = False
     confirmed: bool = False
     #: Each file whose bytes this call sent to the store → what it is: a
-    #: ``result``, an ``input`` or another ``file``. A file at a commit the
+    #: ``result`` or container ``image``. A file at a commit the
     #: analysis declares is named ``<commit>:<path>``.
     sent: dict[str, str] = field(default_factory=dict)
     #: Check mode: each file whose bytes are in this clone and not in the
     #: store.
     unsent: dict[str, str] = field(default_factory=dict)
-    #: Each file whose bytes could not be sent → why.
+    inputs: dict[str, InputCheck] = field(default_factory=dict)
+    #: Each file that blocked the release → why.
     failed: dict[str, str] = field(default_factory=dict)
     #: Files the commit names whose bytes are neither in this clone nor in
     #: the store: every other clone sees those results as missing.
@@ -125,7 +134,7 @@ class PublishReport:
     @property
     def published(self) -> bool:
         """Whether GitHub and the store hold all of the commit."""
-        return bool(self.target and self.store) and not (
+        return bool(self.target) and not (
             self.unsent or self.unpushed or self.failed or self.nowhere
         )
 
@@ -178,9 +187,7 @@ def publish(
     report = PublishReport()
     origin = dataset.remote_url(root, "origin")
     target = _target(origin, url)
-    if target is None or (check and not origin):
-        if check:
-            return report
+    if target is None and not check:
         raise ProjectError(
             "this project is not online yet. Name the repository on GitHub to publish it "
             f"to, and who can read it:\n  lc publish github.com/OWNER/{root.name} --private\n"
@@ -198,9 +205,16 @@ def publish(
             "uncommitted: review them with `git status`, then `git add` the files you "
             "want to publish and `git commit`. Run `lc publish` again afterwards."
         )
-    report.target, report.branch, report.commit = target.slug, branch, commit.strip()
-    dataset.populate(root)
+    report.branch, report.commit = branch, commit.strip()
+    report.target = target.slug if target else ""
+    report.uncommitted = len(dataset.status(root))
     dataset.enable_store(root)
+    files, kinds = _files(root, report)
+    verified: dict[tuple[str, sources.Route], str] = {}
+    _verify_inputs(root, report, verified)
+    if target is None or report.failed:
+        report.unsent, report.nowhere = _lacking(root, _store(root), files, kinds)
+        return report
     token = github.token(root)
 
     # --- What stands, before anything is done ------------------------------
@@ -219,7 +233,7 @@ def publish(
             )
     declared = _store(root)
     wanted = _wanted(data, target) if data else None
-    homeless = declared is None and wanted is None
+    homeless = bool(files) and declared is None and wanted is None
     if creating and (not visibility or homeless):
         asked = [
             *(["who can read it"] if not visibility else []),
@@ -251,15 +265,14 @@ def publish(
     else:
         _require_same_store(declared, wanted, confirm, target, check=check)
     theirs = _require_history(root, target, heads or {}, branch, report.commit, first=not origin)
-    report.uncommitted = len(dataset.status(root))
-    files, kinds = _files(root, report)
     unsent, report.nowhere = _lacking(root, declared, files, kinds)
     home = declared or wanted
     if home is not None and home.kind == "github-lfs":
         _require_lfs_takes(unsent, files)
     if check:
         report.unsent, report.unpushed = unsent, _commits(root, theirs, report.commit)
-        report.store = _described(declared, target) if declared is not None else ""
+        report.store = (_described(declared, target) if declared else
+                        wanted.location if wanted else "")
         return report
 
     # --- Doing it ---------------------------------------------------------
@@ -278,16 +291,14 @@ def publish(
         _declare(root, wanted, target)
         declared, report.declared = _store(root), True
         dataset.settle(root)
-    if declared is None:
-        raise ProjectError(
-            "git-annex took the store's declaration, and this clone does not have it as a "
-            "store: nothing was sent."
-        )
-    for remote, (address, sure) in declared.remotes.items():
-        if not sure:
-            dataset.confirm(root, remote, _settings(declared, address))
-            report.confirmed = True
-    report.store = _described(declared, target)
+    if declared is not None:
+        for remote, (address, sure) in declared.remotes.items():
+            if not sure:
+                dataset.confirm(root, remote, _settings(declared, address))
+                report.confirmed = True
+        report.store = _described(declared, target)
+    elif wanted or files:
+        raise ProjectError("git-annex did not enable the output store; nothing was sent")
     # GitHub's copy of git-annex's log says what others already sent, unless
     # it is the very one this clone last fetched or pushed. Each connection
     # to GitHub costs seconds over ssh (measured).
@@ -296,11 +307,14 @@ def publish(
         dataset._git([*dataset.reaching(root), "fetch", "-q", "origin"], cwd=root)
         unsent, report.nowhere = _lacking(root, declared, files, kinds)
 
+    for path in report.nowhere:
+        report.failed[path] = "the output is absent from both this clone and its store"
+    dataset.confirm_readers(root)
     refused = dataset.send(
         root,
         declared.remote(ssh=target.ssh),
         list(dict.fromkeys(files[name] for name in unsent)),
-    )
+    ) if declared and unsent else {}
     for name, kind in unsent.items():
         if (why := refused.get(files[name])) is None:
             report.sent[name] = kind
@@ -310,8 +324,10 @@ def publish(
         # Neither the log nor the commits: a commit whose bytes are not in
         # the store would reach clones as results to make again.
         return report
+    _push(root, report, target, heads or {}, verified)
+    if report.failed:
+        return report
     report.commits = _commits(root, theirs, report.commit)
-    _push(root, branch, target, heads or {})
     if going_public and not creating:
         assert token is not None
         github.make_public(target, token)
@@ -498,7 +514,8 @@ def _commits(root: Path, theirs: str, commit: str) -> int:
 
 
 def _push(
-    root: Path, branch: str, target: github.Repository, heads: dict[str, str]
+    root: Path, report: PublishReport, target: github.Repository, heads: dict[str, str],
+    verified: dict[tuple[str, sources.Route], str],
 ) -> None:
     """Send git-annex's log, then the branch, to GitHub.
 
@@ -513,36 +530,47 @@ def _push(
         ProjectError: If the branch moved, or GitHub refuses again, in
             git's own words.
     """
-    refs = [f"refs/heads/{branch}", "refs/heads/git-annex"]
-    push = [
-        "git", *dataset.reaching(root), "push", "-q", "--atomic", "origin",
-        *(f"{ref}:{ref}" for ref in refs),
-    ]  # fmt: skip
-    dataset.record_copies(root)
+    branch, commit = report.branch, report.commit
     tracked = (dataset._ask(["config", "--get", f"branch.{branch}.remote"], cwd=root) or "").strip()
-    held = [heads.get(ref.removeprefix("refs/heads/"), "") for ref in refs]
-    if tracked and dataset._git(["rev-parse", *refs], cwd=root).split() == held:
-        return
-    if project._run(push, cwd=root).returncode != 0:
+    for attempt in range(2):
+        dataset.record_copies(root)
+        annex = dataset._git(["rev-parse", "refs/heads/git-annex"], cwd=root).strip()
+        # A concurrent publication may have changed an archive's address. Verify
+        # the log we actually send and pin both refspecs to the checked commits.
+        _verify_inputs(root, report, verified)
+        if report.failed:
+            return
+        current = dataset._git(["rev-parse", "HEAD", "git-annex"], cwd=root).splitlines()
+        if current != [commit, annex]:
+            raise ProjectError(
+                "the project moved while its inputs were being checked; publish again"
+            )
+        if tracked and heads.get(branch) == commit and heads.get("git-annex") == annex:
+            return
+        pushed = project._run(
+            ["git", *dataset.reaching(root), "push", "-q", "--atomic", "origin",
+             f"{commit}:refs/heads/{branch}", f"{annex}:refs/heads/git-annex"],
+            cwd=root,
+        )
+        if pushed.returncode == 0:
+            break
+        if attempt:
+            raise ProjectError(
+                f"git could not push to {target.slug}:\n{(pushed.stderr or '').strip()}\n"
+                "Publishing takes write access to it, with credentials git can use: `gh "
+                "auth login`, an ssh key, or GH_TOKEN in the environment. What was sent to "
+                "the store stays there."
+            )
         dataset._git([*dataset.reaching(root), "fetch", "-q", "origin"], cwd=root)
         moved = dataset._ask(
             ["rev-parse", "-q", "--verify", f"refs/remotes/origin/{branch}"], cwd=root
         )
         if moved and not dataset._git_ok(
-            ["merge-base", "--is-ancestor", moved.strip(), "HEAD"], cwd=root
+            ["merge-base", "--is-ancestor", moved.strip(), commit], cwd=root
         ):
             raise ProjectError(
                 f"`{branch}` on {target.slug} has commits this clone lacks: `git pull`, then "
                 "`lc publish`. The bytes are in the store already."
-            )
-        dataset.record_copies(root)
-        again = project._run(push, cwd=root)
-        if again.returncode != 0:
-            raise ProjectError(
-                f"git could not push to {target.slug}:\n{(again.stderr or '').strip()}\n"
-                "Publishing takes write access to it, with credentials git can use: `gh "
-                "auth login`, an ssh key, or GH_TOKEN in the environment. What was sent to "
-                "the store stays there."
             )
     # So that `git pull`, with nothing more, takes in what others publish.
     if not tracked:
@@ -717,12 +745,7 @@ def _make_store(root: Path, wanted: _Wanted) -> None:
     far = urlsplit(wanted.location) if wanted.location.startswith("ssh://") else None
     make = ["sh", "-c", _MAKE_STORE, "sh", far.path if far else wanted.location, name, address]
     if far:
-        make = [
-            *shlex.split(dataset.ssh(root)),
-            *(["-p", str(far.port)] if far.port else []),
-            f"{far.username}@{far.hostname}" if far.username else str(far.hostname),
-            shlex.join(make),
-        ]
+        make = dataset.via_ssh(root, far, make)
     made = project._run(make, cwd=root)
     if made.returncode != 0:
         raise ProjectError(
@@ -769,55 +792,122 @@ def _declare(root: Path, wanted: _Wanted, target: github.Repository) -> None:
 
 
 def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str, str]]:
-    """Every file a publication answers for, and what each is.
+    """Check transitive rebuild inputs and select only generated content for the store."""
+    from astra import api
 
-    The files of the commit that git-annex keeps: results at each of their
-    places, declared inputs, the image. With them, the results and inputs
-    the analysis reads at other commits of the project's history: no
-    branch's current version, and what a clone needs to make what reads
-    them. An analysis that cannot be read is no reason to keep the commit
-    offline: what it reads at other commits is then left out, and said.
+    # Resolve the release, even when the researcher has staged a different pin or spec.
+    with staging.take(root, report.commit) as snapshot:
+        try:
+            analysis = plan.resolved(snapshot.root)
+            with plan.asking_astra(snapshot.root):
+                checked = api.status(snapshot.root, offline=True)
+        except ProjectError as error:
+            report.failed["astra.yaml"] = f"cannot verify rebuild inputs: {error}"
+            return {}, {}
+        images = dataset._ask(
+            ["config", "-z", "-f", ".datalad/config", "--get-regexp",
+             r"^datalad\.containers\.lc-env-[0-9a-f]{16}\.image$"],
+            cwd=snapshot.root,
+        ) or ""
+    inputs = plan.input_files(analysis)
+    results = {r.id: r for r in analysis.results}
 
-    Returns:
-        Each file → its key, and each file → ``result``, ``input`` or
-        ``file``. A file of the commit is named from the project root, one
-        at another commit ``<commit>:<path>``.
-    """
-    files = dataset.annexed(root, report.commit)
-    kinds = dict.fromkeys(files, "file")
-    scan = materialize.MaterializeReport()
-    try:
-        graph, environment = materialize._graph(root, [], scan)
-        states = Counter(
-            found.verdict.state
-            for found in materialize._classify(root, graph, environment, refresh=())
-        )
-    except ProjectError as unread:
-        report.warnings.append(
-            "the analysis could not be read, so what it reads at other commits was not "
-            f"looked for: {unread}"
-        )
-        return files, kinds
-    report.warnings.extend(scan.warnings)
-    if unmade := states["stale"] + states["missing"]:
-        report.warnings.append(
-            f"{unmade} result(s) of the working tree are stale or missing, and are "
-            "published as the commit has them — `lc materialize` makes them"
-        )
-    for _, declared in graph.inputs.values():
-        if declared in kinds:
-            kinds[declared] = "input"
-    elsewhere = {}
-    for task in graph.tasks.values():
-        if (name := plan.declared_path(root, task.path)) in kinds:
-            kinds[name] = "result"
-        for source, file in task.sources:
-            if file.commit is not None:
-                name = f"{file.commit.id}:{file.path}"
-                elsewhere[name] = "result" if source.result else "input"
-    for name, key in dataset.keys(root, sorted(elsewhere)).items():
-        files[name], kinds[name] = key, elsewhere[name]
-    return files, kinds
+    historical: dict[str, str] = {}
+
+    def name(file: plan.SourceFile) -> str:
+        if file.commit:
+            historical[file.qualified] = file.commit.id
+        return file.qualified
+
+    products: set[str] = set()
+    required: dict[str, list[str]] = {}
+    for result in analysis.results:
+        if result.commit:
+            continue
+        output = result.places[0].file_path
+        seen: set[str] = set()
+        reads: set[str] = set()
+        pending = [result.id]
+        while pending:
+            rid = pending.pop()
+            if rid in seen:
+                continue
+            seen.add(rid)
+            upstream = results[rid]
+            products.add(name(plan.SourceFile(upstream.places[0].file_path, upstream.commit)))
+            for source in upstream.inputs:
+                if source.input is not None:
+                    file = inputs[source.input]
+                    reads.add(name(file))
+                    held = checked.inputs.get(source.input)
+                    if held and held.kept_by != "git-annex" and held.state == "absent":
+                        report.failed[name(file)] = (
+                            f"{output} needs content kept by {held.kept_by}; "
+                            "register an annex read route for this input"
+                        )
+                elif source.result is not None:
+                    pending.append(source.result)
+        for path in sorted(reads):
+            required.setdefault(path, []).append(output)
+    for commit in sorted(set(historical.values())):
+        if not dataset._git_ok(["merge-base", "--is-ancestor", commit, report.commit], cwd=root):
+            report.failed[commit] = "the release branch does not carry this input revision"
+    if unmade := sum(checked.statuses[r.id].state in ("stale", "missing")
+                     for r in analysis.results if not r.commit):
+        report.warnings.append(f"{unmade} result(s) are stale or missing; `lc materialize` "
+                               "makes them")
+    current = dataset.annexed(root, report.commit)
+    keys = current | dataset.keys(root, list(historical))
+    kinds = {path: "result" for path in sorted(products) if path in keys}
+    for entry in filter(None, images.split("\0")):
+        setting, _, path = entry.partition("\n")
+        tag = setting.split(".")[2]
+        if path in current and Path(path) == image.archive_path(Path(), tag):
+            kinds[path] = "image"
+    blobs = {path: path if path in historical else f"{report.commit}:{path}"
+             for path in required if path not in keys}
+    if blobs:
+        objects = dataset._git(["cat-file", "--batch-check=%(objecttype)"], cwd=root,
+                               stdin="".join(f"{ref}\n" for ref in blobs.values()))
+        for path, kind in zip(blobs, objects.splitlines(), strict=True):
+            if kind != "blob":
+                report.failed[path] = f"{', '.join(required[path])} needs a file absent from Git"
+    report.inputs = {path: InputCheck(keys[path], outputs) for path, outputs in required.items()
+                     if path in keys}
+    return {path: keys[path] for path in kinds}, kinds
+
+
+def _verify_inputs(
+    root: Path, report: PublishReport, verified: dict[tuple[str, sources.Route], str],
+) -> None:
+    """Check each advertised version once, including routes a concurrent push brings."""
+    external = sources.pins(root, (item.key for item in report.inputs.values()))
+    for path, check in report.inputs.items():
+        pin = external[check.key]
+        check.verified.clear()
+        check.errors.clear()
+        for route in pin.routes:
+            query = pin.key, route
+            if query not in verified:
+                verified[query] = route.check(root, pin.key)
+            if failure := verified[query]:
+                check.errors[route.address] = failure
+            else:
+                if route.address not in check.verified:
+                    check.verified.append(route.address)
+        for address in check.verified:
+            check.errors.pop(address, None)
+        failures = ", ".join(f"{address}: {why}" for address, why in check.errors.items())
+        if not check.verified:
+            report.failed[path] = (
+                f"{', '.join(check.results)} needs {pin.key}: "
+                f"{failures or 'no advertised read route'}. "
+                "Register a reachable SSH archive or a versioned HTTPS URL."
+            )
+        elif failures:
+            warning = f"{path} ({pin.key}): {failures}"
+            if warning not in report.warnings:
+                report.warnings.append(warning)
 
 
 def _lacking(

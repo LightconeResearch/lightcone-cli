@@ -472,13 +472,34 @@ def materialize(
 
 
 @main.command()
+@click.argument("source")
+@click.argument("project_path")
+@click.option("--ssh", default="", metavar="HOST[:/PATH]", help="Advertise an SSH read address.")
+@click.option("--sha256", default="", metavar="HEX", help="Trusted digest of this HTTPS version.")
+@click.option("--mount", default="", metavar="/PATH", help="Shared mount hint for this archive.")
+def register(source: str, project_path: str, ssh: str, sha256: str, mount: str) -> None:
+    """Stage an external file at PROJECT_PATH for recipes or independent use.
+
+    SOURCE may be a mounted file, a direct HTTPS download URL, or an annexed file
+    in a producer checkout. Repeat a registration to add a read address to the same pin.
+    Review the staged pointer and commit it with Git.
+    """
+    from lightcone.engine.project import declared_project
+    from lightcone.engine.register import register as pin
+
+    click.echo(pin(declared_project(), source, project_path, ssh=ssh, sha256=sha256, mount=mount))
+
+
+@main.command()
 @click.option(
     "--json",
     "as_json",
     is_flag=True,
     help="Emit the report as JSON on stdout.",
 )
-def status(as_json: bool) -> None:
+@click.option("--files", is_flag=True, help="Show file pins, read routes and local availability.")
+@click.argument("paths", nargs=-1, metavar="[PROJECT_PATH...]")
+def status(as_json: bool, files: bool, paths: tuple[str, ...]) -> None:
     """Report where each of the analysis's results stands.
 
     For every result the analysis plans: ok; behind, where it is ok but
@@ -505,8 +526,25 @@ def status(as_json: bool) -> None:
     Use `lc materialize --check` for a gate that exits nonzero.
     """
     from lightcone.engine import materialize as engine
-    from lightcone.engine.project import current_project
+    from lightcone.engine.project import current_project, declared_project
 
+    if files:
+        from lightcone.engine.sources import file_status
+
+        facts = file_status(declared_project(), paths)
+        if as_json:
+            click.echo(json.dumps({"files": facts}, indent=2))
+        else:
+            for file in facts:
+                click.echo(f"{file['path']}  {file['availability']}  ({file['verification']})")
+                for field in ("ids", "key", "git_blob", "sources", "mounts",
+                              "routes", "route_verification"):
+                    if value := file[field]:
+                        label = ", ".join(value) if isinstance(value, list) else value
+                        click.echo(f"  {field}  {label}")
+        return
+    if paths:
+        raise click.UsageError("Project paths require --files.")
     root = current_project()
     report = engine.status(root)
     if as_json:
@@ -584,7 +622,10 @@ _NOT_ONLINE = (
     help="Emit the report as JSON on stdout.",
 )
 def fetch(targets: tuple[str, ...], as_json: bool) -> None:
-    """Bring the bytes of current results, and of named inputs, into this clone.
+    """Make selected results and named inputs available on this machine.
+
+    A verified file in a local annex or mounted archive is available in place.
+    When the bytes are missing, fetch downloads the pin into this clone.
 
     A clone, or a pull, holds each result as a small stand-in for its
     bytes until they are fetched; `lc status` marks those results
@@ -609,6 +650,7 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
         click.echo(json.dumps(report.as_dict(), indent=2))
     else:
         lines = [f"  {_DONE} fetched {name}" for name in report.fetched]
+        lines += [f"  {_DONE} available in place {escape(name)}" for name in report.in_place]
         lines += [
             f"  {_TODO} {state} {name} — `lc materialize` makes it again"
             for name, state in report.left.items()
@@ -629,6 +671,8 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
             verdict = f"{_FAILED} {counted(report.failed)} could not be fetched"
         elif report.fetched:
             verdict = f"{_DONE} Fetched {counted(report.fetched)}"
+        elif report.in_place:
+            verdict = f"{_DONE} {counted(report.in_place)} available in place"
         else:
             verdict = f"{_DONE} Nothing to fetch" + (
                 ""
@@ -704,23 +748,14 @@ def publish(
     check_only: bool,
     as_json: bool,
 ) -> None:
-    """Put the project online: its commits on GitHub, its data in its store.
+    """Publish the committed analysis to GitHub and its annexed outputs to the store.
 
-    URL names the repository on GitHub (github.com/OWNER/NAME), and is
-    needed only the first time. The first publication makes the two
-    choices no tool should make for you: who can read the project
-    (--private or --public, when lc creates the repository), and where its
-    data lives (--data). Both are asked once; every clone learns them. A
-    repository that does not exist is created with a token from GH_TOKEN,
-    GITHUB_TOKEN or `gh`.
+    Supply github.com/OWNER/NAME for a first publication. Choose --private or --public
+    to create the repository and --data to declare a store for annexed outputs.
 
-    Every publication then sends, in this order, the bytes of what the
-    commit names and the store lacks, git-annex's log of where they are,
-    and the current branch. Where some bytes could not be sent, no commit
-    is, and it exits 1: run it again to send the rest. Run it again
-    whenever there is something new: with nothing to send it says so. A
-    plain `git push` sends the commits without their bytes, and every
-    clone then sees those results as missing.
+    Every rebuild input must travel in Git or have a verified read route. --check
+    previews the committed dependency graph, including historical pins. A release
+    copies generated content, records its locations and pushes both refs atomically.
 
     A clone that did not choose the store confirms it once before it
     publishes, with --confirm-data: lc shows where the data goes and
@@ -746,10 +781,10 @@ def publish(
     )
     if as_json:
         click.echo(json.dumps(report.as_dict(), indent=2))
-    elif not report.target:
-        click.echo(_NOT_ONLINE.format(name=root.name))
     else:
         _render_publish_output(report, dry_run=check_only)
+        if not report.target:
+            click.echo(_NOT_ONLINE.format(name=root.name))
     if not report.ok or (check_only and not report.published):
         sys.exit(1)
 
@@ -811,13 +846,13 @@ def _render_materialize_output(
 
 
 def _counted(files: dict[str, str]) -> str:
-    """Count files by what each is: `2 results, 1 input`."""
+    """Count the generated results and container images in a publication."""
     tally: dict[str, int] = {}
     for kind in files.values():
         tally[kind] = tally.get(kind, 0) + 1
     return ", ".join(
         f"{count} {kind}{'s' if count > 1 else ''}"
-        for kind in ("result", "input", "file")
+        for kind in ("result", "image")
         if (count := tally.get(kind))
     )
 
@@ -832,6 +867,11 @@ def _render_publish_output(report: PublishReport, *, dry_run: bool) -> None:
 
     target, store = report.target, escape(report.store)
     lines = []
+    for path, checked in report.inputs.items():
+        if checked.verified:
+            lines.append(f"  {_DONE} {escape(path)}  {escape(checked.key)}"
+                         f"  required by {escape(', '.join(checked.results))}")
+            lines.extend(f"      {escape(address)}" for address in checked.verified)
     if report.created:
         lines.append(f"  {_DONE} created  {target}, {report.visibility}")
     if report.declared:
@@ -876,10 +916,9 @@ def _render_publish_output(report: PublishReport, *, dry_run: bool) -> None:
         lines.append(f"  {_WARN} {report.uncommitted} uncommitted change(s) are not published")
 
     if report.failed:
-        verdict = (
-            f"{_FAILED} {len(report.failed)} file(s) could not be sent, so no commit was — "
-            "publishing again continues from here"
-        )
+        verdict = f"{_FAILED} Release blocked. Review the files above."
+    elif not target:
+        verdict = ""
     elif dry_run:
         at = f"{report.branch} at {report.commit[:7]}"
         verdict = (
