@@ -21,8 +21,10 @@ from conftest import CLUSTER_ID, GitHub, clone_of
 
 from lightcone.cli.commands import main
 from lightcone.engine import (
+    container,
     content,
     dataset,
+    environments,
     materialize,
     project,
     publish,
@@ -31,6 +33,7 @@ from lightcone.engine import (
     staging,
     worker,
 )
+from lightcone.engine.fetch import fetch
 from lightcone.engine.project import ProjectError
 from lightcone.engine.register import register
 
@@ -204,7 +207,7 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     key = dataset.annexed(root)[_PATH]
     dataset.save(root, [root], "pin exposure")
     original = dataset.head(root)
-    assert materialize.fetch(root, ["raw"]).in_place == ["raw"]
+    assert fetch(root, ["raw"]).in_place == ["raw"]
     report = materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID)
     assert report.made == ["spectrum"], report
     assert (root / _OUTPUT).read_text() == "exposure\nprocessed\n"
@@ -213,7 +216,7 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     with staging.take(root, dataset.head(root)) as stage:
         assert not staging.give(stage, original, [_PATH])
         historical = stage.root / ".lightcone/commits" / original / _PATH
-        assert historical.samefile(exposure) and stage.pins[historical] == key
+        assert historical.samefile(exposure) and stage.external[historical].key == key
     # Change bytes between dispatch and execution. Driver-side hashing would miss this.
     execute = worker.execute
 
@@ -230,10 +233,9 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     assert not dataset.locations(root, [key])
 
 
-def test_staging_chooses_a_matching_copy_from_two_registered_archives(
-    analysis: Callable[..., Path],
-    exposure: Path,
-    tmp_path: Path,
+def test_fetch_probe_and_recipe_choose_a_matching_copy_from_two_archives(
+    analysis: Callable[..., Path], exposure: Path, tmp_path: Path, cluster_id: str,
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:
     root = analysis(_SPEC)
     copy = tmp_path / "backup" / exposure.name
@@ -244,7 +246,22 @@ def test_staging_chooses_a_matching_copy_from_two_registered_archives(
     dataset.save(root, [root], "pin both copies")
     key = dataset.annexed(root)[_PATH]
     first, second = sources.pins(root, [key])[key].mounts
-    first.write_bytes(b"forgery!\n")
+    prepare = environments.prepare
+
+    def change_after_lookup(
+        project: Path, runtime: container.Runtime, environment: str, holder: Path,
+    ) -> tuple[container.Runtime, list[str]]:
+        before = first.stat()
+        first.write_bytes(b"forgery!\n")
+        os.utime(first, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return prepare(project, runtime, environment, holder)
+
+    with monkeypatch.context() as dispatch:
+        dispatch.setattr(environments, "prepare", change_after_lookup)
+        outcome = run.probe(root, ["cat", _PATH], cluster_id=cluster_id)
+    assert outcome.returncode == 0 and "exposure" in capfd.readouterr().out
+    assert fetch(root, ["raw"]).in_place == ["raw"]
+    assert not dataset.locations(root, [key])
     with staging.take(root, dataset.head(root)) as stage:
         assert not staging.fill(stage, [_PATH])
         assert (stage.root / _PATH).samefile(second)
@@ -398,7 +415,7 @@ outputs:
     dataset._git(["rm", "--", _PATH], cwd=root)
     dataset.save(root, [root], "use the historical spectrum")
     name = f"{revision}:{_PATH}"
-    assert materialize.fetch(root, ["previous.raw"]).in_place == ["previous.raw"]
+    assert fetch(root, ["previous.raw"]).in_place == ["previous.raw"]
     (historical,) = sources.file_status(root, (name,))
     assert historical["key"] == key and historical["mounts"] == [str(exposure)]
     # Staged and unstaged declarations must never change which revision a release checks.
@@ -417,7 +434,7 @@ outputs:
     current.parent.mkdir(parents=True, exist_ok=True)
     current.write_text("new exposure\n")
     dataset.save(clone, [current], "different working-tree pin")
-    brought = materialize.fetch(clone, ["previous.raw"])
+    brought = fetch(clone, ["previous.raw"])
     assert brought.fetched == ["previous.raw"], brought
     assert dataset.locations(clone, [key])[key].read_bytes() == exposure.read_bytes()
     assert current.read_text() == "new exposure\n"
@@ -483,9 +500,9 @@ def test_a_metadata_only_producer_checkout_registers_its_durable_ssh_holder(
     assert not endpoint.check(root, key)
     # The temporary producer checkout is gone. Fetch uses the durable endpoint for this key.
     clone.rename(tmp_path / "retired-checkout")
-    assert materialize.fetch(root, ["raw"]).fetched == ["raw"]
+    assert fetch(root, ["raw"]).fetched == ["raw"]
     assert (root / _PATH).read_bytes() == b"flat"
-    _, digest = sources.read_pin(root / _PATH, key)
+    _, digest = sources.local_files(root, [key], [])[key].read(root / _PATH)
     assert digest == content.digest_file(root / _PATH)
     private = "data/consumer-only.txt"
     (root / private).write_text("consumer data")
@@ -504,7 +521,7 @@ def test_a_metadata_only_producer_checkout_registers_its_durable_ssh_holder(
         dataset._git(["clone", "-q", url, str(reader)], cwd=tmp_path)
         dataset.init_annex(reader)
         monkeypatch.setenv("GIT_SSH_COMMAND", "false")
-        result = materialize.fetch(reader, ["spectrum"])
+        result = fetch(reader, ["spectrum"])
         assert result.left == {"spectrum": "stale"}
         assert "git annex get -- " + _OUTPUT in str(result.warnings)
         dataset._git(["annex", "get", "--", _OUTPUT], cwd=reader)
@@ -547,7 +564,7 @@ def test_a_changed_mount_requires_an_explicit_fetch_from_a_working_alternate(
     queries = [call.args[0][-2:] for call in commands.call_args_list
                if "checkpresentkey" in call.args[0]]
     assert sorted(queries) == sorted([[key, "survey-ssh"], [key, "web"]])
-    assert materialize.fetch(root, ["raw"]).fetched == ["raw"]
+    assert fetch(root, ["raw"]).fetched == ["raw"]
     assert dataset.locations(root, [key])[key].read_bytes() == b"exposure\n"
     assert materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID).ok
 
@@ -670,10 +687,10 @@ def test_an_ssh_fetch_can_be_retried_after_access_is_restored(
         deny.parent.mkdir()
         deny.write_text("#!/bin/sh\nexit 255\n")
         deny.chmod(0o755)
-        refused = materialize.fetch(clone, ["raw"])
+        refused = fetch(clone, ["raw"])
         assert "raw" in refused.failed
         assert not dataset.locations(clone, [key])
-    assert materialize.fetch(clone, ["raw"]).fetched == ["raw"]
+    assert fetch(clone, ["raw"]).fetched == ["raw"]
     assert (clone / _PATH).read_bytes() == exposure.read_bytes()
 
 

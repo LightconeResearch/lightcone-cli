@@ -76,8 +76,8 @@ class Stage:
     branch: str
     #: A task may still be writing here, or it holds uncollected results.
     busy: bool = False
-    #: Registered inputs in this checkout and the keys their readers must verify.
-    pins: dict[Path, str] = field(default_factory=dict)
+    #: Files read in place, to verify again when a recipe opens them.
+    external: dict[Path, sources.LocalFile] = field(default_factory=dict)
 
     def __enter__(self) -> Stage:
         return self
@@ -287,18 +287,23 @@ def _objects(
     """Locate pins for this revision. Only an explicit fetch transfers registered inputs."""
     root = stage.project
     keys = sorted(set(wanted.values()))
-    pins = sources.pins(root, keys)
-    external = {key: pin for key, pin in pins.items() if pin.registered}
-    locations = dataset.locations(root, keys)
     warnings: list[str] = []
-    borrowed = (sources.local_objects(dataset.beside(root), missing, warnings)
-                if (missing := external.keys() - locations.keys()) else {})
-    locations.update(borrowed)
-    for key, pin in external.items():
-        if file := pin.local_file(locations.get(key)):
-            locations[key] = file
-    stage.pins.update((tree / path, key) for path, key in wanted.items() if key in external)
-    absent = [key for key in keys if key not in locations and key not in external]
+    local = sources.local_files(root, keys, warnings)
+    locations: dict[str, Path] = {}
+    absent = []
+    for key, source in local.items():
+        if source.external:
+            try:
+                locations[key] = source.resolve()
+            except ProjectError as error:
+                warnings.append(str(error))
+        elif source.here is not None:
+            locations[key] = source.here
+        else:
+            absent.append(key)
+    stage.external.update(
+        (tree / path, local[key]) for path, key in wanted.items() if local[key].external
+    )
     if absent and tree == stage.root:
         paths = [path for path, key in wanted.items() if key in absent]
         failed = dataset.get(root, paths)

@@ -3,6 +3,10 @@
 git-annex owns addresses, holders and transfers. A key imported from a mounted archive
 also carries its original relative filename in annex metadata: neither the project's
 filename nor a later checkout determines where an old pin lives on the mount.
+
+``local_files`` looks up candidates through git-annex in one batch per local repository.
+``LocalFile.resolve`` checks those candidates on the shared filesystem. A recipe reads
+its selected file through the same verifier to obtain the digest for its ASTRA record.
 """
 
 from __future__ import annotations
@@ -12,8 +16,8 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from lightcone.engine import content, dataset
@@ -99,11 +103,11 @@ def receipt(directory: Path, key: str, stamp: Version) -> Path:
     return directory / hashlib.sha256(json.dumps((key, stamp)).encode()).hexdigest()
 
 
-def remember(marker: Path) -> None:
+def remember(marker: Path, digest: str) -> None:
     """Remember a completed check if the clone can write its local cache."""
     try:
         marker.parent.mkdir(exist_ok=True)
-        marker.touch(exist_ok=True)
+        marker.write_text(digest, encoding="ascii")
     except OSError:
         pass  # A read-only cache just costs another verification.
 
@@ -137,25 +141,6 @@ class Pin:
     origins: tuple[str, ...]
     mounts: tuple[Path, ...]
     routes: tuple[Route, ...]
-
-    def local_file(self, annex_object: Path | None, cache: Path | None = None) -> Path | None:
-        """Choose the shared file to stage. Its reader verifies it before use."""
-        if not self.mounts:
-            return annex_object
-        candidates = [
-            path for path in (annex_object, *self.mounts)
-            if path is not None and os.path.isfile(path) and os.access(path, os.R_OK)
-        ]
-        # With one copy there is no choice to make or reason to hash it twice.
-        for path in candidates[:-1]:
-            try:
-                stamp = file_version(path)
-                if cache is None or not receipt(cache, self.key, stamp).is_file():
-                    read_pin(path, self.key)
-            except (OSError, ProjectError):
-                continue
-            return path
-        return candidates[-1] if candidates else None
 
     @property
     def registered(self) -> bool:
@@ -255,19 +240,142 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
     return result
 
 
-def local_objects(places: Iterable[Path], keys: Iterable[str], notes: list[str]) -> dict[str, Path]:
-    """Locate exact keys in the clone and in accessible annex repositories beside it."""
-    wanted = set(keys)
-    found: dict[str, Path] = {}
-    if wanted:
-        for place in places:
-            if wanted <= found.keys():
-                break
+@dataclass(frozen=True)
+class LocalFile:
+    """The local candidates for an annex key. Resolving them only reads the filesystem."""
+
+    key: str
+    here: Path | None
+    candidates: tuple[Path, ...]
+    external: bool
+    cache: Path
+
+    def read(self, path: Path) -> tuple[tuple[int, int, int], content.Digest]:
+        """Verify the exact file a reader will open and return its stamp and SHA-256."""
+        version = file_version(path)
+        marker = receipt(self.cache, self.key, version)
+        try:
+            cached = marker.read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            cached = ""
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", cached):
+            # Only a complete digest can be reused, including when readers share the cache.
+            _, inode, size, mtime, _ = version
+            if not self.key.startswith(("SHA256-", "SHA256E-")) or cached == sha256(self.key)[0]:
+                return (inode, size, mtime), (cached, size)
+        stamp, digest = read_pin(path, self.key)
+        if file_version(path) != version:
+            raise ProjectError(f"{path} changed while verifying {self.key}")
+        remember(marker, digest[0])
+        return stamp, digest
+
+    def resolve(self, *, only: Path | None = None, verify_object: bool = False) -> Path:
+        """Return a readable local path for the key, trying each candidate in order.
+
+        An explicit path checks the bytes already at a working filename. A receipt
+        avoids hashing the same file again while its filesystem identity is unchanged.
+        An explicit fetch also checks SHA-256 objects held by ordinary annex repositories.
+        """
+        problem = f"no readable local copy of {self.key}. Run `lc fetch`."
+        for path in (self.candidates if only is None else (only,)):
             try:
-                found.update(dataset.locations(place, sorted(wanted - found.keys())))
-            except ProjectError as error:
-                notes.append(f"could not look for data in {place}: {error}")
-    return found
+                path = path.resolve(strict=True)
+                if not path.is_file() or not os.access(path, os.R_OK):
+                    continue
+                if self.external or verify_object and self.key.startswith(("SHA256-", "SHA256E-")):
+                    self.read(path)
+                return path
+            except FileNotFoundError:
+                continue
+            except (OSError, ProjectError) as error:
+                problem = str(error)
+        raise ProjectError(problem)
+
+
+def _annex_objects(
+    places: Sequence[Path], keys: Iterable[str], warnings: list[str],
+) -> list[dict[str, Path]]:
+    """Ask each local annex once, keeping the others usable if one cannot be read."""
+    wanted = sorted(set(keys))
+    stores = []
+    for place in places:
+        try:
+            stores.append(dataset.locations(place, wanted))
+        except ProjectError as error:
+            warnings.append(f"could not look for data in {place}: {error}")
+            stores.append({})
+    return stores
+
+
+def local_files(
+    root: Path, keys: Iterable[str], warnings: list[str], *, beside: Sequence[Path] | None = None,
+) -> dict[str, LocalFile]:
+    """Locate the clone's annex objects, neighbouring copies and original mounted files.
+
+    Args:
+        root: Repository whose annex records the keys.
+        keys: Exact keys from the working tree, index or a historical commit.
+        warnings: Receives errors from inaccessible local repositories.
+        beside: Local repositories already discovered by the caller, when available.
+    """
+    records = pins(root, keys)
+    if not records:
+        return {}
+    places = [root, *(dataset.beside(root) if beside is None else beside)]
+    stores = _annex_objects(places, records, warnings)
+    cache = verification_dir(root)
+    local = {}
+    for key, pin in records.items():
+        objects = [store[key] for store in stores if key in store]
+        candidates = tuple(dict.fromkeys([*objects, *pin.mounts]))
+        local[key] = LocalFile(key, stores[0].get(key), candidates, pin.registered, cache)
+    return local
+
+
+def working_tree(
+    root: Path, warnings: list[str],
+) -> tuple[dict[str, Path | None], list[Path], dict[str, LocalFile]]:
+    """Describe the annex files a view of the working tree needs.
+
+    Args:
+        root: The project root.
+        warnings: Receives errors from inaccessible local repositories.
+
+    Returns:
+        Paths to substitute or omit, repository roots for sandbox grants, and
+        read-only references to resolve when the command starts.
+    """
+    places = [root.resolve()]
+    if not dataset.is_annexed(root):
+        return {}, places, {}
+    dataset.enable_store(root)
+    places.extend(dataset.beside(root))
+    files = dataset.annexed(root)
+    absent = set()
+    for name in files:
+        path = root / name
+        if key := content.annex_key(path):
+            files[name] = key
+            if not content.locked(path) or not path.is_file():
+                absent.add(name)
+        elif not path.exists():
+            absent.add(name)
+    local = local_files(root, files.values(), warnings, beside=places[1:])
+    replacements: dict[str, Path | None] = {}
+    readonly = {}
+    for name, key in files.items():
+        ref = local[key]
+        if ref.external:
+            # Leave space for a read-only link in the private view. For an actual
+            # working file, check exactly the contents the researcher is probing.
+            replacements[name] = None
+            readonly[name] = ref if name in absent else replace(ref, candidates=(root / name,))
+        elif name in absent:
+            try:
+                replacements[name] = ref.resolve()
+            except ProjectError:
+                replacements[name] = None
+    return replacements, places, readonly
 
 
 def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
@@ -320,9 +428,10 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             if not blob.endswith(" missing")
         )
     notes: list[str] = []
-    objects = local_objects(
-        [root, *dataset.beside(root)], (annex[name] for name in names if name in annex), notes
+    stores = _annex_objects(
+        [root, *dataset.beside(root)], (annex[name] for name in names if name in annex), notes,
     )
+    objects = {key for store in stores for key in store}
     facts: list[dict[str, object]] = []
     for name in names:
         if name not in ids and name not in indexed:

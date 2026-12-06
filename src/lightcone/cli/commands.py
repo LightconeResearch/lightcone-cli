@@ -646,10 +646,10 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     """
     from rich.markup import escape
 
-    from lightcone.engine import materialize as engine
+    from lightcone.engine.fetch import fetch as fetch_files
     from lightcone.engine.project import current_project
 
-    report = engine.fetch(current_project(), targets)
+    report = fetch_files(current_project(), targets)
     if as_json:
         click.echo(json.dumps(report.as_dict(), indent=2))
     else:

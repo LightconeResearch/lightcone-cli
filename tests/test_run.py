@@ -20,7 +20,7 @@ import pytest
 from click.testing import CliRunner
 from conftest import clone_of
 
-from lightcone.engine import content, dataset, staging
+from lightcone.engine import content, dataset, sources, staging
 from lightcone.engine import run as engine_run
 from lightcone.engine.project import (
     ProjectError,
@@ -360,7 +360,7 @@ def test_a_view_is_a_hard_link_to_each_file_git_lists(runnable_project: Path) ->
 def test_a_view_needs_no_commit(project: Path, real_tools: None) -> None:
     (project / ".gitignore").write_text(".lightcone/\n.venv/\n")
     notes: list[str] = []
-    held, places, _ = engine_run._held(project, notes)
+    held, places, _ = sources.working_tree(project, notes)
     with engine_run.view(project, held, places) as shown:
         assert (shown.root / "astra.yaml").samefile(project / "astra.yaml")
     assert not notes
@@ -379,7 +379,7 @@ def test_a_locked_file_is_a_link_to_its_bytes_and_not_into_an_annex_the_view_lac
     saves one. A view holds no `.git`, so the same link there dangles."""
     dataset._git(["annex", "lock", "--", "data/local.csv"], cwd=runnable_project)
     assert (runnable_project / "data/local.csv").is_symlink()
-    held, places, _ = engine_run._held(runnable_project, [])
+    held, places, _ = sources.working_tree(runnable_project, [])
     assert held == {}
     with engine_run.view(runnable_project, held, places) as shown:
         shown_file = shown.root / "data/local.csv"
@@ -410,7 +410,7 @@ def test_a_standin_is_a_link_to_its_bytes_in_a_repository_beside_the_clone(
 
     monkeypatch.setattr(project_module, "_run", capture)
     notes: list[str] = []
-    held, places, _ = engine_run._held(clone, notes)
+    held, places, _ = sources.working_tree(clone, notes)
     assert places == [clone, runnable_project] and not notes
     with engine_run.view(clone, held, places) as shown:
         linked = shown.root / "data/local.csv"
@@ -429,7 +429,7 @@ def test_a_standin_no_repository_here_holds_is_left_out(
     machine, where a stand-in would read as a line of text for its data."""
     clone = clone_of(runnable_project, tmp_path)
     dataset._git(["remote", "remove", "origin"], cwd=clone)
-    held, places, _ = engine_run._held(clone, [])
+    held, places, _ = sources.working_tree(clone, [])
     assert held == {"data/local.csv": None} and places == [clone]
     with engine_run.view(clone, held, places) as shown:
         assert not os.path.lexists(shown.root / "data/local.csv")
@@ -449,7 +449,7 @@ def test_a_repository_that_cannot_be_asked_is_named_and_the_rest_still_shown(
 
     monkeypatch.setattr(dataset, "locations", refuse)
     notes: list[str] = []
-    held, _, _ = engine_run._held(clone, notes)
+    held, _, _ = sources.working_tree(clone, notes)
     assert held == {"data/local.csv": None}
     assert notes == [f"could not look for data in {runnable_project}: detected dubious ownership"]
 
@@ -460,7 +460,7 @@ def test_where_a_hard_link_is_refused_the_link_is_a_symlink_the_boundary_grants(
     """Across filesystems, a store on scratch. What is granted is one path
     in each repository, however many files the view links there."""
     clone = clone_of(runnable_project, tmp_path)
-    held, places, _ = engine_run._held(clone, [])
+    held, places, _ = sources.working_tree(clone, [])
 
     monkeypatch.setattr(os, "link", _cross_device)
     with engine_run.view(clone, held, places) as shown:
@@ -486,7 +486,7 @@ def test_what_the_command_made_in_results_moves_to_the_project(
         (clone / name).write_text("before\n")
     # A result this clone holds only a stand-in for, as after a `git pull`.
     (clone / "results/unfetched.txt").write_text(f"/annex/objects/{key}\n")
-    held, places, _ = engine_run._held(clone, [])
+    held, places, _ = sources.working_tree(clone, [])
     held["results/unfetched.txt"] = held["data/local.csv"]
     with engine_run.view(clone, held, places) as shown:
         results = shown.root / "results"

@@ -31,14 +31,14 @@ needs; at execution time ordering is Dask's job.
 from __future__ import annotations
 
 import posixpath
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from lightcone.engine import dataset
+from lightcone.engine import dataset, identity
 from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
@@ -262,6 +262,56 @@ class Graph:
 # =============================================================================
 # Building the graph
 # =============================================================================
+
+
+def inspect(
+    root: Path, warnings: list[str], *, targets: Sequence[str] = (), enable_remotes: bool = False,
+) -> tuple[Graph, str]:
+    """Load the selected graph and the environment used to classify its results.
+
+    Args:
+        root: The project root.
+        warnings: Receives lock advisories and notes from ASTRA.
+        targets: Results to include with their dependencies. Empty selects every result.
+        enable_remotes: Enable declared read remotes for a command that may transfer content.
+    """
+    scan = identity.scan_lock(root)
+    if scan.refusals:
+        raise ProjectError(
+            "the lock has dependencies that cannot be audited, so a result's "
+            "identity would not mean anything:\n  "
+            + "\n  ".join(scan.refusals)
+            + "\nPublish them, or vendor them into the project."
+        )
+    if scan.sdist_built:
+        warnings.append(
+            "built from source at sync time, so identity covers the sdist and "
+            f"not the build of it: {', '.join(scan.sdist_built)}"
+        )
+    if scan.non_default_groups:
+        warnings.append(
+            "dependency groups outside uv's default set are installable states "
+            f"the environment's identity does not distinguish: {', '.join(scan.non_default_groups)}"
+        )
+    if scan.machine_config:
+        warnings.append(
+            "machine-level uv configuration steers install settings underneath "
+            "the project's own, and env_version cannot see it: "
+            + "; ".join(scan.machine_config)
+        )
+
+    environment = identity.environment(root)
+    if dataset.is_annexed(root):
+        # Before ASTRA's checker reads the place of each result: a file
+        # whose bytes are here, left as a stand-in, reads as one to fetch.
+        dataset.populate(root)
+        if enable_remotes:
+            dataset.enable_store(root)
+    graph = build(root)
+    warnings.extend(graph.notes)
+    if targets:
+        graph = graph.closure(graph.resolve(list(targets)))
+    return graph, environment
 
 
 def resolved(root: Path) -> ResolvedAnalysis:
@@ -534,3 +584,98 @@ def classify(
     if record.generated_by.environment.iri != environment:
         return Verdict("behind", "made under an earlier environment")
     return Verdict("ok")
+
+
+@dataclass(frozen=True)
+class Classified:
+    """One task, and where its result stands before the run."""
+
+    task: Task
+    #: What ASTRA's checker found of the result.
+    status: Status
+    #: Where this clone lacks the bytes its record gives, the remotes that
+    #: hold them; None where nothing was asked (`plan.classify`).
+    remotes: tuple[str, ...] | None
+    #: Where it stands. Where something upstream may be remade, as the
+    #: checker found it: only the task, once that has been made, can say
+    #: more.
+    verdict: Verdict
+    #: A task upstream of this one that may run, or empty.
+    upstream: ResultId
+    #: Whether this result was explicitly requested with ``--refresh``.
+    refresh: bool
+
+    def may_run(self) -> bool:
+        """Whether a run has to hand this task to a worker."""
+        return bool(self.upstream) or self.verdict.calls_for_a_remake(refresh=self.refresh)
+
+    def certain(self) -> bool:
+        """Whether a run is sure to make this result again: nothing it
+        makes first can leave it standing."""
+        through = not self.refresh and self.verdict.through_reads and bool(self.upstream)
+        return self.verdict.calls_for_a_remake(refresh=self.refresh) and not through
+
+
+def classify_tasks(
+    root: Path, graph: Graph, environment: str, *, refresh: Collection[ResultId] = (),
+) -> list[Classified]:
+    """Classify every task of *graph*, upstream first.
+
+    The walk every mode shares, so there is one answer to "what is this
+    result" and not one per verb: what ASTRA's checker found of each, and
+    where git-annex finds the bytes this clone lacks, through the one
+    rule. A result that reads one a run may remake may run too, whatever
+    it is now: whether it stands once that is made is the task's to say.
+
+    Args:
+        root: The project root.
+        graph: The tasks to classify, each after the tasks it reads.
+        environment: The IRI of the project's environment.
+        refresh: The results explicitly requested with ``--refresh``. Their
+            dependencies are remade only where stale or missing.
+
+    Returns:
+        One entry per task, in the graph's order.
+
+    Raises:
+        ProjectError: If this clone lacks a result's bytes and git-annex
+            is not set up in it, to say where they are.
+    """
+    # Asked once, of every result whose place holds a git-annex stand-in
+    # for the bytes its record gives. Not of one whose place holds other
+    # bytes: a run makes that again, whoever holds the recorded ones. Not
+    # in a clone git-annex was never set up in either: asking would set it
+    # up, without the rest of what `lc init` converges.
+    away = {
+        key: declared_path(root, task.path)
+        for key, task in graph.tasks.items()
+        if (found := graph.checked.statuses[key]).state != "missing"
+        and found.bytes is not None
+        and found.bytes.state == "absent"
+        and found.bytes.kept_by == "git-annex"
+        and not any(diagnostic.code == "ABSENT_RESULT" for diagnostic in found.why)
+    }
+    if away and not dataset.is_annexed(root):
+        raise ProjectError(
+            "git-annex is not set up in this clone, so lc cannot tell where the bytes of "
+            "the results it lacks are — `lc init` sets it up."
+        )
+    held = dataset.holders(root, list(away.values()))
+    refreshed = set(refresh)
+    may_run: set[ResultId] = set()
+    classified = []
+    for key, task in graph.tasks.items():
+        found = graph.checked.statuses[key]
+        remotes = held.get(away[key]) if key in away else None
+        entry = Classified(
+            task,
+            found,
+            remotes,
+            classify(found=found, environment=environment, remotes=remotes),
+            next((dep for dep in task.depends_on if dep in may_run), ""),
+            key in refreshed,
+        )
+        if entry.may_run():
+            may_run.add(key)
+        classified.append(entry)
+    return classified

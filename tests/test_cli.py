@@ -863,7 +863,7 @@ def test_status_has_exactly_one_flag(runner: CliRunner) -> None:
 
 
 def _fetch_stub(monkeypatch: pytest.MonkeyPatch, report: object) -> list[tuple[str, ...]]:
-    from lightcone.engine import materialize as engine
+    from lightcone.engine import fetch as engine
 
     asked: list[tuple[str, ...]] = []
 
@@ -879,7 +879,7 @@ def test_fetch_takes_targets_and_no_cluster(
     runner: CliRunner, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Fetching is a transfer, not a run: it borrows no allocation."""
-    from lightcone.engine.materialize import FetchReport
+    from lightcone.engine.fetch import FetchReport
 
     asked = _fetch_stub(monkeypatch, FetchReport(fetched=["fit#baseline"]))
 
@@ -893,7 +893,7 @@ def test_fetch_takes_targets_and_no_cluster(
 def test_fetch_says_a_result_a_run_makes_again_is_not_fetched(
     runner: CliRunner, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from lightcone.engine.materialize import FetchReport
+    from lightcone.engine.fetch import FetchReport
 
     _fetch_stub(monkeypatch, FetchReport(left={"fit#baseline": "stale"}))
 
@@ -907,7 +907,7 @@ def test_fetch_says_a_result_a_run_makes_again_is_not_fetched(
 def test_fetch_exits_one_when_a_result_could_not_be_fetched(
     runner: CliRunner, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from lightcone.engine.materialize import FetchReport
+    from lightcone.engine.fetch import FetchReport
 
     _fetch_stub(
         monkeypatch,
@@ -927,7 +927,7 @@ def test_fetch_exits_one_when_a_result_could_not_be_fetched(
 def test_fetch_json_is_machine_readable(
     runner: CliRunner, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from lightcone.engine.materialize import FetchReport
+    from lightcone.engine.fetch import FetchReport
 
     _fetch_stub(monkeypatch, FetchReport(fetched=["fit#baseline"], present=["summary#baseline"]))
 

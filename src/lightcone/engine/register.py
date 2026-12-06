@@ -203,7 +203,7 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         for url in route.addresses:
             dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)
     _record(root, key, remote, relative)
-    sources.remember(sources.receipt(cache, key, stamp))
+    sources.remember(sources.receipt(cache, key, stamp), sources.sha256(key)[0])
     return key, f"archive {remote}" + (f" at {address} (shared read address)" if address else "")
 
 

@@ -425,6 +425,40 @@ def clone_of(root: Path, into: Path) -> Path:
     return cloned
 
 
+#: Two results in one universe, with the second reading the first.
+CHAIN = """
+spec_version: "0.1.0"
+
+decisions:
+  method:
+    options:
+      alpha: {}
+      beta: {}
+
+outputs:
+  first:
+    type: data
+    format: txt
+    decisions: [method]
+    recipe:
+      command: echo {decisions.method} > {output}
+
+  second:
+    type: data
+    format: txt
+    inputs: [first]
+    recipe:
+      command: cat {inputs.first} > {output}
+
+universes:
+  baseline:
+    decisions: {method: alpha}
+"""
+
+#: Give the second result distinct bytes so git-annex can fetch it independently.
+DISTINCT_RESULTS = CHAIN.replace("cat {inputs.first} >", "cat {inputs.first} {inputs.first} >")
+
+
 #: An analysis whose one result, made once, says it was made first.
 FIRST = """
 spec_version: "0.1.0"

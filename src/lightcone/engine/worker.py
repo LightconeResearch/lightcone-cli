@@ -128,7 +128,8 @@ class RunContext:
     hashed: Mapping[Path, tuple[tuple[int, int, int], content.Digest]] = field(
         default_factory=dict
     )
-    pins: Mapping[Path, str] = field(default_factory=dict)
+    #: Locally resolved references whose content the recipe must verify before use.
+    external: Mapping[Path, sources.LocalFile] = field(default_factory=dict)
 
 
 def require_in_commit(root: Path, specs: Sequence[str]) -> None:
@@ -337,25 +338,22 @@ def execute(
     read = []
     watched: dict[str, tuple[Path, tuple[int, int, int]]] = {}
     for entry, path in task.inputs.items():
-        key = context.pins.get(path)
         try:
-            verified = sources.read_pin(path, key) if key else None
             content.require_fetched(path)
-            stamp = verified[0] if verified else content.stamp(path)
-            # What was read of this very file already is taken: by the task
-            # that made or kept the result, or by the driver, for every task
-            # of the run that reads it. Any other file is hashed here.
-            known: tuple[tuple[int, int, int] | None, content.Digest] | None = (
-                context.hashed.get(path)
-            )
-            if (producer := task.produced_by.get(entry)) is not None:
-                known = upstream[producer].stamp, upstream[producer].digest
-            if verified is not None:
-                digest = verified[1]
-            elif known is not None and known[0] == stamp:
-                digest = known[1]
+            if source := context.external.get(path):
+                stamp, digest = source.read(path)
             else:
-                digest = content.digest_file(path)
+                stamp = content.stamp(path)
+                # Reuse the digest of this exact file from the driver or its producing task.
+                known: tuple[tuple[int, int, int] | None, content.Digest] | None = (
+                    context.hashed.get(path)
+                )
+                if (producer := task.produced_by.get(entry)) is not None:
+                    known = upstream[producer].stamp, upstream[producer].digest
+                if known is not None and known[0] == stamp:
+                    digest = known[1]
+                else:
+                    digest = content.digest_file(path)
         except (OSError, ProjectError) as e:
             return TaskOutcome(
                 task.id,
@@ -606,7 +604,7 @@ def main(argv: list[str]) -> int:
             stage.busy = True
             made = execute(
                 stage.root, task, upstream,
-                RunContext(environment, stage.commit, runtime, pins=stage.pins),
+                RunContext(environment, stage.commit, runtime, external=stage.external),
             )
             if made.status == "made":
                 # DataLad removed/unlocked this task's destinations before calling us.

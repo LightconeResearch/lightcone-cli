@@ -21,6 +21,7 @@ from conftest import CLUSTER_ID, FIRST, GitHub, clone_of, since
 
 from lightcone.engine import dataset, materialize, project, publish
 from lightcone.engine import github as engine_github
+from lightcone.engine.fetch import fetch
 from lightcone.engine.project import ProjectError, child_env
 
 _SPEC = """
@@ -317,7 +318,7 @@ def test_a_clone_from_github_learns_the_store_and_fetches_from_it(
         ("fit", "ok", True, [dataset.STORE]),
         ("summary", "ok", True, [dataset.STORE]),
     ]
-    fetched = materialize.fetch(clone, ["fit", "catalog"])
+    fetched = fetch(clone, ["fit", "catalog"])
     assert fetched.present == ["catalog"] and fetched.in_place == ["fit"] and fetched.ok
     assert dataset.get(clone, [_FIT]) == {}  # an explicit working-tree copy
     assert (clone / _FIT).read_text() == "catalog v1\nfit\n"
@@ -337,12 +338,12 @@ def test_a_clone_that_has_yet_to_reach_the_store_takes_nothing_for_lost(
     found = materialize.status(clone).results
     assert [(r.state, r.unfetched, r.remotes) for r in found] == [("ok", True, [dataset.STORE])] * 2
     assert materialize.check(clone, []).up_to_date
-    unreachable = materialize.fetch(clone, ["fit"])
+    unreachable = fetch(clone, ["fit"])
     assert not unreachable.ok and "lc materialize" not in unreachable.failed["fit"]
     assert [r.state for r in materialize.status(clone).results] == ["ok", "ok"]
 
     away.rename(store)
-    assert materialize.fetch(clone, ["fit"]).in_place == ["fit"]
+    assert fetch(clone, ["fit"]).in_place == ["fit"]
 
 
 def test_a_clone_does_not_publish_to_a_store_it_has_not_confirmed(
@@ -383,7 +384,7 @@ def test_a_clone_that_confirms_the_store_publishes_and_the_first_takes_it_in(
     dataset._git(["pull", "-q", "--ff-only"], cwd=published)
     states = [(r.result, r.state, r.unfetched) for r in materialize.status(published).results]
     assert states == [("fit", "ok", True), ("summary", "ok", True)]
-    assert materialize.fetch(published, []).in_place == ["fit", "summary"]
+    assert fetch(published, []).in_place == ["fit", "summary"]
     assert dataset.get(published, [_FIT]) == {}
     assert (published / _FIT).read_text() == "catalog v1\nagain\n"
 
@@ -432,7 +433,7 @@ def test_a_store_declared_by_hand_under_another_name_is_the_projects_store(
     clone = _join(tmp_path)
     found = materialize.status(clone).results
     assert [(r.state, r.unfetched, r.remotes) for r in found] == [("ok", True, ["shared"])] * 2
-    assert materialize.fetch(clone, []).in_place == ["fit", "summary"]
+    assert fetch(clone, []).in_place == ["fit", "summary"]
     _remake(clone)
     with pytest.raises(ProjectError) as refused:
         publish.publish(clone)
@@ -497,7 +498,7 @@ def test_status_names_a_new_store_offline_and_fetch_enables_it(
 
     assert remotes == [["origin", dataset.STORE]] * 2
     assert not dataset.stores(colleague)
-    assert materialize.fetch(colleague, []).ok
+    assert fetch(colleague, []).ok
     assert _config(colleague, f"remote.{dataset.STORE}.annex-verified") == "automatic"
 
 
@@ -1104,6 +1105,6 @@ def test_datalad_push_sends_bytes_before_commits_as_lc_publish_does(
     assert _heads(github)["main"] == dataset.head(published)
     assert publish.publish(published, check=True).published
     clone = _join(tmp_path)
-    assert materialize.fetch(clone, ["fit"]).in_place == ["fit"]
+    assert fetch(clone, ["fit"]).in_place == ["fit"]
     assert dataset.get(clone, [_FIT]) == {}
     assert (clone / _FIT).read_text() == "catalog v1\nagain\n"

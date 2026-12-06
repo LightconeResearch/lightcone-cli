@@ -7,8 +7,8 @@ they are on this machine: in the clone's own annex, or in a repository
 the clone has as a remote that is a folder here, such as a store on a
 cluster's filesystem. git-annex says where (``contentlocation``, asked in
 each). A registered file can also be read directly from its shared archive.
-The probe verifies its pin before starting the command. Nothing is fetched
-or copied.
+The local resolver checks each borrowed file as the command starts.
+The probe reads it in place.
 
 Without a container, the command runs in a *view* of the project
 (:func:`view`): a folder under ``.lightcone/runs/`` holding a hard link to
@@ -41,7 +41,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -99,14 +99,13 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
             notes.append(
                 f"GPU access is not supported by {runtime.runtime}; this probe runs without GPUs"
             )
-        cache = sources.verification_dir(project)
-        held, places, pins = _held(project, notes, cache)
+        held, places, readonly = sources.working_tree(project, notes)
 
         def submit(runtime: container.Runtime, paths: list[Path], over: Over) -> sandbox.Outcome:
             with forwarding(client) as output:
                 future = client.submit(
                     call, _probe, output.topic, "probe", runtime, paths, over, tuple(command),
-                    use_gpus, pins, cache,
+                    use_gpus, readonly,
                     key=f"lc-{uuid4().hex}-probe", pure=False, resources=resources,
                 )
                 try:
@@ -121,7 +120,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                     notes.append("remote output forwarding did not finish before its deadline")
             return outcome
 
-        if runtime.mode == "containerized" and not pins:
+        if runtime.mode == "containerized" and not readonly:
             # The project itself is mounted: a folder of the probe's own
             # names its environment, for as long as the probe uses it.
             holder = staging.fresh(project)
@@ -139,7 +138,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
             finally:
                 shutil.rmtree(holder, ignore_errors=True)
         else:
-            with view(project, held, places, pins) as shown:
+            with view(project, held, places) as shown:
                 runtime, warnings = environments.prepare(
                     project, replace(runtime, root=shown.root, env_dir=env_dir(shown.root)),
                     identity.environment(shown.root), shown.root,
@@ -156,28 +155,23 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
 
 def _probe(
     runtime: container.Runtime, paths: list[Path], over: Over, command: tuple[str, ...],
-    use_gpus: bool, pins: dict[str, str], cache: Path,
+    use_gpus: bool, readonly: Mapping[str, sources.LocalFile],
     *, output: Callable[[str, bytes], None],
 ) -> sandbox.Outcome:
     """Execute the prepared probe; the driver alone converges its environment."""
     paths = list(paths)
     notes = []
-    for name, key in pins.items():
-        path = runtime.root / name
+    for name, source in readonly.items():
         try:
-            stamp = sources.file_version(path)
-            marker = sources.receipt(cache, key, stamp)
-            if not marker.is_file():
-                sources.read_pin(path, key)
-                if sources.file_version(path) != stamp:
-                    raise ProjectError("the file changed during verification")
-                sources.remember(marker)
-            paths.append(path.resolve(strict=True))
-        except (OSError, ProjectError) as error:
-            # The probe may never open this file. Omit only its private view link.
-            path.unlink(missing_ok=True)
-            why = str(error) if isinstance(error, ProjectError) else f"{error}. Run `lc fetch`."
-            notes.append(f"{name} ({key}) is unavailable in this probe: {why}")
+            target = source.resolve()
+        except ProjectError as error:
+            notes.append(f"{name} is unavailable in this probe: {error}")
+            continue
+        # The private view only grants the resolved file, even inside writable results/.
+        link = runtime.root / name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+        paths.append(target)
     built = container.policy_for(runtime, paths, use_gpus=use_gpus)
     with sandbox.scope(built) as policy:
         outcome = sandbox.run(
@@ -185,32 +179,6 @@ def _probe(
             cwd=runtime.root, prefix=uv_prefix(runtime.root), env=runtime.env, output=output,
         )
     return replace(outcome, notes=(*notes, *outcome.notes))
-
-
-def _held(
-    project: Path, notes: list[str], cache: Path | None = None,
-) -> tuple[dict[str, Path | None], list[Path], dict[str, str]]:
-    """Locate stand-ins without transfer. Registered pins are verified on the worker."""
-    places = [project.resolve()]
-    if not dataset.is_annexed(project):
-        return {}, places, {}
-    dataset.enable_store(project)
-    places.extend(dataset.beside(project))
-    files = dataset.annexed(project)
-    absent = {}
-    for name, key in files.items():
-        path = project / name
-        if actual := content.annex_key(path):
-            files[name] = actual
-            if not content.locked(path) or not path.is_file():
-                absent[name] = actual
-        elif not path.exists():
-            absent[name] = key
-    pins = sources.pins(project, files.values())
-    registered = {name: key for name, key in files.items() if pins[key].registered}
-    objects = sources.local_objects(places, absent.values(), notes)
-    held = {name: pins[key].local_file(objects.get(key), cache) for name, key in absent.items()}
-    return held, places, registered
 
 
 @dataclass
@@ -246,19 +214,17 @@ class View:
 @contextmanager
 def view(
     project: Path, held: Mapping[str, Path | None], places: Sequence[Path],
-    pins: Iterable[str] = (),
 ) -> Iterator[View]:
     """Make a view of the project, and remove it once nothing uses it.
 
     Args:
         project: The project root.
         held: Each stand-in of the working tree → the file that holds its
-            bytes, resolved, or None (:func:`_held`).
+            bytes, resolved, or None.
         places: The project and the repositories beside it. A symlink of
             the view leads into one of them, and what the view names to
             grant is one folder or file of each, so that a tree of any
             size is a few grants.
-        pins: Registered files whose exact targets the worker verifies and grants.
 
     Yields:
         The view. Left :attr:`View.busy`, it is kept, and an error says so.
@@ -290,10 +256,6 @@ def view(
             if (folder := os.path.dirname(place)) not in folders:
                 os.makedirs(folder, exist_ok=True)
                 folders.add(folder)
-            if name in pins:
-                # A hard link in results/ would make a borrowed archive file writable.
-                os.symlink(source, place)
-                continue
             try:
                 os.link(source, place, follow_symlinks=False)
             except OSError:

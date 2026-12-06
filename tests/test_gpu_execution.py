@@ -104,7 +104,7 @@ def test_probe_inherits_the_native_allocation_mask_or_hides_gpus(
     received: list[bytes] = []
     outcome = engine_run._probe(
         context.runtime, [], (), ("sh", "-c", "printf '%s' \"$CUDA_VISIBLE_DEVICES\""),
-        use_gpus, {}, context.runtime.root,
+        use_gpus, {},
         output=lambda stream, data: received.append(data) if stream == "stdout" else None,
     )
     assert outcome.returncode == 0
@@ -120,7 +120,7 @@ def test_probe_missing_gpu_mask_refuses_before_running_the_command(
     execute = Mock()
     monkeypatch.setattr(engine_run.sandbox, "run", execute)
     with pytest.raises(ProjectError, match="nonempty CUDA_VISIBLE_DEVICES"):
-        engine_run._probe(context.runtime, [], (), ("true",), True, {}, context.runtime.root,
+        engine_run._probe(context.runtime, [], (), ("true",), True, {},
                           output=lambda *_: None)
     execute.assert_not_called()
 
