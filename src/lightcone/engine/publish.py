@@ -208,11 +208,15 @@ def publish(
             f"  lc publish github.com/OWNER/{root.name} --public"
         )
     branch = (dataset._ask(["symbolic-ref", "--short", "-q", "HEAD"], cwd=root) or "").strip()
+    commit = dataset._ask(["rev-parse", "--verify", "HEAD"], cwd=root)
+    if target is None and (not branch or commit is None):
+        # Checked, a project not online has nothing to preview yet: the
+        # hint says what comes first.
+        return report
     if not branch:
         raise ProjectError(
             "HEAD is not on a branch, and lc publishes a branch: `git switch` to one."
         )
-    commit = dataset._ask(["rev-parse", "--verify", "HEAD"], cwd=root)
     if commit is None:
         raise ProjectError(
             "this project has no commit to publish. `lc init` leaves project files "
@@ -222,7 +226,9 @@ def publish(
     report.branch, report.commit = branch, commit.strip()
     report.target = target.slug if target else ""
     report.uncommitted = len(dataset.status(root))
-    dataset.enable_store(root)
+    if target is not None:
+        # Not online, there is no remote a store declaration could have come from.
+        dataset.enable_store(root)
     files, kinds = _files(root, report)
     checked_routes: dict[tuple[str, sources.Route], str] = {}
     _check_inputs(root, report, checked_routes)

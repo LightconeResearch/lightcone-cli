@@ -1,7 +1,9 @@
 """Make the selected ASTRA results and inputs available to a reader.
 
-Selection follows the shared project plan. Readable local files satisfy a request
-in place. Git-annex retrieves the remaining content by project path or historical key.
+Selection follows the shared project plan. A registered file verified where it is,
+and a file at another commit whose object the clone holds, satisfy a request in place.
+Git-annex brings the rest into the clone, by project path or historical key, even from
+a repository beside it: otherwise the working tree would keep its stand-in.
 """
 
 from __future__ import annotations
@@ -53,9 +55,9 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     """Make current results and named inputs readable, fetching any missing bytes.
 
     A named input uses the file at its declared revision. A selected result is
-    eligible when its recorded state is current or behind. Both can be read from
-    an existing annex object or a verified mount. Git-annex downloads missing
-    content into the clone.
+    eligible when its recorded state is current or behind. A registered file
+    is read in place from a verified mount; git-annex brings anything else
+    this clone lacks into it.
 
     Args:
         root: The project root.
@@ -150,6 +152,14 @@ def _retrieve(
 
     for file, names in list(wanted.items()):
         source = available.get(keys.get(file, ""))
+        # Read in place: a registered file where it is, or a file at another
+        # commit whose object this clone holds. Anything else git-annex
+        # brings into the clone, even from a repository beside it, or the
+        # working tree would keep its stand-in.
+        if source is not None and not source.external and file.commit and source.here:
+            source = replace(source, candidates=(source.here,))
+        elif source is not None and not source.external:
+            source = None
         if source is not None:
             try:
                 source.resolve(verify_object=True)

@@ -44,6 +44,23 @@ def test_fetch_brings_the_bytes_of_current_results_and_not_of_stale_ones(
     assert fetch(clone, ["first"]).present == ["first#baseline"]
 
 
+def test_fetch_brings_into_the_clone_bytes_a_repository_beside_it_holds(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """The repository a clone was cloned from is a folder here: its object
+    is no reason to leave the clone's stand-in, which `lc status` would
+    still call unfetched."""
+    root = analysis(DISTINCT_RESULTS)
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    clone = clone_of(root, tmp_path)
+
+    report = fetch(clone, ["first"])
+
+    assert (report.fetched, report.in_place) == (["first#baseline"], [])
+    assert (clone / _FIRST).read_text() == "alpha\n"
+    assert [r.unfetched for r in materialize.status(clone).results] == [False, True]
+
+
 def test_fetch_of_a_target_fetches_it_and_not_what_it_reads(
     analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:

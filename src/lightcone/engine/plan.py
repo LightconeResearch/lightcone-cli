@@ -440,9 +440,19 @@ def asking_astra(root: Path) -> Iterator[None]:
         yield
     except api.InvalidAnalysisError as e:
         for diagnostic in e.report.diagnostics:
-            where = diagnostic.location.pointer or ""
-            if diagnostic.code == "REMOTE_UNREACHABLE" and where.startswith("/analyses/"):
-                raise ProjectError(_FOREIGN.format(where.rsplit("/", 1)[-1])) from e
+            # Offline, ASTRA reports this on the project's own declaration that
+            # a URL is on the way through: of that analysis, or of one it leads
+            # to. A commit of the project's own history this clone lacks is
+            # `COMMIT_NOT_FOUND`, in ASTRA's own words below.
+            _, top, *declaration = (diagnostic.location.pointer or "").split("/")
+            if diagnostic.code == "REMOTE_UNREACHABLE" and top == "analyses" and (
+                len(declaration) == 1
+            ):
+                raise ProjectError(
+                    f"the analysis `{declaration[0]}` is declared from another repository, or "
+                    "leads to one that is, and lc reads other commits from the project's own "
+                    "history only."
+                ) from e
         # In ASTRA's own words: one line per broken rule, placed in its file.
         listed = "\n".join(
             f"  {d.location.file}:{d.location.line or 0}:{d.location.column or 0} "

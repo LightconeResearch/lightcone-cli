@@ -628,8 +628,8 @@ _NOT_ONLINE = (
 def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     """Make selected results and named inputs available on this machine.
 
-    A verified file in a local annex or mounted archive is available in place.
-    When the bytes are missing, fetch downloads the pin into this clone.
+    A registered file verified in its mounted archive is available in place.
+    Anything else this clone lacks is brought into it.
 
     A clone, or a pull, holds each result as a small stand-in for its
     bytes until they are fetched; `lc status` marks those results

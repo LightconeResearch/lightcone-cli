@@ -112,9 +112,11 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
     relative = source.relative_to(folder).as_posix()
     stamp = sources.file_version(source)
     cache = sources.verification_dir(root)
+    measured = ""
     if old and not sources.receipt(cache, old, stamp).is_file():
         # A conflict must leave even the archive's import tree and its shared SSH route alone.
-        content.verify_key(old, content.digest_file(source))
+        # A pin of another hash, DataLad's MD5E say, is checked in the same pass.
+        measured = content.digest_key(source, old)[0]
     if remote in declared:
         settings = declared[remote]
         if settings.get("type") != "directory" or settings.get("importtree") != "yes":
@@ -166,7 +168,10 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         else ""
     )
     if key != old or not key:
-        backend = "SHA256" if old.startswith("SHA256-") else "SHA256E"
+        # The pin's own backend where it is a hash, so the archive gives the same key.
+        backend = (old.split("-", 1)[0]
+                   if old and content.key_fields(old)[0] in hashlib.algorithms_available
+                   else "SHA256E")
         dataset._git(
             ["-c", "annex.largefiles=anything", "-c", "annex.dotfiles=true",
              "annex", "import", "imports", "--from", remote, "--no-content",
@@ -206,7 +211,8 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         for url in route.addresses:
             dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)
     _record(root, key, remote, relative)
-    sources.remember(sources.receipt(cache, key, stamp), content.key_sha256(key) or "")
+    if checked := content.key_sha256(key) or measured:
+        sources.remember(sources.receipt(cache, key, stamp), checked)
     return key, f"archive {remote}" + (f" at {address} (shared read address)" if address else "")
 
 
@@ -250,6 +256,10 @@ def _producer(root: Path, checkout: Path, file: str, key: str, ssh: str) -> str:
     remote = next((name for name, cfg in declared.items() if cfg.get("location") == address), "")
     if not remote:
         remote = _name(Path(urlsplit(address).path))
+        taken = dataset._declared(root, automatic=False).keys() | dataset._configured(root).keys()
+        if remote in taken:
+            # A basename is a readable default, but two producers can share it.
+            remote = f"{remote}-{hashlib.sha256(address.encode()).hexdigest()[:12]}"
         dataset._git(
             [*dataset.reaching(root), "annex", "initremote", remote, "type=git",
              f"location={address}", "autoenable=true"],

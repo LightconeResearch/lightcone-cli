@@ -170,7 +170,10 @@ def _probe(
         # The private view only grants the resolved file, even inside writable results/.
         link = runtime.root / name
         link.parent.mkdir(parents=True, exist_ok=True)
-        link.symlink_to(target)
+        # Dask may run this again in the same view, after a reply it lost.
+        if not (link.is_symlink() and Path(os.readlink(link)) == target):
+            link.unlink(missing_ok=True)
+            link.symlink_to(target)
         paths.append(target)
     built = container.policy_for(runtime, paths, use_gpus=use_gpus)
     with sandbox.scope(built) as policy:

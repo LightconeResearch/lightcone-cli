@@ -14,7 +14,7 @@ from __future__ import annotations
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from conftest import CLUSTER_ID, FIRST, GitHub, clone_of, since
@@ -319,8 +319,7 @@ def test_a_clone_from_github_learns_the_store_and_fetches_from_it(
         ("summary", "ok", True, [dataset.STORE]),
     ]
     fetched = fetch(clone, ["fit", "catalog"])
-    assert fetched.present == ["catalog"] and fetched.in_place == ["fit"] and fetched.ok
-    assert dataset.get(clone, [_FIT]) == {}  # an explicit working-tree copy
+    assert fetched.present == ["catalog"] and fetched.fetched == ["fit"] and fetched.ok
     assert (clone / _FIT).read_text() == "catalog v1\nfit\n"
     assert (clone / _CATALOG).read_text() == "catalog v1\n"
     assert _config(clone, "remote.origin.datalad-publish-depends") == dataset.STORE
@@ -343,7 +342,7 @@ def test_a_clone_that_has_yet_to_reach_the_store_takes_nothing_for_lost(
     assert [r.state for r in materialize.status(clone).results] == ["ok", "ok"]
 
     away.rename(store)
-    assert fetch(clone, ["fit"]).in_place == ["fit"]
+    assert fetch(clone, ["fit"]).fetched == ["fit"]
 
 
 def test_a_clone_does_not_publish_to_a_store_it_has_not_confirmed(
@@ -384,8 +383,7 @@ def test_a_clone_that_confirms_the_store_publishes_and_the_first_takes_it_in(
     dataset._git(["pull", "-q", "--ff-only"], cwd=published)
     states = [(r.result, r.state, r.unfetched) for r in materialize.status(published).results]
     assert states == [("fit", "ok", True), ("summary", "ok", True)]
-    assert fetch(published, []).in_place == ["fit", "summary"]
-    assert dataset.get(published, [_FIT]) == {}
+    assert fetch(published, []).fetched == ["fit", "summary"]
     assert (published / _FIT).read_text() == "catalog v1\nagain\n"
 
 
@@ -433,7 +431,7 @@ def test_a_store_declared_by_hand_under_another_name_is_the_projects_store(
     clone = _join(tmp_path)
     found = materialize.status(clone).results
     assert [(r.state, r.unfetched, r.remotes) for r in found] == [("ok", True, ["shared"])] * 2
-    assert fetch(clone, []).in_place == ["fit", "summary"]
+    assert fetch(clone, []).fetched == ["fit", "summary"]
     _remake(clone)
     with pytest.raises(ProjectError) as refused:
         publish.publish(clone)
@@ -741,11 +739,23 @@ def test_going_public_takes_a_token(
 # =============================================================================
 
 
-def test_check_says_a_project_is_not_online(made: Path, github: GitHub) -> None:
-    report = publish.publish(made, check=True)
+def test_check_says_a_project_is_not_online(
+    made: Path, github: GitHub, tmp_path: Path
+) -> None:
+    with patch.object(dataset, "enable_store", wraps=dataset.enable_store) as enabling:
+        report = publish.publish(made, check=True)
 
     assert not report.target and not report.published
     assert not github.calls
+    assert not enabling.called
+    # Before its first commit, or off a branch, there is nothing to preview yet.
+    unborn = tmp_path / "unborn"
+    unborn.mkdir()
+    dataset.init_git(unborn)
+    dataset.init_annex(unborn)
+    assert not publish.publish(unborn, check=True).target
+    dataset._git(["checkout", "-q", "--detach"], cwd=made)
+    assert not publish.publish(made, check=True).target
 
 
 def test_check_lists_what_is_not_published_and_sends_nothing(
@@ -1105,6 +1115,5 @@ def test_datalad_push_sends_bytes_before_commits_as_lc_publish_does(
     assert _heads(github)["main"] == dataset.head(published)
     assert publish.publish(published, check=True).published
     clone = _join(tmp_path)
-    assert fetch(clone, ["fit"]).in_place == ["fit"]
-    assert dataset.get(clone, [_FIT]) == {}
+    assert fetch(clone, ["fit"]).fetched == ["fit"]
     assert (clone / _FIT).read_text() == "catalog v1\nagain\n"

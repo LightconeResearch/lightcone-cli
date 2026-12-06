@@ -847,3 +847,66 @@ def test_a_release_reads_the_commit_a_run_started_from_without_a_checkout_of_it(
     with patch.object(staging, "take", wraps=staging.take) as taken:
         release = publish.publish(root, check=True)
     assert taken.call_count == 1 and _PATH in release.inputs
+
+
+def test_a_pin_of_another_hash_is_registered_against_its_archive_and_kept(
+    analysis: Callable[..., Path], exposure: Path,
+) -> None:
+    """DataLad's default key is MD5E: the archive is imported with the same
+    backend, so the pin stays the key it is, and a record still names the
+    bytes by SHA-256."""
+    root = analysis(_SPEC)
+    data = exposure.read_bytes()
+    pinned = f"MD5E-s{len(data)}--{hashlib.md5(data).hexdigest()}.fits"
+    dataset._git(["annex", "fromkey", "--force", "--", pinned, _PATH], cwd=root)
+    register(root, str(exposure), _PATH)
+    assert dataset.annexed(root)[_PATH] == pinned
+    _, digest = sources.local_files(root, [pinned], [])[pinned].read(exposure)
+    assert digest == content.digest_file(exposure)
+    exposure.unlink()
+    exposure.write_bytes(b"forgery!\n")
+    with pytest.raises(ProjectError, match="does not match"):
+        register(root, str(exposure), _PATH)
+
+
+def test_two_producers_in_folders_of_one_name_are_two_read_remotes(
+    analysis: Callable[..., Path], archive_ssh: None, tmp_path: Path,
+) -> None:
+    root = analysis(_SPEC)
+    producers = [tmp_path / side / "analysis" for side in ("a", "b")]
+    for producer, payload in zip(producers, (b"flat a", b"flat b"), strict=True):
+        producer.mkdir(parents=True)
+        dataset.init_git(producer)
+        for k, v in (("user.name", "Producer"), ("user.email", "producer@example.org")):
+            dataset._git(["config", k, v], cwd=producer)
+        dataset.init_annex(producer)
+        (producer / "flat.fits").write_bytes(payload)
+        dataset._git(["annex", "add", "flat.fits"], cwd=producer)
+        dataset._git(["commit", "-qm", "flat"], cwd=producer)
+    for side, producer in zip("ab", producers, strict=True):
+        register(root, str(producer / "flat.fits"), f"data/{side}.fits",
+                 ssh=f"archive.test:{producer}")
+    readers = [r for r in dataset.readers(root) if not r.imported]
+    assert sorted(r.address for r in readers) == sorted(
+        f"ssh://archive.test{producer}" for producer in producers
+    )
+    assert len({r.name for r in readers}) == 2
+
+
+def test_a_probe_run_again_in_its_view_links_its_registered_files_again(
+    analysis: Callable[..., Path], exposure: Path, cluster_id: str,
+    capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dask may run a task again after losing its reply: the links the
+    first attempt made in the view are there already."""
+    root = analysis(_SPEC)
+    register(root, str(exposure), _PATH)
+    once = run._probe
+
+    def twice(*args, **kwargs):  # type: ignore[no-untyped-def]
+        once(*args, **kwargs)
+        return once(*args, **kwargs)
+
+    monkeypatch.setattr(run, "_probe", twice)
+    outcome = run.probe(root, ["cat", _PATH], cluster_id=cluster_id)
+    assert outcome.returncode == 0 and "exposure" in capfd.readouterr().out
