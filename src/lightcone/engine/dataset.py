@@ -486,9 +486,9 @@ def save(
                 continue  # already named by the storage routing check
             elif not_in_git(directory, [path]):
                 wrong.append(
-                    f"{path} is not, in git's index, the file as it is: git converts what "
-                    "it holds where a `text` or `eol` attribute says to, so it would hold "
-                    "other bytes than its record names"
+                    f"{path} is not, in git's index, the file as it is, so git would hold "
+                    "other bytes than its record names: it converts a file where a `text`, "
+                    "`eol`, `ident` or `working-tree-encoding` attribute says to"
                 )
                 continue
             else:

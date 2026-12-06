@@ -1236,6 +1236,49 @@ def test_a_result_people_read_needs_no_line_that_sends_it_to_the_annex(
     assert dataset._git(["cat-file", "-p", "HEAD:results/summary.txt"], cwd=root) == "fit\n"
 
 
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [
+        ("*.txt text eol=crlf", "`eol=crlf`"),
+        ("*.txt ident", "`ident`"),
+        ("*.txt working-tree-encoding=UTF-16", "`working-tree-encoding=UTF-16`"),
+    ],
+)
+def test_a_result_people_read_that_git_would_convert_is_refused_by_name(
+    analysis: Callable[..., Path], inline: None, line: str, named: str
+) -> None:
+    """git converts what it holds itself where an attribute says to. Under
+    `eol=crlf` the index holds an LF table as it is, and every clone checks
+    it out with CRLF (*measured*): other bytes than its record names,
+    which no save can see. Refused before anything runs. Data is the
+    annex's, and git converts nothing of it."""
+    root = analysis(_TYPED)
+    _rules(root, ".gitattributes", lambda text: f"{text}{line}\n")
+
+    with pytest.raises(ProjectError, match="would be converted by git") as raised:
+        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert "results/plot.txt would be converted by git" in str(raised.value)
+    assert named in str(raised.value)
+    assert "results/fit.txt" not in str(raised.value)
+
+
+def test_a_result_people_read_whose_text_is_unset_is_not_converted(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """git reads no `eol` where `text` is unset, which is how a project
+    that converts its line endings says a figure is binary."""
+    root = analysis(_TYPED)
+    _rules(
+        root, ".gitattributes", lambda text: f"{text}*.txt text eol=crlf\nresults/** -text\n"
+    )
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert sorted(report.made) == ["fit", "plot", "summary"], (report.failed, report.warnings)
+    assert dataset._git(["cat-file", "-p", "HEAD:results/plot.txt"], cwd=root) == "fit\n"
+
+
 # ---- the commit message ----------------------------------------------------
 
 

@@ -1029,7 +1029,11 @@ def _require_storable(root: Path, graph: Graph) -> None:
     where one decides, what git staged is the answer, and every save
     checks it (``dataset.save``). A result people read (``_READ``) is
     committed to git whatever the lines say, so none has to send it to
-    the annex.
+    the annex. What git holds itself it converts where an attribute says
+    to, on the way out as on the way in: under ``eol=crlf`` or ``ident``
+    the index holds the file as it is and a clone checks out other bytes
+    than the record names (*measured*), which no save can see, so such a
+    result is refused here.
 
     Raises:
         ProjectError: Naming each such path.
@@ -1050,7 +1054,8 @@ def _require_storable(root: Path, graph: Graph) -> None:
     )
     ignored = [path for path in asked.stdout.split("\0") if path]
     attributed = project._run(
-        ["git", "check-attr", "-z", "--stdin", "annex.largefiles", "filter"],
+        ["git", "check-attr", "-z", "--stdin", "annex.largefiles", "filter",
+         "text", "eol", "ident", "working-tree-encoding"],
         cwd=root,
         stdin=paths,
     )
@@ -1083,6 +1088,24 @@ def _require_storable(root: Path, graph: Graph) -> None:
                 "that matches it does not send it to the annex"
             )
             unannexed.add(path)
+        elif task.output_type in _READ:
+            said = {
+                name: attributes.get((path, name), "unspecified")
+                for name in ("text", "eol", "ident", "working-tree-encoding")
+            }
+            # git reads no `eol` where `text` is unset, as for a binary file.
+            converting = [
+                name if value == "set" else f"{name}={value}"
+                for name, value in said.items()
+                if (name == "eol" and value == "crlf" and said["text"] != "unset")
+                or (name == "ident" and value == "set")
+                or (name == "working-tree-encoding" and value not in ("unspecified", "unset"))
+            ]
+            if converting:
+                refusals.append(
+                    f"{path} would be converted by git, which would not keep the bytes its "
+                    f"record names — a .gitattributes line gives it `{'`, `'.join(converting)}`"
+                )
     for path in records:
         taken_by = attributes.get((path, "filter"), "unspecified")
         if taken_by not in ("annex", "unspecified", "unset"):
