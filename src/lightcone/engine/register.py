@@ -156,7 +156,8 @@ def _mounted(
         raise ProjectError(f"{dest} already pins {old}; {remote} imported {key}")
     if content.stamp(source) != stamp:
         raise ProjectError(f"{source} changed during registration; try again")
-    if address and advertised.get("rsyncurl") != address:
+    if address and (advertised.get("rsyncurl") != address
+                    or here.get(alias, {}).get("annex-rsyncurl") != address):
         setup = (
             ["enableremote", alias]
             if advertised

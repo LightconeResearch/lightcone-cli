@@ -295,7 +295,9 @@ def test_a_concurrent_change_to_the_advertised_route_keeps_the_release_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = analysis(_SPEC)
-    register(root, str(exposure), _PATH, ssh="archive.test")
+    server = tmp_path / "mounted survey"
+    shutil.copytree(exposure.parents[1], server)
+    register(root, str(exposure), _PATH, ssh=f"archive.test:{server}")
     dataset.save(root, [root], "registered input")
     assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
     target = "github.com/alice/analysis"
