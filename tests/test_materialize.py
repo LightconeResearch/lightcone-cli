@@ -41,14 +41,14 @@ decisions:
 
 outputs:
   first:
-    type: metric
+    type: data
     format: txt
     decisions: [method]
     recipe:
       command: echo {decisions.method} > {output}
 
   second:
-    type: report
+    type: data
     format: txt
     inputs: [first]
     recipe:
@@ -1152,6 +1152,90 @@ def test_a_file_a_recipe_writes_beside_its_result_is_not_the_results(
     ), report.warnings
 
 
+def test_a_file_git_holds_beside_a_result_is_not_called_one_a_recipe_wrote(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A README in `results/` is in the run's checkout as the commit has it,
+    in git: no recipe wrote it, and the run says nothing of it."""
+    root = analysis(
+        _BESIDE.replace(" && echo index > {output}.idx", ""),
+        {"results/README.md": "the scaffold\n"},
+    )
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["fit"], (report.failed, report.warnings)
+    assert not any("discarded undeclared" in w for w in report.warnings), report.warnings
+
+
+_TYPED = """
+spec_version: "0.1.0"
+
+outputs:
+  fit:
+    type: data
+    format: txt
+    recipe:
+      command: echo fit > {output}
+
+  plot:
+    type: figure
+    format: txt
+    inputs: [fit]
+    recipe:
+      command: cat {inputs.fit} > {output}
+
+  summary:
+    type: data
+    format: txt
+    inputs: [plot]
+    recipe:
+      command: cat {inputs.plot} > {output}
+"""
+
+
+def test_a_result_people_read_is_committed_to_git_and_data_to_the_annex(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A figure, metric, table or report is for reading, and in git GitHub
+    and a plain clone show it with nothing to fetch. lightcone's
+    `results/**` line sends every result to the annex, so the run commits
+    it to git itself. What reads it reads it there, and the next run finds
+    every result as recorded."""
+    root = analysis(_TYPED)
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert sorted(report.made) == ["fit", "plot", "summary"], (report.failed, report.warnings)
+    assert dataset._git(["cat-file", "-p", "HEAD~1:results/plot.txt"], cwd=root) == "fit\n"
+    for data in ("fit", "summary"):
+        held = dataset._git(["cat-file", "-p", f"HEAD:results/{data}.txt"], cwd=root)
+        assert held.startswith("/annex/objects/")
+    assert (root / "results" / "summary.txt").read_text() == "fit\n"
+    assert not dataset.status(root)
+    again = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    assert again.up_to_date and sorted(again.unchanged) == ["fit", "plot", "summary"]
+
+
+def test_a_result_people_read_needs_no_line_that_sends_it_to_the_annex(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """Data that no line sends to the annex is refused before anything
+    runs. A figure, metric, table or report is committed to git whatever
+    the lines say, so nothing is asked of them for it."""
+    root = analysis(_TYPED.replace("type: data", "type: table"))
+    _rules(
+        root,
+        ".gitattributes",
+        lambda text: "\n".join(line for line in text.splitlines() if "results/" not in line) + "\n",
+    )
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert sorted(report.made) == ["fit", "plot", "summary"], (report.failed, report.warnings)
+    assert dataset._git(["cat-file", "-p", "HEAD:results/summary.txt"], cwd=root) == "fit\n"
+
+
 # ---- the commit message ----------------------------------------------------
 
 
@@ -1265,7 +1349,7 @@ inputs:
 
 outputs:
   copy:
-    type: metric
+    type: data
     format: txt
     inputs: [catalog]
     recipe:
@@ -1697,7 +1781,7 @@ inputs:
   catalog: {path: data/catalog.txt}
 outputs:
   fit:
-    type: metric
+    type: data
     format: txt
     inputs: [catalog]
     recipe:

@@ -44,6 +44,11 @@ if TYPE_CHECKING:
 
     from lightcone.engine.compute.output import Forwarder
 
+#: The output types people read. Their results are committed to git itself,
+#: whatever their size, where GitHub and a plain clone show them with nothing
+#: to fetch; every other result is data, and goes to the annex.
+_READ = frozenset({"figure", "metric", "table", "report"})
+
 
 @dataclass
 class MaterializeReport:
@@ -697,12 +702,16 @@ def materialize(
             else:
                 stage.busy = False
                 # Extra files remain private to this run and are discarded with it.
+                # One git holds, a README say, is the commit's, which no recipe wrote.
                 owned = {task.path for task in prepared.tasks.values()}
+                tracked = dataset._git([*dataset.PLAIN, "ls-files", "-z"], cwd=stage.root)
+                kept = set(tracked.split("\0"))
                 extras = sorted({
-                    str(path.relative_to(stage.root))
+                    name
                     for folder in {task.path.parent for task in prepared.tasks.values()}
                     for path in folder.rglob("*")
                     if path.is_file() and not path.is_symlink() and path not in owned
+                    and (name := str(path.relative_to(stage.root))) not in kept
                 })
                 if extras:
                     report.warnings.append(
@@ -752,10 +761,11 @@ def _consume(
         report.notes.extend([f"{name}:", *outcome.notes])
 
     if outcome.status == "made":
+        read = task.output_type in _READ
         dataset.save(
             root, task.pathspecs, run_record(root, task, dsid, runtime),
-            annexed=[task.path], in_git=[task.record_path],
-            named={task.path: outcome.digest},
+            annexed=[] if read else [task.path], in_git=[task.record_path],
+            named={task.path: outcome.digest}, all_in_git=read,
         )
         report.made.append(name)
         return
@@ -1007,7 +1017,7 @@ def _require_storable(root: Path, graph: Graph) -> None:
 
     Asked of git for the very paths a run would commit, because the
     rules are files the researcher owns and convergence only appends to:
-    an ignored result is committed by nobody and reported made; one that
+    an ignored result is committed by nobody and reported made; data that
     no line sends to the annex lands in git itself, in every clone
     forever; one another filter takes (Git LFS) is stored where lc reads
     and fetches nothing; and a record that leaves git cannot be read on a
@@ -1017,7 +1027,9 @@ def _require_storable(root: Path, graph: Graph) -> None:
     What the attributes settle is refused here, before anything runs. An
     ``annex.largefiles`` expression can turn on the bytes themselves, so
     where one decides, what git staged is the answer, and every save
-    checks it (``dataset.save``).
+    checks it (``dataset.save``). A figure, metric, table or report is
+    committed to git whatever the lines say, so none has to send it to
+    the annex.
 
     Raises:
         ProjectError: Naming each such path.
@@ -1028,6 +1040,10 @@ def _require_storable(root: Path, graph: Graph) -> None:
             "to git itself — `lc init` sets it up."
         )
     files = [plan.declared_path(root, task.path) for task in graph.tasks.values()]
+    read = {
+        plan.declared_path(root, task.path)
+        for task in graph.tasks.values() if task.output_type in _READ
+    }
     records = [plan.declared_path(root, task.record_path) for task in graph.tasks.values()]
     # NUL-separated both ways, and on stdin: git otherwise quotes a path
     # holding an accent, a space would end one, and a command line holds
@@ -1063,7 +1079,9 @@ def _require_storable(root: Path, graph: Graph) -> None:
                 f"{path} would be stored by `filter={taken_by}`, not git-annex — a "
                 ".gitattributes line below lightcone's sets its filter"
             )
-        elif taken_by != "annex" or attributes.get((path, "annex.largefiles")) == "nothing":
+        elif path not in read and (
+            taken_by != "annex" or attributes.get((path, "annex.largefiles")) == "nothing"
+        ):
             refusals.append(
                 f"{path} would be committed to git itself — the last .gitattributes line "
                 "that matches it does not send it to the annex"

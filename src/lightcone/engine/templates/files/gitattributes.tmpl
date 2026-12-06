@@ -6,11 +6,18 @@
 # and declared inputs opt out. Last matching line wins.
 #
 # ASTRA's records are exempted back out because they must be readable on
-# a clone that has fetched no annex content. Their line comes last, so no
-# line above it reaches one.
+# a clone that has fetched no annex content. Their line comes after every
+# line that sends files to the annex, so none of them reaches one.
+#
+# A README is for reading, on GitHub and in a plain clone, so it stays in
+# git, in `data/` and `results/` too.
+#
+# `lc` itself commits a figure, metric, table or report to git, whatever
+# these lines say of it: it is for reading too.
 * annex.largefiles=nothing
 * filter=annex
 results/** annex.largefiles=anything
 data/** annex.largefiles=anything
 .datalad/environments/*/image annex.largefiles=anything
 .astra/** annex.largefiles=nothing
+**/README.md annex.largefiles=nothing

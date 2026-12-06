@@ -5,7 +5,8 @@ history, git-annex carries the bytes — reached through ordinary ``git``
 and ``git annex`` commands. ``.gitattributes`` routes content: the default
 is ``annex.largefiles=nothing``, and results and declared inputs opt out
 of it, so records and analysis code stay in git while results and data
-go to the annex.
+go to the annex. A result people read, a figure, metric, table or report,
+is the exception: lc commits it to git itself, whatever those lines say.
 
 Every command goes through :func:`~lightcone.engine.project._run`, the
 same seam convergence uses, so there is one place to monkeypatch and every
@@ -350,6 +351,7 @@ def save(
     annexed: Iterable[Path] = (),
     in_git: Iterable[Path] = (),
     named: Mapping[Path, tuple[str, int]] | None = None,
+    all_in_git: bool = False,
 ) -> bool:
     """Commit *paths*.
 
@@ -362,6 +364,16 @@ def save(
     ``annex.largefiles`` expression can turn on the very bytes, and a
     clone where git-annex was never set up takes no filter at all. Each is
     asked of git-annex's own lookup in the index.
+
+    With *all_in_git*, every path goes to git itself, whatever its size and
+    whatever ``.gitattributes`` says of it: git-annex takes
+    ``annex.largefiles`` from git's configuration before any attribute
+    (*measured*), so it is set for this add alone, and a file committed to
+    the annex before moves to git, with the same bytes or others
+    (*measured*). What git holds is a blob, which git converts on the way
+    in where it is told to: ``core.autocrlf`` is turned off for this add,
+    and a file *named* that a ``text`` or ``eol`` attribute still converts
+    is refused, since git would hold other bytes than its record names.
 
     ``annex.thin`` is set for this add alone, so a result is hard-linked to
     its annex object rather than copied — one copy on disk instead of two.
@@ -420,6 +432,8 @@ def save(
         annexed: Files among *paths* whose bytes have to go to the annex.
         in_git: Files among *paths* that have to stay in git.
         named: Expected result hashes and sizes, checked against what was staged.
+        all_in_git: Commit every one of *paths* to git itself; what *named*
+            names then has to be staged there.
 
     Returns:
         False if there was nothing to commit.
@@ -430,14 +444,19 @@ def save(
     """
     relative = [_rel(directory, p) for p in paths]
     annex = ["-c", "annex.thin=true", "-c", "annex.dotfiles=true"]
+    if all_in_git:
+        annex += ["-c", "annex.largefiles=nothing", "-c", "core.autocrlf=false"]
     _git([*annex, "add", "-A", "--", *relative], cwd=directory)
     # Scoped like the commit: foreign staged content must neither count
     # as "something to commit" here nor be committed below.
     if _git_ok(["diff", "--cached", "--quiet", "--", *relative], cwd=directory):
         return False
+    results = {_rel(directory, path): expected for path, expected in (named or {}).items()}
     to_annex = [_rel(directory, path) for path in annexed]
-    to_git = [_rel(directory, path) for path in in_git]
+    to_git = [*(_rel(directory, path) for path in in_git), *(results if all_in_git else ())]
     if asked := [*to_annex, *to_git]:
+        from lightcone.engine.content import digest_file
+
         looked = project._run(
             ["git", "annex", "lookupkey", "--batch"],
             cwd=directory,
@@ -453,21 +472,30 @@ def save(
                  for path in to_annex if not key.get(path)]
         wrong += [f"{path} was staged in the annex, where a clone with no content cannot read it"
                   for path in to_git if key.get(path)]
-        for path, expected in (named or {}).items():
-            stored = key.get(_rel(directory, path), "")
-            if not stored:
+        for path, expected in results.items():
+            stored = key.get(path, "")
+            if not stored and not all_in_git:
                 continue  # already named by the storage routing check
-            sha = re.match(r"SHA256E?-s([0-9]+)--([0-9a-f]{64})(?:\.|$)", stored)
-            if sha:
+            if not stored:
+                # git holds the blob its index names, which is the file's own
+                # bytes only where hashing the file as it is gives that blob.
+                staged = _ask(["rev-parse", f":0:{path}"], cwd=directory)
+                if staged is None or staged != _ask(
+                    ["hash-object", "--no-filters", "--", path], cwd=directory
+                ):
+                    wrong.append(
+                        f"{path} is not, in git's index, the file as it is: git converts what "
+                        "it holds where a `text` or `eol` attribute says to, so it would hold "
+                        "other bytes than its record names"
+                    )
+                    continue
+                actual = digest_file(directory / path)
+            elif sha := re.match(r"SHA256E?-s([0-9]+)--([0-9a-f]{64})(?:\.|$)", stored):
                 actual = (f"sha256:{sha[2]}", int(sha[1]))
             else:
-                from lightcone.engine.content import digest_file
-
                 actual = digest_file(locations(directory, [stored])[stored])
             if actual != expected:
-                wrong.append(
-                    f"{_rel(directory, path)} was staged with bytes its record does not name"
-                )
+                wrong.append(f"{path} was staged with bytes its record does not name")
         if wrong:
             _git(["reset", "-q", "--", *relative], cwd=directory)
             raise project.ProjectError(
