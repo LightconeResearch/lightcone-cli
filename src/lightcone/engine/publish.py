@@ -809,46 +809,85 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
              r"^datalad\.containers\.lc-env-[0-9a-f]{16}\.image$"],
             cwd=snapshot.root,
         ) or ""
-    inputs = plan.input_files(analysis)
-    results = {r.id: r for r in analysis.results}
-
     historical: dict[str, str] = {}
+    products: dict[str, api.Status] = {}
+    required: dict[str, set[str]] = {}
+    original: dict[str, dict[str, set[str]]] = {}
 
-    def name(file: plan.SourceFile) -> str:
-        if file.commit:
-            historical[file.qualified] = file.commit.id
-        return file.qualified
-
-    products: set[str] = set()
-    required: dict[str, list[str]] = {}
-    for result in analysis.results:
-        if result.commit:
-            continue
-        output = result.places[0].file_path
-        seen: set[str] = set()
-        reads: set[str] = set()
-        pending = [result.id]
-        while pending:
-            rid = pending.pop()
-            if rid in seen:
-                continue
-            seen.add(rid)
-            upstream = results[rid]
-            products.add(name(plan.SourceFile(upstream.places[0].file_path, upstream.commit)))
-            for source in upstream.inputs:
-                if source.input is not None:
+    def walk(
+        model: api.ResolvedAnalysis, status: api.StatusReport, roots: dict[str, set[str]],
+        revision: str = "",
+    ) -> None:
+        inputs = dict(plan.named_inputs(model).values())
+        results = {r.id: r for r in model.results}
+        for rid, outputs in roots.items():
+            pending = [rid]
+            seen: set[str] = set()
+            while pending:
+                item = results[pending.pop()]
+                if item.id in seen:
+                    continue
+                seen.add(item.id)
+                path = item.places[0].file_path
+                found = status.statuses[item.id]
+                if not revision or item.commit:
+                    product = plan.SourceFile(path, item.commit).qualified
+                    products[product] = found
+                    if item.commit:
+                        historical[product] = item.commit.id
+                    if found.record and found.record.generated_by.inputs:
+                        made = found.record.generated_by.commit
+                        original.setdefault(made, {}).setdefault(path, set()).update(outputs)
+                for source in item.inputs:
+                    if source.input is None:
+                        assert source.result is not None
+                        pending.append(source.result)
+                        continue
                     file = inputs[source.input]
-                    reads.add(name(file))
-                    held = checked.inputs.get(source.input)
+                    at = file.commit.id if file.commit else revision
+                    name = f"{at}:{file.path}" if at else file.path
+                    if at:
+                        historical[name] = at
+                    required.setdefault(name, set()).update(outputs)
+                    held = status.inputs.get(source.input)
                     if held and held.kept_by != "git-annex" and held.state == "absent":
-                        report.failed[name(file)] = (
-                            f"{output} needs content kept by {held.kept_by}; "
-                            "register an annex read route for this input"
+                        report.failed[name] = (
+                            f"{', '.join(sorted(outputs))} needs content kept by {held.kept_by}. "
+                            "Register an annex read route for this input."
                         )
-                elif source.result is not None:
-                    pending.append(source.result)
-        for path in sorted(reads):
-            required.setdefault(path, []).append(output)
+
+    outputs = {r.id: r.places[0].file_path for r in analysis.results if not r.commit}
+    walk(analysis, checked, {rid: {path} for rid, path in outputs.items()})
+    release_inputs = set(required)
+    # Even an unchanged input can have moved from an archive into Git. The
+    # recorded revision tells us where to look for what the saved result read.
+    visited: dict[tuple[str, str], set[str]] = {}
+    while original:
+        commit, requests = original.popitem()
+        paths = {}
+        for path, consumers in requests.items():
+            seen = visited.setdefault((commit, path), set())
+            if new := consumers - seen:
+                paths[path] = new
+                seen.update(new)
+        if not paths:
+            continue
+        if not dataset._git_ok(["merge-base", "--is-ancestor", commit, report.commit], cwd=root):
+            report.failed[commit] = "the release branch does not carry the producing revision"
+            continue
+        with staging.take(root, commit) as snapshot:
+            try:
+                earlier = plan.resolved(snapshot.root)
+                with plan.asking_astra(snapshot.root):
+                    earlier_status = api.status(snapshot.root, offline=True)
+            except ProjectError as error:
+                report.failed[commit] = f"cannot verify the producing analysis: {error}"
+                continue
+        by_path = {r.places[0].file_path: r.id for r in earlier.results if not r.commit}
+        for path in paths.keys() - by_path.keys():
+            report.failed[path] = "the producing revision has no such result. Run `lc materialize`."
+        walk(earlier, earlier_status, {by_path[p]: outputs for p, outputs in paths.items()
+                                       if p in by_path}, commit)
     for commit in sorted(set(historical.values())):
         if not dataset._git_ok(["merge-base", "--is-ancestor", commit, report.commit], cwd=root):
             report.failed[commit] = "the release branch does not carry this input revision"
@@ -858,7 +897,31 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                                "makes them")
     current = dataset.annexed(root, report.commit)
     keys = current | dataset.keys(root, list(historical))
-    kinds = {path: "result" for path in sorted(products) if path in keys}
+    # Show the current and producing revisions together when they name the same pin.
+    for name in (required.keys() - release_inputs) & keys.keys():
+        path = name.partition(":")[2]
+        if path in required and keys.get(path) == keys[name]:
+            required[path].update(required.pop(name))
+    kinds = {}
+    for path in sorted(products.keys() & keys.keys()):
+        record = products[path].record
+        if record is None:
+            report.failed[path] = "the annexed file has no valid ASTRA result record"
+            continue
+        key = keys[path]
+        try:
+            if key.startswith(("SHA256-", "SHA256E-")) and sources.byte_size(key) is not None:
+                sources.verify(key, (record.content_hash, record.size))
+            else:
+                obj = dataset.locations(root, [key]).get(key)
+                if obj is None:
+                    raise ProjectError(f"fetch {key} to verify its recorded SHA-256")
+                if sources.read_pin(obj, key)[1] != (record.content_hash, record.size):
+                    raise ProjectError("the bytes differ")
+        except ProjectError as error:
+            report.failed[path] = f"the annex key does not match the ASTRA result record: {error}"
+            continue
+        kinds[path] = "result"
     for entry in filter(None, images.split("\0")):
         setting, _, path = entry.partition("\n")
         tag = setting.split(".")[2]
@@ -872,8 +935,10 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
         for path, kind in zip(blobs, objects.splitlines(), strict=True):
             if kind != "blob":
                 report.failed[path] = f"{', '.join(required[path])} needs a file absent from Git"
-    report.inputs = {path: InputCheck(keys[path], outputs) for path, outputs in required.items()
-                     if path in keys}
+    report.inputs = {
+        path: InputCheck(keys[path], [p for p in outputs.values() if p in needed])
+        for path, needed in required.items() if path in keys
+    }
     return {path: keys[path] for path in kinds}, kinds
 
 
@@ -954,8 +1019,7 @@ def _require_lfs_takes(unsent: dict[str, str], files: dict[str, str]) -> None:
 
 def _size(key: str) -> int:
     """The size git-annex's key gives for its bytes, or 0 where it gives none."""
-    found = re.search(r"-s(\d+)-", key)
-    return int(found[1]) if found else 0
+    return sources.byte_size(key) or 0
 
 
 def require_annex() -> None:

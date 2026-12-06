@@ -694,21 +694,19 @@ def holders(directory: Path, paths: Sequence[str]) -> dict[str, tuple[str, ...]]
     return held
 
 
-def get(directory: Path, paths: Sequence[str]) -> dict[str, str]:
+def get(directory: Path, paths: Sequence[str], *, by_key: bool = False) -> dict[str, str]:
     """Fetch each file's bytes into this clone, from wherever git-annex finds them.
 
     ``git annex get`` says the same of a remote it cannot reach and of one
     that no longer holds what the log says it does, and leaves the log as
     it was (measured): every later fetch would try that remote again. So
-    each remote the log names for a file not fetched is asked whether it
-    holds it (``fsck --from --fast``), which corrects the log where it
-    does not; the file is then one :data:`NO_REMOTE` holds, and whatever
-    reads the log next says so. A remote that cannot be reached is left
-    as the log has it.
+    a key-addressed repository is asked for an explicit absence before
+    changing its holder claim. Archive and web failures remain retryable.
 
     Args:
         directory: The repository root.
-        paths: Annexed files, from the repository root.
+        paths: Annexed paths relative to the repository, or exact keys with `by_key`.
+        by_key: Fetch exact objects, including ones only named at older revisions.
 
     Returns:
         Why each file that was not fetched was not, by path.
@@ -717,7 +715,8 @@ def get(directory: Path, paths: Sequence[str]) -> dict[str, str]:
         return {}
     reach = reaching(directory)
     got = project._run(
-        ["git", *reach, "-c", "annex.verify=true", "annex", "get", "--json", "--batch"],
+        ["git", *reach, "-c", "annex.verify=true", "annex", "get", "--json",
+         "--batch-keys" if by_key else "--batch"],
         cwd=directory,
         stdin="".join(f"{path}\n" for path in paths),
     )
@@ -725,21 +724,30 @@ def get(directory: Path, paths: Sequence[str]) -> dict[str, str]:
     # One line per file asked, empty for one whose bytes were already here.
     for line in got.stdout.splitlines():
         if line.strip() and not (answer := json.loads(line)).get("success"):
-            failed[answer["file"]] = answer.get("note") or "; ".join(answer["error-messages"])
+            name = answer["key" if by_key else "file"]
+            failed[name] = (answer.get("note") or "; ".join(answer["error-messages"])
+                            or "git-annex could not fetch the content")
     if got.returncode != 0 and not failed:
         # git-annex refused before it reached any file.
-        return dict.fromkeys(paths, got.stderr.strip())
+        return dict.fromkeys(paths, got.stderr.strip() or f"git annex get exited {got.returncode}")
+    if not failed or by_key:
+        return failed
     named = holders(directory, list(failed))
-    for remote in sorted({name for names in named.values() for name in names}):
-        there = [path for path in failed if remote in named.get(path, ())]
-        # `fsck` takes its files as arguments only, and a command line
-        # holds only so many.
-        for start in range(0, len(there), _MANY):
-            project._run(
-                ["git", *reach, "annex", "fsck", "--fast", "--quiet", "--from", remote, "--",
-                 *there[start : start + _MANY]],
-                cwd=directory,
-            )  # fmt: skip
+    here = _configured(directory)
+    declared = _declared(directory, automatic=False)
+    archives = {cfg["uuid"] for cfg in declared.values() if cfg.get("importtree") == "yes"}
+    pinned = keys(directory, [f":{p}" for p in failed])
+    for path, remotes in named.items():
+        if not (key := pinned.get(f":{path}")):
+            continue
+        for remote in remotes:
+            uuid = here.get(remote, {}).get("annex-uuid") or declared.get(remote, {}).get("uuid")
+            # A failed rsync fsck can erase the shared holder even on permission denial.
+            if not uuid or uuid in archives or remote == "web":
+                continue
+            checked = _run([*reach, "annex", "checkpresentkey", key, remote], cwd=directory)
+            if checked.returncode == 1 and not checked.stderr.strip():
+                _git(["annex", "setpresentkey", key, uuid, "0"], cwd=directory)
     now = holders(directory, list(failed))
     return {path: NO_REMOTE if now.get(path) == () else why for path, why in failed.items()}
 

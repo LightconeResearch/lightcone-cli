@@ -7,6 +7,7 @@ filename nor a later checkout determines where an old pin lives on the mount.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -16,12 +17,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from http.client import HTTPMessage, HTTPResponse
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import IO, cast
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from lightcone.engine import content, dataset, project
+from lightcone.engine import _archive, content, dataset, project
 from lightcone.engine.project import ProjectError
 
 _SHA256 = re.compile(r"SHA256E?(?:-s(\d+))?--([a-f0-9]{64})(?:\..*)?")
@@ -49,7 +50,7 @@ class _HTTPSRedirect(HTTPRedirectHandler):
 
 def open_url(url: str, *, method: str) -> HTTPResponse:
     """Open one versioned HTTPS download or query its headers."""
-    request = Request(url, method=method)
+    request = Request(url, method=method, headers={"Want-Repr-Digest": "sha-256=10"})
     return cast(HTTPResponse, build_opener(_HTTPSRedirect()).open(request, timeout=30))
 
 
@@ -59,6 +60,12 @@ def sha256(key: str) -> tuple[str, int | None]:
     if not match:
         raise ProjectError(f"{key} does not give a SHA-256 digest")
     return "sha256:" + match[2], int(match[1]) if match[1] is not None else None
+
+
+def byte_size(key: str) -> int | None:
+    """Return the size encoded in an annex key of any backend, when given."""
+    match = re.search(r"-s(\d+)(?:-|$)", key.partition("--")[0])
+    return int(match[1]) if match else None
 
 
 def verify(key: str, digest: content.Digest) -> None:
@@ -104,6 +111,58 @@ def read_pin(path: Path, key: str) -> tuple[tuple[int, int, int], content.Digest
     return version, digest
 
 
+Version = tuple[int, int, int, int, int]
+
+
+def _version(value: object) -> Version:
+    if not isinstance(value, list) or len(value) != 5 or any(type(i) is not int for i in value):
+        raise ValueError("invalid SSH file version")
+    return tuple(value)
+
+
+def verification_dir(root: Path) -> Path:
+    """Keep local verification receipts outside the working tree and Git history."""
+    common = dataset._git(["rev-parse", "--git-common-dir"], cwd=root).strip()
+    return root / common / "lc-verified-inputs"
+
+
+def receipt(directory: Path, key: str, stamp: Version) -> Path:
+    """Name an immutable receipt for the exact key and filesystem object verified here."""
+    return directory / hashlib.sha256(json.dumps((key, stamp)).encode()).hexdigest()
+
+
+def remember(marker: Path) -> None:
+    """Remember a completed check if the clone can write its local cache."""
+    try:
+        marker.parent.mkdir(exist_ok=True)
+        marker.touch(exist_ok=True)
+    except OSError:
+        pass  # A read-only cache just costs another verification.
+
+
+def ssh_version(
+    root: Path, address: str, relative: str, known: tuple[Version, ...] | None = None,
+) -> tuple[Version, str | None]:
+    """Inspect an SSH file. Only a registration supplies known, checked versions."""
+    host, _, folder = address.partition(":")
+    args = ["python3", "-", str(Path(folder) / relative)]
+    if known is not None:
+        args.append(json.dumps(known))
+    queried = project._run(dataset.via_ssh(root, urlsplit(f"ssh://{host}"), args), cwd=root,
+                           stdin=Path(_archive.__file__).read_text(encoding="utf-8"))
+    if queried.returncode:
+        raise ProjectError(queried.stderr.strip() or "the SSH file could not be inspected")
+    fields = json.loads(queried.stdout)
+    if not isinstance(fields, list) or len(fields) != 2:
+        raise ValueError("invalid SSH file response")
+    stamp, digest = _version(fields[0]), fields[1]
+    if known is not None and stamp not in known and (
+        not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+    ):
+        raise ValueError("the SSH source did not return a SHA-256 for this version")
+    return stamp, digest
+
+
 @dataclass(frozen=True)
 class Route:
     """An address that travels with the repository, and the remote that reads it."""
@@ -113,7 +172,8 @@ class Route:
     # git-annex keeps a previously enabled remote at its old address until verified.
     effective: bool = True
     relative: str = ""
-    mtime_ns: int | None = None
+    versions: tuple[Version, ...] = ()
+    etags: tuple[tuple[str, str], ...] = ()
 
     def check(self, root: Path, key: str) -> str:
         """Check presence at the advertised address without downloading content."""
@@ -123,45 +183,43 @@ class Route:
             try:
                 with open_url(self.address, method="HEAD") as reply:
                     length = reply.headers.get("Content-Length")
-                    key_size = re.search(r"-s(\d+)-", key)
-                    if key_size and length is not None and int(length) != int(key_size[1]):
-                        return f"expected {key_size[1]} bytes, server reports {length}"
-            except (OSError, ValueError) as error:
-                return f"availability unknown: {error}"
-            return ""
-        if self.relative:
-            # checkpresentkey on an rsync import accepts even a replacement of a
-            # different size. Ask rsync to compare the imported version's metadata.
-            # The local file is sparse; a dry run exchanges only the file list.
-            if self.mtime_ns is None:
-                return "unknown imported version"
-            _, size = sha256(key)
-            assert size is not None
-            try:
-                with NamedTemporaryFile() as version:
-                    version.truncate(size)
-                    os.utime(version.name, ns=(self.mtime_ns, self.mtime_ns))
-                    compared = project._run(
-                        ["rsync", "--dry-run", "--itemize-changes", "--times", "--modify-window=-1",
-                         "--protect-args", "-e", dataset.ssh(root), "--",
-                         f"{self.address.rstrip('/')}/{self.relative}", version.name],
-                        cwd=root,
+                    size = byte_size(key)
+                    if size is not None and length is not None and int(length) != size:
+                        return f"expected {size} bytes, server reports {length}"
+                    # A HEAD response has no message content. RFC 9530's
+                    # Repr-Digest covers the file a GET would return.
+                    digest = re.search(
+                        r"(?:^|,)\s*sha-256=:([A-Za-z0-9+/=]+):\s*(?:,|$)",
+                        reply.headers.get("Repr-Digest", ""),
                     )
-            except OSError as error:
+                    if digest:
+                        actual = "sha256:" + base64.b64decode(digest[1], validate=True).hex()
+                        return "" if actual == sha256(key)[0] else "advertised SHA-256 differs"
+                    if self.etags and (reply.geturl(), reply.headers.get("ETag")) in self.etags:
+                        return ""
+                    return "reachable, but the server gives no verified version for this pin"
+            except (OSError, ValueError, ProjectError) as error:
                 return f"availability unknown: {error}"
-            if compared.returncode:
-                return f"availability unknown: {compared.stderr.strip()}"
-            return "the imported file version has changed" if compared.stdout.strip() else ""
         checked = dataset._run(
             [*dataset.reaching(root), "annex", "checkpresentkey", key, self.remote],
             cwd=root,
         )
-        if checked.returncode == 0:
-            return ""
-        reason = checked.stderr.strip()
-        if checked.returncode == 1 and not reason:
-            return "the source does not hold this version"
-        return f"availability unknown: {reason or 'the source could not be checked'}"
+        if checked.returncode:
+            reason = checked.stderr.strip()
+            if checked.returncode == 1 and not reason and not self.relative:
+                return "the source does not hold this version"
+            return f"availability unknown: {reason or 'the source could not be checked'}"
+        if self.relative:
+            if not self.versions:
+                return "reachable, but the file version is unverified. Repeat `lc register --ssh`."
+            try:
+                stamp, _ = ssh_version(root, self.address, self.relative)
+            except (OSError, ValueError, ProjectError) as error:
+                return f"availability unknown: {error}"
+            if stamp in self.versions:
+                return ""
+            return "the imported file version has changed"
+        return ""
 
 
 @dataclass(frozen=True)
@@ -173,7 +231,7 @@ class Pin:
     mounts: tuple[Path, ...]
     routes: tuple[Route, ...]
 
-    def local_file(self, annex_object: Path | None) -> Path | None:
+    def local_file(self, annex_object: Path | None, cache: Path | None = None) -> Path | None:
         """Choose the shared file to stage. Its reader verifies it before use."""
         if not self.mounts:
             return annex_object
@@ -184,8 +242,10 @@ class Pin:
         # With one copy there is no choice to make or reason to hash it twice.
         for path in candidates[:-1]:
             try:
-                read_pin(path, self.key)
-            except ProjectError:
+                stamp = _archive.version(path.stat())
+                if cache is None or not receipt(cache, self.key, stamp).is_file():
+                    read_pin(path, self.key)
+            except (OSError, ProjectError):
                 continue
             return path
         return candidates[-1] if candidates else None
@@ -196,6 +256,21 @@ class Pin:
         return bool(self.origins or any(r.remote == "web" for r in self.routes))
 
 
+def _import_names(root: Path, uuid: str) -> dict[str, list[str]]:
+    """Look up original filenames in the trees git-annex imported from this archive."""
+    names: dict[str, list[str]] = {}
+    log = dataset._ask(["show", "git-annex:export.log"], cwd=root) or ""
+    trees = {
+        fields[2] for line in log.splitlines() if len(fields := line.split()) >= 3
+        and fields[1].partition(":")[2] == uuid and re.fullmatch(r"[a-f0-9]{40,64}", fields[2])
+    }
+    for tree in trees:
+        if dataset._git_ok(["cat-file", "-e", f"{tree}^{{tree}}"], cwd=root):
+            for path, key in dataset.annexed(root, tree).items():
+                names.setdefault(key, []).append(path)
+    return names
+
+
 def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
     """Read source metadata, local directories and advertised routes without contacting them."""
     wanted = list(dict.fromkeys(keys))
@@ -203,6 +278,9 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
         return {}
     declared = dataset._declared(root, automatic=False)
     here = dataset._configured(root)
+    directories = {name: cfg["uuid"] for name, cfg in declared.items()
+                   if cfg.get("type") == "directory" and cfg.get("importtree") == "yes"}
+    native: dict[str, dict[str, list[str]]] = {}
     ssh_dirs = {
         alias["uuid"]: alias["rsyncurl"].partition(":")[2]
         for alias in declared.values()
@@ -225,29 +303,39 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
         origins: list[str] = []
         mounts: list[Path] = []
         routes: list[Route] = []
-        imports: dict[str, list[tuple[str, int]]] = {}
-        for value in item["fields"].get("lc-source", []):
-            try:
-                remote, relative, mtime = json.loads(value)
-                if (
-                    not isinstance(relative, str)
-                    or Path(relative).is_absolute()
-                    or ".." in Path(relative).parts
-                ):
+        imports: dict[str, set[str]] = {}
+        ssh_versions: dict[tuple[str, str], list[Version]] = {}
+        etags: dict[str, list[tuple[str, str]]] = {}
+        try:
+            for value in item["fields"].get("lc-ssh-version", []):
+                address, relative, replica = json.loads(value)
+                ssh_versions.setdefault((address, relative), []).append(_version(replica))
+            for value in item["fields"].get("lc-url-version", []):
+                url, final, tag = json.loads(value)
+                etags.setdefault(url, []).append((final, tag))
+            for value in item["fields"].get("lc-source", []):
+                remote, relative = json.loads(value)
+                if Path(relative).is_absolute() or ".." in Path(relative).parts:
                     raise ValueError("invalid source path")
-                settings = declared.get(remote, {})
                 origins.append(f"{remote}:{relative}")
-                if settings.get("type") == "directory" and settings.get("importtree") == "yes":
-                    uuid = settings["uuid"]
-                    imports.setdefault(uuid, []).append((relative, int(mtime)))
-                    directory = here.get(remote, {}).get("annex-directory")
-                    # A fresh clone on the cluster may already share the SSH host's directory.
-                    if not directory and (shared := ssh_dirs.get(uuid)) and os.path.isdir(shared):
-                        directory = shared
-                    if directory and Path(directory).is_absolute():
-                        mounts.append(Path(directory) / relative)
-            except (TypeError, ValueError) as error:
-                raise ProjectError(f"unreadable source metadata for {key}: {error}") from error
+                if remote in directories:
+                    imports.setdefault(remote, set()).add(relative)
+        except (TypeError, ValueError) as error:
+            raise ProjectError(f"unreadable source metadata for {key}: {error}") from error
+        for remote, uuid in directories.items():
+            if uuid in ids and remote not in imports:
+                # A native --no-content import records its paths in the annex export tree.
+                # Even if this clone lacks the tree, leave the transfer to an explicit fetch.
+                if uuid not in native:
+                    native[uuid] = _import_names(root, uuid)
+                names = native[uuid].get(key, [])
+                origins.extend([f"{remote}:{p}" for p in names] or [remote])
+                imports[remote] = set(names)
+            directory = here.get(remote, {}).get("annex-directory")
+            if not directory and (shared := ssh_dirs.get(uuid)) and os.path.isdir(shared):
+                directory = shared
+            if directory and Path(directory).is_absolute():
+                mounts.extend(Path(directory) / p for p in sorted(imports.get(remote, ())))
         for remote, settings in declared.items():
             uuid = settings["uuid"]
             if uuid not in ids or settings.get("autoenable") != "true":
@@ -260,13 +348,15 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
                 active = local.get("annex-rsyncurl") or local.get("url")
                 if settings.get("type") == "rsync" and settings.get("importtree") == "yes":
                     routes.extend(
-                        Route(remote, address, active == address, rel, mtime)
-                        for rel, mtime in imports.get(uuid, ())
+                        Route(remote, address, active == address, rel,
+                              tuple(ssh_versions.get((address, rel), ())))
+                        for name in imports if directories[name] == uuid
+                        for rel in sorted(imports[name])
                     )
                 else:
                     routes.append(Route(remote, address, active == address))
         routes.extend(
-            Route("web", url)
+            Route("web", url, etags=tuple(etags.get(url, ())))
             for copy in found
             for url in copy.get("urls", [])
             if url.startswith("https://")
@@ -297,13 +387,10 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
     analysis = plan.resolved(root)
     ids: dict[str, list[str]] = {}
     historical: set[str] = set()
-    for each in analysis.analyses:
-        for item in each.inputs:
-            path = plan.SourceFile(item.path, each.commit).qualified
-            name = ".".join(filter(None, (each.key, item.ref.rpartition(".")[2])))
-            ids.setdefault(path, []).append(name)
-            if each.commit:
-                historical.add(path)
+    for name, (_, file) in plan.named_inputs(analysis).items():
+        ids.setdefault(file.qualified, []).append(name)
+        if file.commit:
+            historical.add(file.qualified)
     for result in analysis.results:
         path = plan.SourceFile(result.places[0].file_path, result.commit).qualified
         ids.setdefault(path, []).append(result.id)
@@ -372,7 +459,7 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
                         state = "unknown"
                         continue
                     size = info.st_size
-                    _, expected = sha256(key)
+                    expected = byte_size(key)
                     if expected is None or size == expected:
                         state, verification = "mounted file readable", "verification pending"
                         break

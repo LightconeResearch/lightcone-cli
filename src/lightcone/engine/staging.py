@@ -305,10 +305,8 @@ def _objects(
         warnings += [f"{path}: could not be fetched — {why}" for path, why in failed.items()]
     elif absent:
         # A historical path may name a different key in the working tree.
-        got = dataset._run([*dataset.reaching(root), "annex", "get", "--json", "--batch-keys"],
-                           cwd=root, stdin="".join(f"{key}\n" for key in absent))
-        if got.returncode:
-            warnings.append(f"could not fetch historical content: {got.stderr.strip()}")
+        for key, why in dataset.get(root, absent, by_key=True).items():
+            warnings.append(f"could not fetch historical content {key}: {why}")
     locations.update(dataset.locations(root, absent))
     return locations, warnings
 

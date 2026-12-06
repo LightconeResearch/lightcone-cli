@@ -201,11 +201,11 @@ class Graph:
     #: The file of each analysis read from the working tree, from the
     #: project root: what the commit a record names has to hold.
     specs: tuple[str, ...] = (SPEC_FILENAME,)
-    #: Each input an analysis read from the working tree declares, by the
+    #: Each declared input, including at a pinned revision, by the
     #: name a target gives it, its id, after its analysis's key where
     #: that is not the project's own (``catalog``, ``stage.catalog``) →
     #: ASTRA's ref for it, and its file from the project root.
-    inputs: dict[str, tuple[str, str]] = field(default_factory=dict)
+    inputs: dict[str, tuple[str, SourceFile]] = field(default_factory=dict)
     #: What ASTRA notes about the analysis that a run would silently live
     #: with.
     notes: tuple[str, ...] = ()
@@ -277,10 +277,13 @@ def resolved(root: Path) -> ResolvedAnalysis:
     return analysis
 
 
-def input_files(analysis: ResolvedAnalysis) -> dict[str, SourceFile]:
-    """Look up each resolved input by its ref, at its owning revision."""
-    return {item.ref: SourceFile(item.path, each.commit)
-            for each in analysis.analyses for item in each.inputs}
+def named_inputs(analysis: ResolvedAnalysis) -> dict[str, tuple[str, SourceFile]]:
+    """Map the IDs accepted by fetch and shown by status to ASTRA's refs and files."""
+    return {
+        ".".join(filter(None, (each.key, item.ref.rpartition(".")[2]))):
+            (item.ref, SourceFile(item.path, each.commit))
+        for each in analysis.analyses for item in each.inputs
+    }
 
 
 def build(root: Path) -> Graph:
@@ -312,7 +315,8 @@ def build(root: Path) -> Graph:
     outputs = {
         output.ref: (each.folder, output) for each in analysis.analyses for output in each.outputs
     }
-    inputs = input_files(analysis)
+    declared = named_inputs(analysis)
+    inputs = dict(declared.values())
     result_files = {
         result.id: SourceFile(result.places[0].file_path, result.commit)
         for result in analysis.results
@@ -352,12 +356,7 @@ def build(root: Path) -> Graph:
             for each in analysis.analyses
             if each.commit is None
         ),
-        inputs={
-            # A ref is its analysis's key, its collection and its id.
-            ".".join(filter(None, (each.key, item.ref.rpartition(".")[2]))): (item.ref, item.path)
-            for each in analysis.analyses if each.commit is None
-            for item in each.inputs
-        },
+        inputs=declared,
         notes=tuple(note.message for note in analysis.notes if note.code in _NOTED),
     )
 

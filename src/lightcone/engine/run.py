@@ -48,6 +48,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from lightcone.engine import (
+    _archive,
     container,
     content,
     dataset,
@@ -99,13 +100,14 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
             notes.append(
                 f"GPU access is not supported by {runtime.runtime}; this probe runs without GPUs"
             )
-        held, places, pins = _held(project, notes)
+        cache = sources.verification_dir(project)
+        held, places, pins = _held(project, notes, cache)
 
         def submit(runtime: container.Runtime, paths: list[Path], over: Over) -> sandbox.Outcome:
             with forwarding(client) as output:
                 future = client.submit(
                     call, _probe, output.topic, "probe", runtime, paths, over, tuple(command),
-                    use_gpus, pins,
+                    use_gpus, pins, cache,
                     key=f"lc-{uuid4().hex}-probe", pure=False, resources=resources,
                 )
                 try:
@@ -155,29 +157,39 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
 
 def _probe(
     runtime: container.Runtime, paths: list[Path], over: Over, command: tuple[str, ...],
-    use_gpus: bool, pins: dict[str, str],
+    use_gpus: bool, pins: dict[str, str], cache: Path,
     *, output: Callable[[str, bytes], None],
 ) -> sandbox.Outcome:
     """Execute the prepared probe; the driver alone converges its environment."""
     paths = list(paths)
+    notes = []
     for name, key in pins.items():
         path = runtime.root / name
         try:
-            sources.read_pin(path, key)
+            stamp = _archive.version(path.stat())
+            marker = sources.receipt(cache, key, stamp)
+            if not marker.is_file():
+                sources.read_pin(path, key)
+                if _archive.version(path.stat()) != stamp:
+                    raise ProjectError("the file changed during verification")
+                sources.remember(marker)
             paths.append(path.resolve(strict=True))
         except (OSError, ProjectError) as error:
-            raise ProjectError(f"{name}: {error}") from error
+            # The probe may never open this file. Omit only its private view link.
+            path.unlink(missing_ok=True)
+            why = str(error) if isinstance(error, ProjectError) else f"{error}. Run `lc fetch`."
+            notes.append(f"{name} ({key}) is unavailable in this probe: {why}")
     built = container.policy_for(runtime, paths, use_gpus=use_gpus)
     with sandbox.scope(built) as policy:
         outcome = sandbox.run(
             container.backend(runtime, workdir=runtime.root, over=over), policy, command,
             cwd=runtime.root, prefix=uv_prefix(runtime.root), env=runtime.env, output=output,
         )
-    return outcome
+    return replace(outcome, notes=(*notes, *outcome.notes))
 
 
 def _held(
-    project: Path, notes: list[str],
+    project: Path, notes: list[str], cache: Path | None = None,
 ) -> tuple[dict[str, Path | None], list[Path], dict[str, str]]:
     """Locate stand-ins without transfer. Registered pins are verified on the worker."""
     places = [project.resolve()]
@@ -198,7 +210,7 @@ def _held(
     pins = sources.pins(project, files.values())
     registered = {name: key for name, key in files.items() if pins[key].registered}
     objects = sources.local_objects(places, absent.values(), notes)
-    held = {name: pins[key].local_file(objects.get(key)) for name, key in absent.items()}
+    held = {name: pins[key].local_file(objects.get(key), cache) for name, key in absent.items()}
     return held, places, registered
 
 

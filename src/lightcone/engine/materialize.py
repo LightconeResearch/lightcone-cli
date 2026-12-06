@@ -476,39 +476,55 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     asked = set(graph.resolve(results)) if targets else set(graph.tasks)
     wanted: dict[str, list[str]] = {}
     local: dict[str, list[str]] = {}
+    historical: set[str] = set()
     present_results = []
     for name in report.inputs:
         ref, declared = graph.inputs[name]
+        path = declared.qualified
+        if declared.commit:
+            historical.add(path)
         kept = graph.checked.inputs.get(ref)
         if kept is None or kept.state == "present":
-            local.setdefault(declared, []).append(name)
+            local.setdefault(path, []).append(name)
         elif kept.kept_by != "git-annex":
             report.failed[name] = f"its bytes are kept by {kept.kept_by}, not git-annex"
         else:
-            wanted.setdefault(declared, []).append(name)
+            wanted.setdefault(path, []).append(name)
     for found in _classify(root, graph, environment, refresh=()):
         key, held = found.task.id, found.found.bytes
         if key not in asked:
             continue
         if found.verdict.state in ("stale", "missing"):
             report.left[key] = found.verdict.state
+            if targets and found.verdict.state == "stale" and found.found.record and held and (
+                held.state == "absent" and held.kept_by == "git-annex"
+            ):
+                path = plan.declared_path(root, found.task.path)
+                command = shlex.join(["git", "annex", "get", "--", path])
+                report.warnings.append(
+                    f"{key}: {found.verdict.why}. To retrieve the committed file, run `{command}`."
+                )
         elif held is None or held.state == "present":
             present_results.append(key)
         elif held.kept_by != "git-annex":
             report.failed[key] = f"its bytes are kept by {held.kept_by}, not git-annex"
         else:
             wanted.setdefault(plan.declared_path(root, found.task.path), []).append(key)
-    paths = [f":{path}" for path in (*local, *wanted)]
-    annex = dataset.is_annexed(root) if paths else False
+    refs = {p: p if p in historical else f":{p}" for p in (*local, *wanted)}
+    annex = dataset.is_annexed(root) if refs else False
     if wanted and not annex:
         raise ProjectError(
             "git-annex is not set up in this clone, so nothing can be fetched into it — "
             "`lc init` sets it up."
         )
-    keys = dataset.keys(root, paths) if annex else {}
+    indexed = dataset.keys(root, list(refs.values())) if annex else {}
+    keys = {p: indexed[ref] for p, ref in refs.items() if ref in indexed}
     pins = sources.pins(root, keys.values())
     for path, names in local.items():
-        pin = pins.get(keys.get(f":{path}", ""))
+        pin = pins.get(keys.get(path, ""))
+        if pin and path in historical:
+            wanted[path] = names
+            continue
         if pin and pin.registered:
             try:
                 sources.read_pin(root / path, pin.key)
@@ -519,11 +535,11 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     report.present.extend(present_results)
     if not wanted:
         return report
-    needed = [keys[f":{p}"] for p in wanted if f":{p}" in keys]
+    needed = [keys[p] for p in wanted if p in keys]
     nearby = sources.local_objects([root, *dataset.beside(root)], needed, report.warnings)
     suspect: set[str] = set()
     for path, names in list(wanted.items()):
-        if (pin := pins.get(keys.get(f":{path}", ""))) is None:
+        if (pin := pins.get(keys.get(path, ""))) is None:
             continue
         candidates = ([nearby[pin.key]] if pin.key in nearby else []) + list(pin.mounts)
         for candidate in candidates:
@@ -539,14 +555,20 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
             report.in_place.extend(names)
             del wanted[path]
             break
-    failed = dataset.get(root, list(wanted))
+    failed = dataset.get(root, [p for p in wanted if p not in historical])
+    older = {p: keys[p] for p in wanted if p in historical and p in keys}
+    by_key = dataset.get(root, list(dict.fromkeys(older.values())), by_key=True)
+    failed.update((p, by_key[k]) for p, k in older.items() if k in by_key)
     for path, names in wanted.items():
-        key = keys.get(f":{path}", "")
+        key = keys.get(path, "")
         why = failed.get(path, "")
         if not why and key in suspect:
             # get may have found the corrupt object already in this clone.
             try:
-                sources.read_pin(root / path, key)
+                location = dataset.locations(root, [key]).get(key)
+                if location is None:
+                    raise ProjectError(f"the fetched object {key} is missing")
+                sources.read_pin(location, key)
             except (OSError, ProjectError) as error:
                 why = str(error)
         for name in names:
