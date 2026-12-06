@@ -29,13 +29,13 @@ inputs:
   catalog: {path: data/catalog.txt}
 outputs:
   fit:
-    type: metric
+    type: data
     format: txt
     inputs: [catalog]
     recipe:
       command: cat {inputs.catalog} > {output} && echo fit >> {output}
   summary:
-    type: report
+    type: data
     format: txt
     inputs: [fit]
     recipe:

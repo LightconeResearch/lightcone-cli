@@ -88,6 +88,145 @@ def test_save_puts_result_bytes_in_the_annex_and_the_record_in_git(repo: Path) -
     assert not dataset.status(repo)
 
 
+def _read(repo: Path, name: str, text: bytes) -> tuple[Path, Path]:
+    """A result people read, at a place lightcone's lines send to the annex, and its record."""
+    result = repo / "results" / name
+    result.unlink(missing_ok=True)
+    result.write_bytes(text)
+    record = repo / ".astra" / "records" / f"{name}.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(f'{{"size": {len(text)}}}\n')
+    return result, record
+
+
+def _saved_in_git(repo: Path, result: Path, record: Path) -> bool:
+    return dataset.save(
+        repo, [result, record], "read", in_git=[record],
+        named={result: content.digest_file(result)}, all_in_git=True,
+    )
+
+
+def _blob(repo: Path, name: str) -> bytes:
+    """What git holds at HEAD for *name*: a result's bytes, or the pointer to them."""
+    return subprocess.run(
+        ["git", "cat-file", "blob", f"HEAD:{name}"], cwd=repo, capture_output=True, check=True
+    ).stdout
+
+
+def test_a_save_all_in_git_commits_a_result_to_git_whatever_the_lines_say(repo: Path) -> None:
+    """`results/**` sends everything there to the annex. A figure, metric,
+    table or report is for reading, so lc commits it to git itself,
+    whatever its size, and leaves it writable: read-only guards an annex
+    object that is the result's own file, and this one is a copy of its blob."""
+    text = b"x" * 300_000
+    result, record = _read(repo, "plot.svg", text)
+
+    assert _saved_in_git(repo, result, record)
+
+    assert _blob(repo, "results/plot.svg") == text
+    assert not _annexed(repo, record)
+    assert not dataset.status(repo)
+    result.write_bytes(b"edited in place")
+    assert _blob(repo, "results/plot.svg") == text
+
+
+@pytest.mark.parametrize("again", [b"the first bytes", b"other bytes"])
+def test_a_result_committed_to_the_annex_before_moves_to_git(repo: Path, again: bytes) -> None:
+    """Every project made before has its figures in the annex. Made again,
+    with the same bytes or others, one goes to git (*measured*)."""
+    result, record = _read(repo, "plot.svg", b"the first bytes")
+    dataset.save(repo, [result, record], "as before", annexed=[result], in_git=[record])
+    assert _annexed(repo, result)
+
+    result, record = _read(repo, "plot.svg", again)
+    record.write_text('{"made": "again"}\n')
+    assert _saved_in_git(repo, result, record)
+
+    assert _blob(repo, "results/plot.svg") == again
+    assert not dataset.status(repo)
+
+
+@pytest.mark.parametrize("again", [b"the first bytes", b"other bytes"])
+def test_a_result_committed_to_git_before_moves_to_the_annex(repo: Path, again: bytes) -> None:
+    """An output retyped as data. git-annex keeps in git a file the index
+    already holds as its own blob with the same bytes (*measured*), so a
+    save takes what is bound for the annex out of the index first."""
+    result, record = _read(repo, "plot.svg", b"the first bytes")
+    assert _saved_in_git(repo, result, record)
+    assert not _annexed(repo, result)
+
+    result, record = _read(repo, "plot.svg", again)
+    record.write_text('{"made": "again"}\n')
+    assert dataset.save(
+        repo, [result, record], "as data", annexed=[result], in_git=[record],
+        named={result: content.digest_file(result)},
+    )
+
+    assert _annexed(repo, result)
+    assert not dataset.status(repo)
+
+
+def test_a_result_git_holds_keeps_its_line_endings(repo: Path) -> None:
+    """A record names the bytes the recipe wrote. `core.autocrlf` would
+    have git store a CRLF table with LF, which no clone could match with
+    its record, so the add turns it off."""
+    dataset._git(["config", "core.autocrlf", "input"], cwd=repo)
+    result, record = _read(repo, "table.csv", b"a,b\r\n1,2\r\n")
+
+    assert _saved_in_git(repo, result, record)
+
+    assert _blob(repo, "results/table.csv") == b"a,b\r\n1,2\r\n"
+    assert not dataset.status(repo)
+
+
+def test_a_line_that_converts_a_results_line_endings_is_refused_by_name(repo: Path) -> None:
+    """A researcher's `text` line converts them whatever git's
+    configuration says: the file's bytes are the record's, but not the
+    ones git would hold. Refused, nothing is committed or left staged."""
+    attributes = repo / ".gitattributes"
+    attributes.write_text(attributes.read_text() + "*.csv text\n")
+    dataset.save(repo, [attributes], "convert tables")
+    result, record = _read(repo, "table.csv", b"a,b\r\n1,2\r\n")
+    head = dataset.head(repo)
+
+    with pytest.raises(project.ProjectError, match="not, in git's index, the file as it is"):
+        _saved_in_git(repo, result, record)
+
+    assert dataset.head(repo) == head
+    assert not dataset._git(["diff", "--cached", "--name-only"], cwd=repo).strip()
+
+
+def test_save_checks_content_git_holds_against_the_workers_digest(repo: Path) -> None:
+    """As it does what the annex holds: a replacement between execution
+    and add cannot acquire a false record."""
+    result, record = _read(repo, "plot.svg", b"the bytes actually staged")
+    head = dataset.head(repo)
+
+    with pytest.raises(project.ProjectError, match="bytes its record does not name"):
+        dataset.save(repo, [result, record], "must not commit", in_git=[record],
+                     named={result: ("sha256:" + "0" * 64, 1)}, all_in_git=True)
+
+    assert dataset.head(repo) == head
+    assert not dataset._git(["diff", "--cached", "--name-only"], cwd=repo).strip()
+
+
+def test_a_readme_stays_in_git_in_data_and_results(repo: Path) -> None:
+    """It is for reading, on GitHub and in a plain clone: lightcone's last
+    line keeps it in git, though the lines above send everything else in
+    `data/` and `results/` to the annex."""
+    readmes = [repo / "data" / "README.md", repo / "results" / "README.md"]
+    for readme in readmes:
+        readme.write_text("# where things are\n")
+    catalog = repo / "data" / "catalog.csv"
+    catalog.write_text("a,b\n")
+
+    dataset.save(repo, [*readmes, catalog], "documents")
+
+    for name in ("data/README.md", "results/README.md"):
+        assert _blob(repo, name) == b"# where things are\n"
+    assert _annexed(repo, catalog)
+
+
 def test_a_plain_git_add_annexes_content_by_itself(repo: Path) -> None:
     """`filter=annex` is what makes git's own add route content, which is
     what lets lc — and everyone else — never run a git-annex command."""
@@ -1184,6 +1323,30 @@ def test_a_token_in_the_environment_is_offered_to_github_alone_and_never_written
     )  # fmt: skip
     assert "s3cret" not in elsewhere.stdout
     assert "s3cret" not in (repo / ".git" / "config").read_text()
+
+
+def test_git_asks_no_program_for_a_credential_it_lacks(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git asks a program before its terminal, `GIT_ASKPASS` then
+    `SSH_ASKPASS`, which a desktop session sets to a dialog, and turning
+    its terminal prompt off stops neither (*measured*). A dialog waits on
+    someone, so git is told of no program, and refuses."""
+    asked = tmp_path / "asked"
+    program = tmp_path / "askpass"
+    program.write_text(f'#!/bin/sh\necho "$1" >> "{asked}"\n')
+    program.chmod(0o755)
+    monkeypatch.setenv("GIT_ASKPASS", str(program))
+    monkeypatch.setenv("SSH_ASKPASS", str(program))
+
+    refused = subprocess.run(
+        ["git", "-c", "credential.helper=", "credential", "fill"],
+        cwd=repo, input="protocol=https\nhost=example.org\n\n", env=project.child_env(),
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+
+    assert refused.returncode != 0 and "username=" not in refused.stdout
+    assert not asked.exists()
 
 
 def test_ghs_own_credentials_are_offered_where_it_is_installed(

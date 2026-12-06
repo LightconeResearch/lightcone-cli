@@ -44,7 +44,7 @@ analyses:
   stage: {path: stage}
 outputs:
   both:
-    type: report
+    type: data
     format: txt
     inputs: [stage.out, stage.out#v1]
     recipe:

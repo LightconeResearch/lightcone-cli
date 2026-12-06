@@ -118,12 +118,14 @@ def test_a_pattern_inside_a_comment_does_not_count_as_present() -> None:
 def test_gitattributes_routes_content_to_the_annex_and_everything_else_to_git() -> None:
     """The whole storage policy. The default line is the load-bearing one:
     `git annex add` annexes whatever it is handed, so without it the
-    documented save turns analysis code into read-only symlinks."""
+    documented save turns analysis code into read-only symlinks. A README
+    is the one thing in `data/` and `results/` that stays in git."""
     entries = templates.entries("gitattributes.tmpl")
     assert entries[0] == "* annex.largefiles=nothing"
     assert "results/** annex.largefiles=anything" in entries
     assert "data/** annex.largefiles=anything" in entries
-    assert entries[-1] == ".astra/** annex.largefiles=nothing"
+    assert ".astra/** annex.largefiles=nothing" in entries
+    assert entries[-1] == "**/README.md annex.largefiles=nothing"
 
 
 def test_gitattributes_exceptions_come_after_the_default() -> None:
