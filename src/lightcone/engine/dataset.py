@@ -19,6 +19,7 @@ asks anyone to run a git-annex command by hand.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1575,3 +1576,53 @@ def locations(directory: Path, keys: Sequence[str]) -> dict[str, Path]:
         for key, name in zip(keys, asked.stdout.splitlines(), strict=True)
         if name and (path := directory / name).is_file()
     }
+
+
+#: Where lc keeps its checkouts of other repositories, in the project's
+#: ignored ``.lightcone/``: nothing of them enters the project's repository.
+#: A cache: deleted, the next ``lc fetch`` or ``lc materialize`` remakes
+#: what it needs.
+CLONES = ".lightcone/clones"
+
+
+def clone_at(directory: Path, url: str, commit: str) -> Path:
+    """Where lc keeps its checkout of the repository at *url*, at *commit*."""
+    return directory / CLONES / hashlib.sha256(url.encode()).hexdigest()[:12] / commit
+
+
+def check_out(directory: Path, wanted: Mapping[tuple[str, str], Iterable[str]]) -> list[str]:
+    """Check out exactly the files read of each other repository, at each commit.
+
+    One commit deep and without blobs, with a sparse checkout of those
+    files, so that git downloads only them.
+
+    Args:
+        directory: The project root.
+        wanted: Each repository's URL and commit → the files read there.
+
+    Returns:
+        Each file it fetched, as ``<commit>:<path>``.
+    """
+    from lightcone.engine import content
+
+    def here(path: Path) -> bool:
+        return path.is_file() and not content.standin(path)
+
+    fetched = []
+    for (url, commit), paths in sorted(wanted.items()):
+        clone = clone_at(directory, url, commit)
+        held = {path for path in paths if here(clone / path)}
+        if not (clone / ".git").is_dir():
+            clone.mkdir(parents=True, exist_ok=True)
+            _git(["init", "-q"], cwd=clone)
+            _git(["remote", "add", "origin", url], cwd=clone)
+        if not _git_ok(["cat-file", "-e", f"{commit}^{{commit}}"], cwd=clone):
+            _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1",
+                  "--filter=blob:none", "origin", commit], cwd=clone)
+        patterns = "".join("/" + re.sub(r"([*?\[\\])", r"\\\1", path) + "\n"
+                           for path in sorted(paths))
+        _git(["sparse-checkout", "set", "--no-cone", "--stdin"], cwd=clone, stdin=patterns)
+        _git([*reaching(clone), "checkout", "-q", "--detach", commit], cwd=clone)
+        fetched += [f"{commit}:{path}" for path in sorted(paths)
+                    if path not in held and here(clone / path)]
+    return fetched

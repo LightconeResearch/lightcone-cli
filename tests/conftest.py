@@ -516,6 +516,41 @@ def since(root: Path, *, made: bool = True) -> str:
     return at
 
 
+#: An analysis that copies `fit` of `upstream`, declared from another
+#: repository at a commit: its URL and the commit, given as `%s`.
+READS_UPSTREAM = """
+spec_version: "0.1.0"
+analyses:
+  upstream: {url: "%s", commit: "%s"}
+outputs:
+  copy:
+    type: data
+    format: txt
+    inputs: [upstream.fit]
+    recipe:
+      command: cat {inputs} > {output}
+"""
+
+
+def upstream(
+    analysis: Callable[..., Path], spec: str, into: Path, files: dict[str, str] | None = None,
+) -> str:
+    """Make *spec*'s results in a repository of its own, moved into *into*, which
+    serves fetches without blobs, as GitHub does.
+
+    Returns:
+        :data:`READS_UPSTREAM`, declaring it by its URL at the commit its
+        results were made at.
+    """
+    from lightcone.engine import materialize
+
+    made = analysis(spec, files)
+    assert materialize.materialize(made, [], cluster_id=CLUSTER_ID).ok
+    dataset._git(["config", "uploadpack.allowFilter", "true"], cwd=made)
+    at = dataset.head(made)
+    return READS_UPSTREAM % (made.rename(into / "upstream").as_uri(), at)
+
+
 def with_idna(root: Path) -> Path:
     """Have the project at *root* depend on idna, locked, synced and committed.
 

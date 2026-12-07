@@ -10,9 +10,10 @@ directly from its archive on the shared filesystem. Other missing objects
 are fetched once per requested key. The checkout links to the selected
 files, granted individually by the execution boundary.
 
-What a recipe reads at another commit of the project's history is placed
-under :data:`plan.COMMITS` in the checkout, and only that: no recipe runs
-on a commit's files, so nothing else of the commit is checked out.
+What a recipe reads at another commit, of the project's history or of
+another repository's, is placed under :data:`plan.COMMITS` in the
+checkout, and only that: no recipe runs on a commit's files, so nothing
+else of the commit is checked out.
 
 Each task keeps its claim, its outcome and its finished result in a folder
 of its own (:func:`folder`). Fresh results stay there until the driver
@@ -175,12 +176,13 @@ def prepare(
     files = list(files)
     read: set[str] = set()
     trees: dict[str, set[str]] = {}
+    repositories = {file.commit.id: file.commit.repository for file in files if file.commit}
     for file in files:
         (read if file.commit is None else trees.setdefault(file.commit.id, set())).add(file.path)
     warnings, here = fill(stage, sorted(read))
     at = {}
     for commit, paths in trees.items():
-        more, at[commit] = give(stage, commit, sorted(paths))
+        more, at[commit] = give(stage, commit, sorted(paths), repository=repositories[commit])
         warnings += more
     in_place = {
         file: source for file in files
@@ -245,19 +247,21 @@ def fill(stage: Stage, paths: Sequence[str]) -> tuple[list[str], dict[str, sourc
 
 
 def give(
-    stage: Stage, commit: str, paths: Sequence[str],
+    stage: Stage, commit: str, paths: Sequence[str], *, repository: str | None = None,
 ) -> tuple[list[str], dict[str, sources.LocalFile]]:
     """Place the files a run reads at another commit where ASTRA names them.
 
     Under :data:`plan.COMMITS` in the checkout, and only those files: a file
     git-annex keeps is a symlink to its object, fetched by key into the
     project's annex, and one git keeps is written from the commit, the
-    project's index untouched.
+    project's index untouched. One of another repository is linked from
+    lc's checkout of it (:func:`dataset.check_out`).
 
     Args:
         stage: The run's checkout.
-        commit: A commit of the project's history.
+        commit: A commit of the project's history, or of *repository*'s.
         paths: The files read there, from the top of its tree.
+        repository: The URL of the other repository the commit is in.
 
     Returns:
         Fetch failures, for the driver to report while independent tasks
@@ -268,6 +272,16 @@ def give(
             commit and found each declared file there before a run starts.
     """
     tree = stage.root / plan.COMMITS / commit
+    if repository:
+        clone = dataset.clone_at(stage.project, repository, commit)
+        missing = []
+        for path in paths:
+            if (clone / path).is_file() and not content.standin(clone / path):
+                (tree / path).parent.mkdir(parents=True, exist_ok=True)
+                (tree / path).symlink_to(clone / path)
+            else:
+                missing.append(f"{path} at {commit[:12]} of {repository} was not fetched")
+        return missing, {}
     named = (
         dataset.keys(stage.project, [f"{commit}:{path}" for path in paths])
         if dataset.is_annexed(stage.project) else {}

@@ -360,15 +360,28 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
     analysis = plan.resolved(root)
     ids: dict[str, list[str]] = {}
     historical: set[str] = set()
-    for name, (_, file) in plan.named_inputs(analysis).items():
-        ids.setdefault(file.qualified, []).append(name)
-        if file.commit:
+    named = plan.named_inputs(analysis)
+    for name, (_, file) in named.items():
+        if not (file.commit and file.commit.repository):
+            ids.setdefault(file.qualified, []).append(name)
+        if file.commit and not file.commit.repository:
             historical.add(file.qualified)
+    made = {r.id: plan.SourceFile(r.places[0].file_path, r.commit) for r in analysis.results}
     for result in analysis.results:
-        path = plan.SourceFile(result.places[0].file_path, result.commit).qualified
-        ids.setdefault(path, []).append(result.id)
+        if result.commit and result.commit.repository:
+            continue
+        ids.setdefault(made[result.id].qualified, []).append(result.id)
         if result.commit:
-            historical.add(path)
+            historical.add(made[result.id].qualified)
+    # Of another repository, only what this analysis reads, from lc's checkout of it.
+    inputs = {ref: (name, file) for name, (ref, file) in named.items()}
+    theirs: dict[str, tuple[plan.SourceFile, list[str]]] = {}
+    for result in analysis.results:
+        for source in result.inputs if not result.commit else ():
+            name, file = (source.result, made[source.result]) if source.result else inputs[
+                str(source.input)]
+            if file.commit and file.commit.repository:
+                theirs.setdefault(file.qualified, (file, []))[1].append(name)
     if paths:
         historical.intersection_update(paths)
     annex: dict[str, str] = {}
@@ -380,11 +393,9 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             annex = dataset.annexed(root)
         annex.update(dataset.keys(root, sorted(historical)))
     pins_by_key = pins(root, annex.values())
-    names = list(
-        dict.fromkeys(
-            paths or (*ids, *(name for name, key in annex.items() if pins_by_key[key].registered))
-        )
-    )
+    names = [name for name in dict.fromkeys(
+        paths or (*ids, *(name for name, key in annex.items() if pins_by_key[key].registered))
+    ) if name not in theirs]
     indexed = {}
     listed = dataset._git(["--literal-pathspecs", "ls-files", "-s", "-z", "--", *paths], cwd=root)
     for entry in filter(None, listed.split("\0")):
@@ -455,4 +466,36 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
                 "verification": verification,
             }
         )
+    for name, (file, readers) in sorted(theirs.items()):
+        if paths and name not in paths:
+            continue
+        facts.append(_theirs(root, name, file, sorted(set(readers))))
     return facts
+
+
+def _theirs(root: Path, name: str, file: plan.SourceFile, ids: list[str]) -> dict[str, object]:
+    """Describe a file of another repository as lc's checkout of it holds it, offline."""
+    assert file.commit and file.commit.repository
+    clone = dataset.clone_at(root, file.commit.repository, file.commit.id)
+    there = clone / file.path
+    key = blob = ""
+    if (clone / ".git").is_dir():  # nothing fetched yet otherwise
+        key = (dataset.keys(clone, [name]).get(name, "") if dataset.is_annexed(clone)
+               else content.annex_key(there) or "")
+        blob = (dataset._ask(["rev-parse", "--verify", "-q", name], cwd=clone) or "").strip()
+    if there.is_file() and not content.standin(there):
+        state, verification = "available locally", "annex object" if key else "git blob"
+    else:
+        state, verification = "unavailable here", "unverified"
+    return {
+        "path": name,
+        "ids": ids,
+        "key": key or None,
+        "git_blob": blob if blob and not key else None,
+        "sources": [file.commit.repository],
+        "mounts": [],
+        "routes": [],
+        "route_verification": None,
+        "availability": state,
+        "verification": verification,
+    }

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import CLUSTER_ID, DISTINCT_RESULTS, clone_of, remote_origin
+from click.testing import CliRunner
+from conftest import CLUSTER_ID, DISTINCT_RESULTS, FIRST, clone_of, remote_origin, upstream
 
+from lightcone.cli.commands import main
 from lightcone.engine import content, dataset, materialize
 from lightcone.engine.fetch import fetch
 from lightcone.engine.project import ProjectError
@@ -42,6 +46,28 @@ def test_fetch_brings_the_bytes_of_current_results_and_not_of_stale_ones(
     ]
     assert not dataset.status(clone)
     assert fetch(clone, ["first"]).present == ["first#baseline"]
+
+
+def test_fetch_says_what_it_fetched_of_another_repository_into_lcs_checkout(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path, runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Counted with this project's own, by the id it is read as; nothing to
+    fetch once it is there."""
+    root = analysis(upstream(analysis, FIRST.replace("type: data", "type: report"), tmp_path))
+    monkeypatch.chdir(root)
+
+    first = runner.invoke(main, ["fetch"])
+    again = runner.invoke(main, ["fetch"])
+
+    assert first.exit_code == 0, first.output
+    assert "fetched upstream.fit" in first.output
+    assert "Fetched 1 result(s)" in first.output
+    assert again.exit_code == 0, again.output
+    assert "Nothing to fetch" in again.output and "fetched" not in again.output
+    shutil.rmtree(root / dataset.CLONES)
+    assert json.loads(runner.invoke(main, ["fetch", "--json"]).output)["fetched"] == [
+        "upstream.fit"]
 
 
 def test_fetch_brings_into_the_clone_bytes_a_repository_beside_it_holds(

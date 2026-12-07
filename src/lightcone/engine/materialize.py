@@ -348,6 +348,7 @@ def materialize(
         running,
         {found.task.id for found in classified if found.certain()},
     )
+    dataset.check_out(root, plan.elsewhere(files))
     dsid = dataset.dataset_id(root)
     with cluster_for_run(cluster_id) as scheduler:
         requirements = scheduler.validate(running)

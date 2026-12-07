@@ -1,24 +1,27 @@
 """The specification's ways of composing analyses, run end to end.
 
 An analysis declares sub-analyses by path, or reads another commit of the
-project's own history. Each runs on a real project: we check where its
-results and records land, what each recipe read, and whether ASTRA finds
-it all unchanged afterwards.
+project's own history or of another repository. Each runs on a real
+project: we check where its results and records land, what each recipe
+read, and whether ASTRA finds it all unchanged afterwards.
 """
 
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import CLUSTER_ID, FIRST, clone_of, since
+from conftest import CLUSTER_ID, FIRST, READS_UPSTREAM, clone_of, since, upstream
 
-from lightcone.engine import dataset, plan, staging, templates, worker
+from lightcone.engine import dataset, plan, sources, staging, templates, worker
 from lightcone.engine import materialize as engine
+from lightcone.engine.fetch import fetch
 from lightcone.engine.project import ProjectError, child_env
 
 #: An analysis another declares: an output per universe, which says where
@@ -345,31 +348,95 @@ def test_a_bytes_free_clone_gives_the_tree_of_a_past_commit_from_what_it_fetches
     assert not dataset.status(clone)
 
 
-_READS_UPSTREAM = """
-spec_version: "0.1.0"
-analyses:
-  upstream: {url: "%s", commit: "%s"}
-outputs:
-  copy:
-    type: data
-    format: txt
-    inputs: [upstream.fit]
-    recipe:
-      command: cat {inputs} > {output}
-"""
-
-
-def test_an_analysis_declared_from_another_repository_is_refused(
+def test_a_result_git_keeps_at_another_repositorys_commit_is_read(
     analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
-    """lc reads other commits from the project's own history only."""
-    upstream = analysis(FIRST)
-    made_at = dataset.head(upstream)
-    upstream = upstream.rename(tmp_path / "upstream")
-    root = analysis(_READS_UPSTREAM % (upstream.as_uri(), made_at))
+    """A run reads it from lc's checkout of that repository, which holds
+    that file alone; the project's repository gains nothing of it."""
+    spec = upstream(analysis, FIRST.replace("type: data", "type: report"), tmp_path)
+    url, at = re.findall(r'(?:url|commit): "([^"]+)"', spec)
+    root = analysis(spec)
+    with pytest.raises(ProjectError, match="this clone has not fetched. `lc fetch` fetches it"):
+        plan.build(root)
 
-    with pytest.raises(ProjectError, match="`upstream` is declared from another repository"):
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["copy"], (report.failed, report.warnings)
+    assert (root / "results" / "copy.txt").read_text() == "first\n"
+    assert set(plan.build(root).tasks) == {"copy"}
+    assert engine.check(root, []).up_to_date
+    assert not dataset.status(root)
+    clone = dataset.clone_at(root, url, at)
+    assert [p for p in clone.rglob("*") if p.is_file() and ".git" not in p.parts] == [
+        clone / "results" / "fit.txt"]
+    assert not dataset._git_ok(["cat-file", "-e", f"{at}^{{commit}}"], cwd=root)
+
+
+def test_status_names_what_is_read_of_another_repository_as_lcs_checkout_holds_it(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """Only the files read, with their repository. The checkout is a cache:
+    deleted, the next fetch remakes it."""
+    reported = FIRST.replace("type: data", "type: report")
+    spec = upstream(analysis, reported + reported.split("outputs:\n")[1].replace(
+        "fit:", "other:").replace("first", "other"), tmp_path)
+    url, at = re.findall(r'(?:url|commit): "([^"]+)"', spec)
+    root = analysis(spec)
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+
+    def theirs() -> list[dict[str, object]]:
+        return [fact for fact in sources.file_status(root, ()) if fact["sources"] == [url]]
+
+    (fact,) = theirs()
+    assert (fact["path"], fact["ids"]) == (f"{at}:results/fit.txt", ["upstream.fit"])
+    assert (fact["availability"], fact["verification"]) == ("available locally", "git blob")
+    shutil.rmtree(root / dataset.CLONES)
+    assert [fact["availability"] for fact in theirs()] == ["unavailable here"]
+    assert fetch(root, []).ok
+    assert [fact["availability"] for fact in theirs()] == ["available locally"]
+
+
+def test_an_input_of_another_repository_is_read_as_its_results_are(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """From lc's checkout of that repository, by its address."""
+    spec = upstream(analysis, 'spec_version: "0.1.0"\ninputs:\n  catalog: {path: catalog.txt}\n',
+                    tmp_path, {"catalog.txt": "stars\n"})
+    root = analysis(spec.replace("[upstream.fit]", "[upstream.catalog]"))
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["copy"], (report.failed, report.warnings)
+    assert (root / "results" / "copy.txt").read_text() == "stars\n"
+    assert engine.check(root, []).up_to_date
+    assert not dataset.status(root)
+
+
+def test_another_repository_a_run_cannot_reach_is_said_so_in_astras_words(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """Online, ASTRA says it could not fetch the commit."""
+    root = analysis(READS_UPSTREAM % ((tmp_path / "nowhere").as_uri(), "0" * 40))
+
+    with pytest.raises(ProjectError) as refused:
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert "REMOTE_UNREACHABLE" in str(refused.value)
+    assert "lc fetch" not in str(refused.value)
+
+
+def test_a_result_git_annex_keeps_at_another_repositorys_commit_is_said_unfetched(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """The run names the file and the repository, and makes nothing from it."""
+    root = analysis(upstream(analysis, FIRST, tmp_path))
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == []
+    assert any(note.startswith("results/fit.txt at ") and "/upstream was not fetched" in note
+               for note in report.warnings), report.warnings
+    assert not (root / "results" / "copy.txt").exists()
 
 
 def test_the_recorded_command_gives_a_past_commits_tree_on_a_fresh_clone(
