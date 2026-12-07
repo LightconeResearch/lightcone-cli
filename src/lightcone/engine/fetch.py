@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from lightcone.engine import dataset, github, plan, project, sources, worker
+from lightcone.engine import container, dataset, github, plan, project, sources, worker
 from lightcone.engine.project import ProjectError
 
 if TYPE_CHECKING:
@@ -38,6 +38,9 @@ class FetchReport:
     failed: dict[str, str] = field(default_factory=dict)
     #: Which of the ids above are inputs': the ones a target named.
     inputs: list[str] = field(default_factory=list)
+    #: The image's tag, where the fetch was of every result of a
+    #: containerized project: the archive every run enters is fetched too.
+    image: str = ""
     #: The lock scan's prose, and what ASTRA notes for the author.
     warnings: list[str] = field(default_factory=list)
 
@@ -65,7 +68,10 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     git-annex brings anything else this clone lacks into it. A file of
     another repository is fetched into lc's clone of that repository, with
     its commit, where that clone lacks it (:func:`dataset.hold`): one git
-    keeps comes with its commit.
+    keeps comes with its commit. With no target, a containerized project's
+    image archive comes too: every run enters it, and a cluster's compute
+    nodes may reach no remote, so the clone has to hold it before a run
+    starts there.
 
     Args:
         root: The project root.
@@ -149,6 +155,12 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
             file = plan.SourceFile(found.task.place.file_path, None)
             wanted.setdefault(file, []).append(name)
 
+    if not targets:
+        state, report.image, archive = container.image_state(root)
+        if state == "present":
+            present_results.append(report.image)
+        elif state == "unfetched":
+            wanted.setdefault(plan.SourceFile(archive, None), []).append(report.image)
     _retrieve(root, local, wanted, report)
     for commit, (here, absent) in theirs.items():
         assert commit.repository is not None
@@ -236,7 +248,7 @@ def _retrieve(
         for name in names:
             if not why:
                 report.fetched.append(name)
-            elif why == dataset.NO_REMOTE and name not in report.inputs:
+            elif why == dataset.NO_REMOTE and name not in (*report.inputs, report.image):
                 report.failed[name] = (
                     f"{why}, and it is missing now — `lc materialize` makes it again"
                 )
