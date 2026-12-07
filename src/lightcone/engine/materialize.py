@@ -9,16 +9,18 @@ each result with its record, in graph order: every task has reported, or
 the wait was cut short, and what did report is collected before the run
 ends. Failures never touch the researcher's tree. Interruption keeps the
 checkout because a remote subprocess may still be writing; collection
-conflicts keep it because it holds uncollected work.
+conflicts keep it because it holds uncollected work. Once its tasks have
+stopped, :func:`collect` commits what a retained run finished.
 """
 
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shlex
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -36,7 +38,7 @@ from lightcone.engine import (
 )
 from lightcone.engine.execution_resources import TaskResources, worker_capacities
 from lightcone.engine.plan import Graph, ResultId, Task
-from lightcone.engine.project import ProjectError
+from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
 if TYPE_CHECKING:
     from lightcone.engine.compute.output import Forwarder
@@ -399,6 +401,13 @@ def materialize(
                 hashed=hashed,
                 external=external,
             )
+            # How each result it may make is committed, decided now and kept
+            # in the checkout, so that whoever collects it commits it so.
+            messages = {
+                task.id: run_record(root, task, dsid, runtime, external=external)
+                for task in running
+            }
+            (stage.root / staging.MESSAGES).write_text(json.dumps(messages))
             pending: dict[ResultId, Any] = {}
             handles = []
             # Results left alone are values, not Dask tasks: they need no
@@ -467,9 +476,9 @@ def materialize(
                         staging.collecting(stage, [original.path, original.record_path]),
                         staging.collect(prepared.tasks[key], original),
                     ):
-                        _consume(root, original, outcome, dsid, runtime, report, external)
+                        _consume(root, original, outcome, messages, report)
                 else:
-                    _consume(root, original, outcome, dsid, runtime, report, external)
+                    _consume(root, original, outcome, messages, report)
             if report.made:
                 dataset.restage(root)
             if isinstance(stopped, ProjectError):
@@ -482,7 +491,8 @@ def materialize(
                 # still writes. Its claim, unlike that reply, proves no completion.
                 report.warnings.append(
                     f"a task attempt may still be running, so the run's files are kept at "
-                    f"{stage.root}; remove them once its tasks have stopped"
+                    f"{stage.root}; once its tasks have stopped, `lc collect "
+                    f"{stage.root.name}` commits what they finished and removes them"
                 )
             else:
                 stage.busy = False
@@ -510,6 +520,91 @@ def materialize(
     return report
 
 
+def collect(root: Path, runs: Sequence[str]) -> MaterializeReport:
+    """Commit what retained runs finished, once nothing of theirs still runs.
+
+    A run whose driver stopped before every task reported, or before it
+    collected what reported — killed, cut off from its allocation, or
+    refused part way through collecting — keeps its checkout, and in it
+    each finished task's outcome and result. Collecting one commits each
+    result a task made there as its driver would have: one at a time, in
+    graph order, with the commit message the run decided for it, checked
+    against the hash its task reported. A result a collection that stopped
+    already committed is passed over. What did not finish is left to the
+    next run, and the checkout is removed. Only the researcher knows a
+    run's tasks have stopped, so naming a run here is saying so.
+
+    Args:
+        root: The project root.
+        runs: Retained runs, by the name of their checkout under
+            ``.lightcone/runs/``.
+
+    Returns:
+        Each result collected as made; one whose payload left the run but
+        is not committed at its place as failed.
+
+    Raises:
+        ProjectError: If a run is not retained here, the analysis changed
+            since it started, or collection is refused; the checkout is
+            then kept.
+    """
+    project.require_git()
+    project.require_git_annex()
+    dataset.require_committer(root)
+    report = MaterializeReport()
+    for run in runs:
+        with staging.retained(root, run) as stage:
+            # Until it is collected, its checkout holds results nowhere else has.
+            stage.busy = True
+            messages = json.loads((stage.root / staging.MESSAGES).read_text())
+            # The tasks are read where ASTRA can read them, the project: a
+            # run's checkout holds what its recipes read as links into the
+            # annex. So the analysis has to be the run's.
+            changed = dataset._git(["diff", "--name-only", "-z", stage.commit, "HEAD"], cwd=root)
+            if moved := sorted(
+                path for path in {*changed.split("\0"), *(path for _, path in dataset.status(root))}
+                if posixpath.basename(path) == SPEC_FILENAME
+            ):
+                raise ProjectError(
+                    f"the analysis changed since run `{run}` started ({', '.join(moved)}), so "
+                    "what it made is not placed by the analysis here"
+                )
+            for key, original in plan.tasks(root, plan.resolved(root)).items():
+                task = original.at(stage.root)
+                receipt = staging.folder(task) / "outcome.json"
+                if key not in messages or not receipt.is_file():
+                    continue
+                outcome = worker.TaskOutcome.read(receipt)
+                if outcome.status != "made":
+                    continue
+                if not (staging.folder(task) / "result").is_file():
+                    # Taken by a collection that then stopped: committed at
+                    # its place, or left there by a commit cut short.
+                    if not _committed(root, original, outcome):
+                        report.failed.append(key)
+                        report.warnings.append(
+                            f"{key}: its payload left the run but is not committed at its place"
+                        )
+                    continue
+                with (
+                    staging.collecting(stage, [original.path, original.record_path]),
+                    staging.collect(task, original),
+                ):
+                    _consume(root, original, outcome, messages, report)
+            if report.made:
+                dataset.restage(root)
+            stage.busy = False
+    return report
+
+
+def _committed(root: Path, task: Task, outcome: worker.TaskOutcome) -> bool:
+    """Whether a result's place holds, committed, the record of what *outcome* made."""
+    names = [plan.declared_path(root, path) for path in (task.path, task.record_path)]
+    if dataset.status(root, names, untracked_files=True) or not task.record_path.is_file():
+        return False
+    return bool(json.loads(task.record_path.read_text())["content_hash"] == outcome.content_hash)
+
+
 def _left_alone(found: plan.Classified, report: MaterializeReport) -> worker.TaskOutcome:
     """Report a result no run has to make, as the value its dependents read."""
     record = found.status.record
@@ -533,12 +628,11 @@ def _consume(
     root: Path,
     task: Task,
     outcome: worker.TaskOutcome,
-    dsid: str,
-    runtime: container.Runtime,
+    messages: Mapping[ResultId, str],
     report: MaterializeReport,
-    external: Collection[plan.SourceFile],
 ) -> None:
-    """Report one finished task and commit a collected success."""
+    """Report one finished task and commit a collected success with the
+    message its run decided for it."""
     name = task.id
     if outcome.notes:
         # Named on a line of their own rather than prefixed onto each: a
@@ -549,7 +643,7 @@ def _consume(
     if outcome.status == "made":
         read = task.output_type in _READ
         dataset.save(
-            root, task.pathspecs, run_record(root, task, dsid, runtime, external=external),
+            root, task.pathspecs, messages[task.id],
             annexed=[] if read else [task.path], in_git=[task.record_path],
             named={task.path: outcome.digest}, all_in_git=read,
         )

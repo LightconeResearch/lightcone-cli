@@ -92,6 +92,21 @@ class TaskOutcome:
         """The hash and size of the result's bytes, as one value."""
         return self.content_hash, self.size
 
+    @classmethod
+    def read(cls, receipt: Path) -> TaskOutcome:
+        """Read the outcome a task kept in its run's checkout.
+
+        Args:
+            receipt: Its ``outcome.json``.
+
+        Returns:
+            The outcome as the task returned it.
+        """
+        saved = json.loads(receipt.read_text())
+        saved["stamp"] = tuple(saved["stamp"]) if saved["stamp"] is not None else None
+        saved["notes"] = tuple(saved["notes"])
+        return cls(**saved)
+
     @property
     def usable(self) -> bool:
         """Whether a dependent may proceed on this result.
@@ -235,10 +250,7 @@ def materialize(
                     return TaskOutcome(task.id, "failed", reason=(
                         "an earlier attempt is still running or was interrupted in this run"
                     ))
-                saved = json.loads(done.read_text())
-                saved["stamp"] = tuple(saved["stamp"]) if saved["stamp"] is not None else None
-                saved["notes"] = tuple(saved["notes"])
-                return TaskOutcome(**saved)
+                return TaskOutcome.read(done)
             receipt = claim / "outcome.json"
         outcome = _materialize(root, task, found, remotes, context, refresh, upstream, output)
     except Exception as e:  # the contract is that this function returns
