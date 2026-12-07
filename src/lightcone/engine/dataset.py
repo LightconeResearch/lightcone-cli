@@ -1581,7 +1581,8 @@ def locations(directory: Path, keys: Sequence[str]) -> dict[str, Path]:
 #: Where lc keeps its checkouts of other repositories, in the project's
 #: ignored ``.lightcone/``: nothing of them enters the project's repository.
 #: A cache: deleted, the next ``lc fetch`` or ``lc materialize`` remakes
-#: what it needs.
+#: what it needs. git-annex leaves its objects read-only: ``chmod -R u+w``
+#: first.
 CLONES = ".lightcone/clones"
 
 
@@ -1590,32 +1591,70 @@ def clone_at(directory: Path, url: str, commit: str) -> Path:
     return directory / CLONES / hashlib.sha256(url.encode()).hexdigest()[:12] / commit
 
 
-def check_out(directory: Path, wanted: Mapping[tuple[str, str], Iterable[str]]) -> list[str]:
+def check_out(
+    directory: Path, wanted: Mapping[tuple[str, str], Iterable[str]],
+) -> tuple[list[str], dict[str, str]]:
     """Check out exactly the files read of each other repository, at each commit.
 
     One commit deep and without blobs, with a sparse checkout of those
-    files, so that git downloads only them.
+    files, so that git downloads only them. What git-annex keeps among
+    them is fetched from that repository's store, which the checkout, a
+    clone of it, enables as any clone does.
 
     Args:
         directory: The project root.
         wanted: Each repository's URL and commit → the files read there.
 
     Returns:
-        Each file it fetched, as ``<commit>:<path>``.
+        Each file it fetched, as ``<commit>:<path>``; and each git-annex
+        keeps that it could not → why, naming it and its repository.
     """
     from lightcone.engine import content
 
     def here(path: Path) -> bool:
         return path.is_file() and not content.standin(path)
 
-    fetched = []
+    fetched: list[str] = []
+    failed: dict[str, str] = {}
     for (url, commit), paths in sorted(wanted.items()):
         clone = clone_at(directory, url, commit)
         held = {path for path in paths if here(clone / path)}
         _checked_out(clone, url, commit, sorted(paths))
+        if is_annexed(clone) or any(content.annex_key(clone / path) for path in paths):
+            failed.update(_get_annexed(clone, url, commit, sorted(paths)))
         fetched += [f"{commit}:{path}" for path in sorted(paths)
                     if path not in held and here(clone / path)]
-    return fetched
+    return fetched, failed
+
+
+def _get_annexed(clone: Path, url: str, commit: str, paths: list[str]) -> dict[str, str]:
+    """Get from its store the keys of *paths* that *clone*, a checkout of the
+    repository at *url*, lacks; why each it could not get was not."""
+    if is_annexed(clone):
+        annexed = keys(clone, [f"{commit}:{path}" for path in paths])
+        if not set(annexed.values()) - locations(clone, sorted(set(annexed.values()))).keys():
+            return {}
+    # A key read is not here: where its copies are, read anew.
+    _annexed(clone)
+    annexed = keys(clone, [f"{commit}:{path}" for path in paths])
+    present = locations(clone, sorted(set(annexed.values())))
+    lost = get(clone, sorted(set(annexed.values()) - present.keys()), by_key=True)
+    return {name: f"{name.partition(':')[2]} at {commit[:12]} of {url} could not be fetched: "
+                  f"{lost[key]}" for name, key in annexed.items() if key in lost}
+
+
+def _annexed(clone: Path) -> None:
+    """Fetch the other repository's ``git-annex`` branch into *clone*, one
+    commit deep, and set git-annex up there the first time, as any clone of
+    it. A repository with none has no branch."""
+    _ask([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin",
+          "+refs/heads/git-annex:refs/remotes/origin/git-annex"], cwd=clone)
+    if not is_annexed(clone):
+        if target(clone) is not None:
+            _git(["config", "remote.origin.annex-ignore", "true"], cwd=clone)
+        # A fetched file is its object, hard-linked: nothing writes there.
+        _git(["config", "annex.thin", "true"], cwd=clone)
+        init_annex(clone)
 
 
 def _checked_out(
@@ -1641,14 +1680,40 @@ def reach(
 ) -> dict[str, tuple[str, dict[str, tuple[str, ...]], dict[str, str]]]:
     """Ask, as publication asks of a route, whether each file read at
     *commit* of the repository at *url* can be read there: the commit
-    fetched from that URL into lc's checkout of it.
+    fetched from that URL into lc's checkout of it, and a key git-annex
+    keeps there held by a store that repository records, as it answers.
 
     Returns:
         Each path → its key, none for a file git keeps; each remote that
         gives it → its address; and why each other could not.
     """
+    from lightcone.engine import content
+
+    clone = clone_at(directory, url, commit)
     try:
-        _checked_out(clone_at(directory, url, commit), url, commit, paths, ask=True)
+        _checked_out(clone, url, commit, paths, ask=True)
     except project.ProjectError as error:
         return {path: ("", {}, {url: str(error)}) for path in paths}
-    return {path: ("", {"origin": (url,)}, {}) for path in paths}
+    if is_annexed(clone) or any(content.annex_key(clone / path) for path in paths):
+        _annexed(clone)
+    named = keys(clone, [f"{commit}:{path}" for path in paths]) if is_annexed(clone) else {}
+    holding = holders(clone, [path for path in paths if f"{commit}:{path}" in named])
+    addresses = _configured(clone)
+    found: dict[str, tuple[str, dict[str, tuple[str, ...]], dict[str, str]]] = {}
+    for path in paths:
+        if not (key := named.get(f"{commit}:{path}", "")):
+            found[path] = ("", {"origin": (url,)}, {})
+            continue
+        reachable: dict[str, tuple[str, ...]] = {}
+        errors: dict[str, str] = {}
+        for remote in holding.get(path, ()):
+            address = addresses.get(remote, {}).get("url", remote)
+            held, why = present(clone, key, remote)
+            if held:
+                reachable[remote] = (address,)
+            else:
+                errors[address] = why
+        if not (reachable or errors):
+            errors[url] = "no store that repository records holds it"
+        found[path] = (key, reachable, errors)
+    return found

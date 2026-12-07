@@ -425,18 +425,44 @@ def test_another_repository_a_run_cannot_reach_is_said_so_in_astras_words(
     assert "lc fetch" not in str(refused.value)
 
 
-def test_a_result_git_annex_keeps_at_another_repositorys_commit_is_said_unfetched(
+def test_a_result_git_annex_keeps_at_another_repositorys_commit_is_fetched_in_lcs_checkout(
     analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
-    """The run names the file and the repository, and makes nothing from it."""
-    root = analysis(upstream(analysis, FIRST, tmp_path))
+    """From that repository's annex, a clone's origin, into lc's checkout of it."""
+    spec = upstream(analysis, FIRST, tmp_path)
+    url, at = re.findall(r'(?:url|commit): "([^"]+)"', spec)
+    root = analysis(spec)
 
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
-    assert report.made == []
-    assert any(note.startswith("results/fit.txt at ") and "/upstream was not fetched" in note
-               for note in report.warnings), report.warnings
+    assert report.made == ["copy"], (report.failed, report.warnings)
+    assert (root / "results" / "copy.txt").read_text() == "first\n"
+    clone = dataset.clone_at(root, url, at)
+    assert dataset.locations(clone, list(dataset.keys(clone, [f"{at}:results/fit.txt"]).values()))
+
+
+def test_a_result_no_repository_holds_at_another_repositorys_commit_is_named(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """A run and `lc fetch` name the file, the commit and the repository,
+    with git-annex's reason; the run makes nothing from it, and status says
+    no copy is known."""
+    spec = upstream(analysis, FIRST, tmp_path)
+    url, at = re.findall(r'(?:url|commit): "([^"]+)"', spec)
+    root = analysis(spec)
+    dataset._git(["annex", "drop", "-q", "--force", "results/fit.txt"], cwd=tmp_path / "upstream")
+    said = f"results/fit.txt at {at[:12]} of {url} could not be fetched: "
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert (report.made, report.blocked, report.ok) == ([], ["copy"], False)
+    assert any(note.startswith(said) for note in report.warnings), report.warnings
+    assert f"results/fit.txt at {at[:12]} of {url} was not fetched" in report.warnings
     assert not (root / "results" / "copy.txt").exists()
+    fetched = fetch(root, [])
+    assert not fetched.ok and fetched.failed[f"{at}:results/fit.txt"].startswith(said)
+    (fact,) = [f for f in sources.file_status(root, ()) if f["sources"] == [url]]
+    assert fact["availability"] == "unavailable here"
 
 
 def test_the_recorded_command_gives_a_past_commits_tree_on_a_fresh_clone(

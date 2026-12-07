@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from conftest import CLUSTER_ID, FIRST, GitHub, clone_of, since, upstream
 
-from lightcone.engine import dataset, materialize, project, publish
+from lightcone.engine import dataset, materialize, project, publish, sources
 from lightcone.engine import github as engine_github
 from lightcone.engine.fetch import fetch
 from lightcone.engine.project import ProjectError, child_env
@@ -45,6 +45,7 @@ outputs:
 """
 
 _URL = "github.com/alice/analysis"
+_UPSTREAM = "github.com/alice/upstream"
 _HTTPS = "https://github.com/alice/analysis"
 _FIT, _SUMMARY, _CATALOG = "results/fit.txt", "results/summary.txt", "catalog.txt"
 
@@ -943,6 +944,90 @@ def test_a_release_check_names_another_repository_it_cannot_reach(
     assert not report.elsewhere[name].reachable and url in report.elsewhere[name].errors
     assert report.failed[name].startswith(f"results/copy.txt needs results/fit.txt at {at[:12]} "
                                           f"of {url}: {url}: ")
+
+
+def _read_from_github(
+    github: GitHub, analysis: Callable[..., Path], store: str, tmp_path: Path
+) -> Path:
+    """A reader of `fit` of `alice/upstream`, which git-annex keeps in that
+    repository's store, a directory."""
+    reads = upstream(analysis, FIRST, tmp_path)
+    producer = _scaffolded(tmp_path / "upstream")
+    assert publish.publish(producer, _UPSTREAM, visibility="private", data=store).ok
+    dataset._git(["config", "uploadpack.allowFilter", "true"], cwd=github.at("alice/upstream"))
+    return _scaffolded(analysis(reads.replace(producer.as_uri(), f"https://{_UPSTREAM}")))
+
+
+def test_a_result_git_annex_keeps_at_another_repositorys_commit_is_fetched_from_its_store(
+    github: GitHub,
+    analysis: Callable[..., Path],
+    inline: None,
+    store: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Into lc's checkout of that repository, once, with that repository's
+    `git-annex` branch: a second run fetches neither. One missing is said
+    to need a fetch, and fetched with the branch again."""
+    root = _read_from_github(github, analysis, store, tmp_path)
+    url = f"https://{_UPSTREAM}"
+    at = re.findall(r'commit: "(\w+)"', (root / "astra.yaml").read_text())[0]
+    real, ran = project._run, []
+
+    def recording(argv: list[str], **kwargs: object) -> object:
+        ran.append(argv)
+        return real(argv, **kwargs)  # type: ignore[arg-type]
+
+    def fetched() -> tuple[int, int]:
+        return (len([argv for argv in ran if "get" in argv and "--batch-keys" in argv]),
+                len([argv for argv in ran
+                     if "fetch" in argv and any(a.endswith(":refs/remotes/origin/git-annex")
+                                                for a in argv)]))
+
+    def theirs() -> dict[str, object]:
+        (fact,) = [f for f in sources.file_status(root, ()) if f["sources"] == [url]]
+        return fact
+
+    monkeypatch.setattr(project, "_run", recording)
+    report = materialize.materialize(root, [], cluster_id=CLUSTER_ID)
+    assert report.made == ["copy"], (report.failed, report.warnings)
+    assert (root / "results" / "copy.txt").read_text() == "first\n"
+    assert fetched() == (1, 1)
+
+    assert materialize.materialize(root, ["copy"], refresh=True, cluster_id=CLUSTER_ID).made
+    assert fetched() == (1, 1)
+    assert (theirs()["availability"], theirs()["verification"]) == ("available locally",
+                                                                   "annex object")
+    clone = dataset.clone_at(root, url, at)
+    dataset._git(["annex", "drop", "-q", "--force", "--key", str(theirs()["key"])], cwd=clone)
+    assert (theirs()["availability"], theirs()["routes"]) == ("fetch needed", [store])
+    assert fetch(root, []).fetched == ["upstream.fit"]
+    assert fetched() == (2, 2)
+    assert theirs()["availability"] == "available locally"
+
+
+def test_a_reader_of_another_repository_publishes_nothing_of_it(
+    github: GitHub, analysis: Callable[..., Path], inline: None, store: str, tmp_path: Path,
+) -> None:
+    """Neither its branch nor git-annex's carries anything of that
+    repository, and no byte of its store is sent."""
+    root = _read_from_github(github, analysis, store, tmp_path)
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    theirs = github.at("alice/upstream")
+    at = re.findall(r'commit: "(\w+)"', (root / "astra.yaml").read_text())[0]
+    ids = [dataset._git(["config", "annex.uuid"], cwd=place).strip()
+           for place in (tmp_path / "upstream", Path(store))]
+
+    report = publish.publish(root, _URL, visibility="private", data=str(tmp_path / "ours"))
+
+    assert report.ok, (report.failed, report.warnings)
+    assert set(report.sent) == {"results/copy.txt"}
+    ours = github.at("alice/analysis")
+    published = dataset._git(["log", "-p", "git-annex"], cwd=ours)
+    assert not [uuid for uuid in ids if uuid in published]
+    assert ids[1] in dataset._git(["show", "git-annex:remote.log"], cwd=theirs)
+    assert not dataset._git_ok(["cat-file", "-e", f"{at}^{{commit}}"], cwd=ours)
+    assert report.elsewhere[f"{at}:results/fit.txt"].reachable == {"origin-storage": (store,)}
 
 
 def test_a_release_requires_a_readable_committed_analysis(

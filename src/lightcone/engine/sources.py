@@ -479,12 +479,20 @@ def _theirs(root: Path, name: str, file: plan.SourceFile, ids: list[str]) -> dic
     clone = dataset.clone_at(root, file.commit.repository, file.commit.id)
     there = clone / file.path
     key = blob = ""
+    annexed = False
     if (clone / ".git").is_dir():  # nothing fetched yet otherwise
-        key = (dataset.keys(clone, [name]).get(name, "") if dataset.is_annexed(clone)
+        annexed = dataset.is_annexed(clone)
+        key = (dataset.keys(clone, [name]).get(name, "") if annexed
                else content.annex_key(there) or "")
         blob = (dataset._ask(["rev-parse", "--verify", "-q", name], cwd=clone) or "").strip()
+    routes: list[str] = []
     if there.is_file() and not content.standin(there):
         state, verification = "available locally", "annex object" if key else "git blob"
+    elif key and annexed and (held := dataset.holders(clone, [file.path]).get(file.path)):
+        # A store its copy of that repository's git-annex branch says holds it.
+        remotes = dataset._configured(clone)
+        routes = [remotes.get(remote, {}).get("url", remote) for remote in held]
+        state, verification = "fetch needed", "unverified"
     else:
         state, verification = "unavailable here", "unverified"
     return {
@@ -494,8 +502,8 @@ def _theirs(root: Path, name: str, file: plan.SourceFile, ids: list[str]) -> dic
         "git_blob": blob if blob and not key else None,
         "sources": [file.commit.repository],
         "mounts": [],
-        "routes": [],
-        "route_verification": None,
+        "routes": routes,
+        "route_verification": "untested" if routes else None,
         "availability": state,
         "verification": verification,
     }

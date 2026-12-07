@@ -94,8 +94,9 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     # What those read of another repository, into lc's checkout of it, by the id it is read as.
     read = [(source, file) for task in asked for source, file in graph.tasks[task].sources]
     ids = {file.qualified: source.result or source.entry for source, file in read}
-    report.fetched += [ids[name] for name in dataset.check_out(
-        root, plan.elsewhere(file for _, file in read))]
+    fetched, failed = dataset.check_out(root, plan.elsewhere(file for _, file in read))
+    report.fetched += [ids[name] for name in fetched]
+    report.failed.update(failed)
     wanted: dict[plan.SourceFile, list[str]] = {}
     local: dict[plan.SourceFile, list[str]] = {}
     present_results = []
