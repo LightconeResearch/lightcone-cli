@@ -1619,7 +1619,7 @@ def check_out(
     for (url, commit), paths in sorted(wanted.items()):
         clone = clone_at(directory, url, commit)
         held = {path for path in paths if here(clone / path)}
-        _checked_out(clone, url, commit, sorted(paths))
+        _checked_out(directory, url, commit, sorted(paths))
         if is_annexed(clone) or any(content.annex_key(clone / path) for path in paths):
             failed.update(_get_annexed(clone, url, commit, sorted(paths)))
         fetched += [f"{commit}:{path}" for path in sorted(paths)
@@ -1658,14 +1658,20 @@ def _annexed(clone: Path) -> None:
 
 
 def _checked_out(
-    clone: Path, url: str, commit: str, paths: list[str], *, ask: bool = False,
+    directory: Path, url: str, commit: str, paths: list[str], *, ask: bool = False,
 ) -> None:
-    """Make *clone* lc's checkout of exactly *paths* at *commit* of the
-    repository at *url*, fetching the commit where it lacks it, or *ask*."""
+    """Make lc's checkout of exactly *paths* at *commit* of the repository
+    at *url*, fetching the commit where it lacks it, or *ask*. git-annex
+    commits there as the project's committer."""
+    clone = clone_at(directory, url, commit)
     if not (clone / ".git").is_dir():
+        ident = re.match(r"(.*) <(.*)>", _git(["var", "GIT_COMMITTER_IDENT"], cwd=directory))
         clone.mkdir(parents=True, exist_ok=True)
         _git(["init", "-q"], cwd=clone)
         _git(["remote", "add", "origin", url], cwd=clone)
+        if ident:
+            _git(["config", "user.name", ident[1]], cwd=clone)
+            _git(["config", "user.email", ident[2]], cwd=clone)
     if ask or not _git_ok(["cat-file", "-e", f"{commit}^{{commit}}"], cwd=clone):
         # One commit deep, even one held: the repository is asked (measured).
         _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1",
@@ -1691,7 +1697,7 @@ def reach(
 
     clone = clone_at(directory, url, commit)
     try:
-        _checked_out(clone, url, commit, paths, ask=True)
+        _checked_out(directory, url, commit, paths, ask=True)
     except project.ProjectError as error:
         return {path: ("", {}, {url: str(error)}) for path in paths}
     if is_annexed(clone) or any(content.annex_key(clone / path) for path in paths):
