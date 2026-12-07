@@ -147,6 +147,16 @@ def test_mount_is_an_independent_staged_pin_and_status_never_hashes_it(
     assert files["references/one [v1].fits"]["ids"] == [] and _OUTPUT in files
 
 
+def test_an_archive_path_the_project_gitignore_would_match_still_registers(
+    analysis: Callable[..., Path], exposure: Path,
+) -> None:
+    root = analysis(_SPEC)
+    (root / ".gitignore").write_text("/*\n!/.gitignore\n!/astra.yaml\n!/data/\n")
+    assert register(root, str(exposure), _PATH)
+    assert list(dataset.annexed(root, "survey/imports")) == ["night/raw.fits"]
+    assert ("A ", _PATH) in dataset.status(root)
+
+
 def test_one_registration_at_a_time_by_a_lock_directory_flock_would_not_give(
     analysis: Callable[..., Path], exposure: Path,
 ) -> None:
