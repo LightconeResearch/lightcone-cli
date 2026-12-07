@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from conftest import ANNEX_FLOOR, ANNEX_VERSION
 
 from lightcone.engine import container, dataset, image, project
 from lightcone.engine.project import ProjectError
@@ -74,6 +75,8 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
         argv: list[str], *, cwd: Path, stdin: str | None = None, **options: object
     ) -> MagicMock:
         calls.append(list(argv))
+        if argv == ANNEX_VERSION:
+            return MagicMock(returncode=0, stdout=ANNEX_FLOOR, stderr="")
         if argv[0] in ("podman", "docker", "podman-hpc"):
             if argv[1] == "image":  # the loaded probe, both spellings
                 return MagicMock(returncode=0 if argv[3] in loaded else 1)
@@ -478,6 +481,8 @@ def test_lc_build_refuses_a_dirty_tree(
     derives from pyproject.toml — the declaration commits first."""
 
     def dirty(argv: list[str], *, cwd: Path, **options: object) -> MagicMock:
+        if argv == ANNEX_VERSION:
+            return MagicMock(returncode=0, stdout=ANNEX_FLOOR, stderr="")
         if argv[:2] == ["git", "status"]:
             return MagicMock(returncode=0, stdout=" M pyproject.toml\n", stderr="")
         return MagicMock(returncode=0, stdout="", stderr="")

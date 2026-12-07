@@ -10,7 +10,7 @@ import subprocess
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Literal
 
@@ -292,24 +292,56 @@ def require_git() -> None:
         )
 
 
+#: The oldest git-annex lc runs: 10.20261026 is the first that sends
+#: nothing, to any remote, from a clone with a special remote it has not
+#: confirmed (CVE-2026-112818). With an older one, a clone would publish
+#: to wherever the repository's history says.
+_ANNEX = (10, 20261026)
+
+#: Where a git-annex that new comes from. A system tool with its own
+#: binary, not a Python library: the PyPI wheels need glibc 2.34, which
+#: EL8 hosts lack, and a distribution's own package is usually older
+#: than the floor.
+_ANNEX_INSTALL = (
+    "Install it from conda-forge (`conda install -c conda-forge git-annex`), git-annex's "
+    "standalone build (https://git-annex.branchable.com/install/), or, on a host with "
+    "glibc 2.34 or later, with lc itself: `uv tool install --with-executables-from "
+    "git-annex 'lightcone-cli[bundled-annex]'`."
+)
+
+
+#: How lc asks which git-annex it runs: the one git-annex command that
+#: :func:`_run` lets through unchecked, since it is the check.
+_ANNEX_VERSION = ["git", "annex", "version", "--raw"]
+
+
+@cache
 def require_git_annex() -> None:
-    """Refuse early when git-annex is not reachable as git reaches it.
+    """Refuse when git-annex is missing, or older than lc runs.
 
     Probed by the name git itself searches for: ``git annex`` is git
-    finding a ``git-annex`` executable on ``PATH``, not a builtin. Every
-    install channel puts one there by construction — lightcone-cli
-    declares the git-annex wheel's entry points as its own, so installers
-    link them beside ``lc`` — which makes this a refusal for broken
-    installs only.
+    finding a ``git-annex`` executable on ``PATH``, not a builtin.
+    git-annex is a system requirement, which no install of lc puts there
+    unless asked to, so this is the one check of it, made once a process:
+    :func:`_run` asks it before every git-annex command, and a verb that
+    would otherwise change something before its first asks it up front.
 
     Raises:
-        ProjectError: If ``git-annex`` is not on ``PATH``.
+        ProjectError: If ``git-annex`` is not on ``PATH``, or is older than
+            :data:`_ANNEX`.
     """
     if shutil.which("git-annex") is None:
         raise ProjectError(
-            "git-annex is required (it stores the bytes results are made of) "
-            "and is not on PATH. It installs with lc itself: "
-            "`uv tool install --force lightcone-cli` repairs the install."
+            "git-annex is required (it stores the bytes results are made of) and is not "
+            f"on PATH. {_ANNEX_INSTALL}"
+        )
+    raw = _run(_ANNEX_VERSION, cwd=Path.cwd()).stdout.strip()
+    found = re.match(r"(\d+)\.(\d+)", raw)
+    if found is None or (int(found[1]), int(found[2])) < _ANNEX:
+        raise ProjectError(
+            f"lc runs git-annex {_ANNEX[0]}.{_ANNEX[1]} or later, the first that sends "
+            f"nothing to a store a clone has not confirmed, and found {raw or 'none'}. "
+            f"{_ANNEX_INSTALL}"
         )
 
 
@@ -687,10 +719,13 @@ def _run(
     """One seam for every external tool convergence invokes.
 
     Tests monkeypatch this, so the suite never shells out and every call is
-    inspectable.
+    inspectable. Every git-annex command lc runs passes here, so here is
+    where one is refused while :func:`require_git_annex` refuses.
 
     Run in *env*, :func:`child_env` unless given.
     """
+    if argv != _ANNEX_VERSION and _git_command(argv) == "annex":
+        require_git_annex()
     return subprocess.run(
         argv,
         cwd=cwd,
@@ -700,6 +735,20 @@ def _run(
         env=child_env() if env is None else env,
         input=stdin,
     )
+
+
+def _git_command(argv: list[str]) -> str:
+    """The command a git invocation runs: its first word that is neither an
+    option nor the value of ``-c`` or ``-C``. Empty for any other tool."""
+    if argv[0] != "git":
+        return ""
+    words = iter(argv[1:])
+    for word in words:
+        if word in ("-c", "-C"):
+            next(words, None)
+        elif not word.startswith("-"):
+            return word
+    return ""
 
 
 #: The ambient ``UV_*`` variables :func:`child_env` keeps. Plumbing only —

@@ -13,11 +13,14 @@ and provenance.
 
 ## Quick Start
 
-**lightcone-cli** only requires you to have `uv` installed on your environment, and will take care of everything else. See how to install uv here: [https://docs.astral.sh/uv/getting-started/installation](https://docs.astral.sh/uv/getting-started/installation). 
-
-Then to install **lightcone-cli**:
+**lightcone-cli** requires `uv` ([installation](https://docs.astral.sh/uv/getting-started/installation)) and git-annex 10.20261026 or later, from conda-forge (`conda install -c conda-forge git-annex`) or [git-annex's own builds](https://git-annex.branchable.com/install/). Then:
 ```bash
 uv tool install lightcone-cli
+```
+
+On a host with glibc 2.34 or later (or macOS), lc can bring git-annex itself:
+```bash
+uv tool install --with-executables-from git-annex 'lightcone-cli[bundled-annex]'
 ```
 
 Create an ASTRA project and launch the built-in local compute offer; no compute

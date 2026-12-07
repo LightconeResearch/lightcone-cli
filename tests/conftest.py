@@ -21,6 +21,11 @@ from lightcone.engine.project import _run as _real_run
 
 CLUSTER_ID = Identity(provider="local", native_id="test", token="test").encode()
 
+#: How lc asks which git-annex it runs, and what the stub answers: lc's
+#: own floor.
+ANNEX_VERSION = ["git", "annex", "version", "--raw"]
+ANNEX_FLOOR = ".".join(map(str, project._ANNEX))
+
 
 @pytest.fixture
 def runner() -> CliRunner:
@@ -265,11 +270,15 @@ def tools(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
             config[(_repo(cwd), argv[2])] = argv[3]
         elif argv[:2] == ["git", "check-ignore"]:
             return _fake_check_ignore(cwd, argv[-1])
+        elif argv == ANNEX_VERSION:
+            return MagicMock(returncode=0, stdout=f"{ANNEX_FLOOR}\n", stderr="")
         return MagicMock(returncode=0, stdout="", stderr="")
 
     from lightcone.engine import project
 
     monkeypatch.setattr(project, "_run", fake_run)
+    # A process remembers the git-annex it found fit; each test asks anew.
+    project.require_git_annex.cache_clear()
     # Narrowly, for two reasons. `project.shutil` *is* the global
     # `shutil` module, so a blanket fake here patches `shutil.which` for
     # the whole suite — it did, and the sandbox tests built their exec
