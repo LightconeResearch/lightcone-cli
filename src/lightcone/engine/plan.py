@@ -368,16 +368,38 @@ def build(root: Path) -> Graph:
             moved between ASTRA's two answers.
     """
     analysis, report = checked(root)
+    return Graph(
+        tasks=tasks(root, analysis),
+        checked=report,
+        specs=tuple(
+            posixpath.normpath(posixpath.join(each.folder, SPEC_FILENAME))
+            for each in analysis.analyses
+            if each.commit is None
+        ),
+        inputs=named_inputs(analysis),
+        notes=tuple(note.message for note in analysis.notes if note.code in _NOTED),
+    )
+
+
+def tasks(root: Path, analysis: ResolvedAnalysis) -> dict[ResultId, Task]:
+    """One task per result of the working tree an analysis builds, in ASTRA's order.
+
+    Args:
+        root: The project root, which every task is rooted at.
+        analysis: ASTRA's resolution of the project.
+
+    Returns:
+        Each task, by its result's id.
+    """
     outputs = {
         output.ref: (each.folder, output) for each in analysis.analyses for output in each.outputs
     }
-    declared = named_inputs(analysis)
-    inputs = dict(declared.values())
+    inputs = dict(named_inputs(analysis).values())
     result_files = {
         result.id: SourceFile(result.places[0].file_path, result.commit)
         for result in analysis.results
     }
-    tasks: dict[ResultId, Task] = {}
+    built: dict[ResultId, Task] = {}
     for result in analysis.results:
         if result.commit is not None:
             # A result from a commit is never built: what reads it reads it
@@ -392,7 +414,7 @@ def build(root: Path) -> Graph:
                 assert source.result is not None
                 file = result_files[source.result]
             sources.append((source, file))
-        tasks[result.id] = Task(
+        built[result.id] = Task(
             root=root,
             result=result,
             workdir=root / folder,
@@ -404,17 +426,7 @@ def build(root: Path) -> Graph:
                 else {}
             ),
         )
-    return Graph(
-        tasks=tasks,
-        checked=report,
-        specs=tuple(
-            posixpath.normpath(posixpath.join(each.folder, SPEC_FILENAME))
-            for each in analysis.analyses
-            if each.commit is None
-        ),
-        inputs=declared,
-        notes=tuple(note.message for note in analysis.notes if note.code in _NOTED),
-    )
+    return built
 
 
 @contextmanager

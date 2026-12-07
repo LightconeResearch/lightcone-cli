@@ -450,8 +450,8 @@ def materialize(
                 cluster_id,
                 "results committed so far are kept, and remote recipes may still be "
                 "writing others",
-                " and confirm they have stopped before removing retained "
-                ".lightcone/runs/ checkouts",
+                "; once they have stopped, `lc collect <run>` commits what a "
+                "retained .lightcone/runs/<run> checkout finished",
             )
             raise
 
@@ -463,6 +463,33 @@ def materialize(
         _render_materialize_output(report, root, dry_run=check_only, refresh=refresh)
 
     if not report.ok or (check_only and not report.up_to_date):
+        sys.exit(1)
+
+
+@main.command()
+@click.argument("runs", nargs=-1, required=True)
+@click.option("--json", "as_json", is_flag=True, help="Emit the report as JSON on stdout.")
+def collect(runs: tuple[str, ...], as_json: bool) -> None:
+    """Commit what retained runs finished, then remove their checkouts.
+
+    A run whose driver stopped before it collected every task (killed,
+    cut off from its allocation, refused part way through collecting)
+    keeps its checkout under .lightcone/runs/, and in it every result its
+    tasks finished. Name each such run, by the name of its folder there,
+    once nothing of it still runs: each result a task made is committed
+    with its record, in dependency order, as its driver would have. What
+    did not finish is left for the next `lc materialize`.
+    """
+    from lightcone.engine import materialize as engine
+    from lightcone.engine.project import declared_project
+
+    root = declared_project()
+    report = engine.collect(root, runs)
+    if as_json:
+        click.echo(json.dumps(report.as_dict(), indent=2))
+    else:
+        _render_materialize_output(report, root, dry_run=False, refresh=False)
+    if not report.ok:
         sys.exit(1)
 
 

@@ -32,9 +32,16 @@ the same was left by a collector that was killed: it is refused, before a
 run starts as well (:func:`require_no_collector`), and removed by hand,
 once its driver has stopped.
 
+The driver decides, before any task runs, how each result it may make is
+committed, and keeps those commit messages in the checkout
+(:data:`MESSAGES`): what a run made is committed the same way whoever
+collects it.
+
 Successful runs remove their checkout. Interrupted or uncollected runs are
 kept, locked in git, since an unreported worker may still be writing. We do
-not guess liveness from a PID, elapsed time, or a reused allocation name.
+not guess liveness from a PID, elapsed time, or a reused allocation name:
+the researcher says a run has stopped by collecting it (:func:`retained`),
+which commits what its tasks finished and removes the checkout.
 """
 
 from __future__ import annotations
@@ -56,6 +63,9 @@ RUNS = ".lightcone/runs"
 
 #: Where a run's tasks keep their claims, outcomes and results, from its root.
 TASKS = ".lightcone/tasks"
+
+#: The commit message of each result a run may make, by id, from its root.
+MESSAGES = ".lightcone/messages.json"
 
 #: The collectors' lock, a directory in the repository's git metadata: made
 #: atomically on every filesystem, and no file of the working tree.
@@ -89,8 +99,12 @@ class Stage:
         if not self.busy:
             self.close()
         elif isinstance(error, Exception):
+            then = (
+                f"`lc collect {self.root.name}` commits what they finished"
+                if (self.root / MESSAGES).is_file() else "remove them"
+            )
             raise ProjectError(
-                f"{error}. Run files retained at {self.root}; remove only after its tasks stop."
+                f"{error}. Run files retained at {self.root}; once its tasks stop, {then}."
             ) from error
 
     def close(self) -> None:
@@ -145,6 +159,26 @@ def take(root: Path, commit: str) -> Stage:
         cwd=root,
     )
     return Stage(root, tree, commit, branch)
+
+
+def retained(root: Path, run: str) -> Stage:
+    """Take up a run's checkout that its driver left behind.
+
+    Args:
+        root: The researcher's project root.
+        run: The checkout's name under :data:`RUNS`.
+
+    Returns:
+        The checkout, to be collected into the branch checked out now.
+
+    Raises:
+        ProjectError: If no run of that name is retained here.
+    """
+    tree = root / RUNS / run
+    if not run or "/" in run or not (tree / MESSAGES).is_file():
+        raise ProjectError(f"no run `{run}` is retained in {root / RUNS}")
+    branch = dataset._git(["rev-parse", "--symbolic-full-name", "HEAD"], cwd=root).strip()
+    return Stage(root, tree, dataset.head(tree), branch)
 
 
 def prepare(

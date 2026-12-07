@@ -435,8 +435,8 @@ def test_a_wait_the_cluster_cuts_short_still_collects_what_reported(
     root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A finished result nobody commits is one nobody can read: the run's
-    files are kept for the tasks that may still be running, and nothing
-    collects from them later."""
+    files are kept for the tasks that may still be running, and what they
+    finish is taken in once the researcher says they have stopped."""
     class Lost(_Inline):
         def completed(self, handles: list[object]) -> Iterator[object]:
             yield handles[0]
@@ -458,6 +458,12 @@ def test_a_wait_the_cluster_cuts_short_still_collects_what_reported(
     assert not dataset.status(root)
     (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
     assert (retained / "results/second.txt").read_text() == "original\n"
+
+    report = engine.collect(root, [retained.name])
+
+    assert report.ok and report.made == ["second"]
+    assert (root / "results/second.txt").read_text() == "original\n"
+    assert not dataset.status(root) and not retained.exists()
 
 
 def test_a_result_is_collected_from_where_it_was_sealed_whatever_a_recipe_left_at_its_place(
@@ -515,3 +521,123 @@ def test_a_failed_save_returns_the_completed_bytes_to_the_run(
     (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
     assert (retained / "results/first.txt").read_text() == "original\n"
     assert (retained / ".astra/records/first.txt.json").is_file()
+
+
+# ---- collecting a retained run -----------------------------------------------
+
+
+def _stopped_run(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A run every task of which finished, whose driver stopped before it
+    heard from any of them."""
+    class Stopped(_Inline):
+        def completed(self, handles: list[object]) -> Iterator[object]:
+            raise KeyboardInterrupt
+            yield
+
+    @contextmanager
+    def cluster(cluster_id: str) -> Iterator[_Inline]:
+        yield Stopped()
+
+    monkeypatch.setattr(engine, "cluster_for_run", cluster)
+    with pytest.raises(KeyboardInterrupt):
+        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
+    return retained.name
+
+
+def test_collecting_a_stopped_run_commits_what_it_finished(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _stopped_run(root, monkeypatch)
+    assert not (root / "results/first.txt").exists()
+
+    report = engine.collect(root, [run])
+
+    assert report.ok and report.made == ["first", "second"]
+    assert (root / "results/second.txt").read_text() == "original\n"
+    assert not dataset.status(root)
+    assert not (root / staging.RUNS / run).exists()
+    assert dataset._git(["log", "-1", "--format=%s"], cwd=root).strip() == (
+        "[DATALAD RUNCMD] second"
+    )
+    statuses = plan.build(root).checked.statuses
+    assert {key: status.state for key, status in statuses.items()} == {
+        "first": "unchanged", "second": "unchanged",
+    }
+
+
+def test_collecting_refuses_bytes_changed_since_their_task_reported(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _stopped_run(root, monkeypatch)
+    task = plan.build(root).tasks["first"].at(root / staging.RUNS / run)
+    payload = staging.folder(task) / "result"
+    payload.unlink()
+    payload.write_text("forged\n")
+
+    with pytest.raises(project.ProjectError, match="retained"):
+        engine.collect(root, [run])
+
+    assert not (root / "results/first.txt").exists()
+    assert not dataset.status(root)
+    assert payload.read_text() == "forged\n"
+
+
+def test_collecting_names_only_a_retained_run(root: Path) -> None:
+    with pytest.raises(project.ProjectError, match="no run `nothing` is retained"):
+        engine.collect(root, ["nothing"])
+
+
+def test_collecting_refuses_a_run_the_analysis_has_moved_past(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _stopped_run(root, monkeypatch)
+    spec = root / "astra.yaml"
+    spec.write_text(spec.read_text().replace(
+        "format: txt\n    inputs: [first]", "format: csv\n    inputs: [first]",
+    ))
+    with pytest.raises(project.ProjectError, match="analysis changed since run"):
+        engine.collect(root, [run])
+    dataset.save(root, [spec], "second becomes a csv")
+
+    with pytest.raises(project.ProjectError, match="analysis changed since run"):
+        engine.collect(root, [run])
+    assert (root / staging.RUNS / run).is_dir()
+
+
+def test_collecting_passes_over_what_a_stopped_collection_committed(
+    root: Path, inline: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    save = dataset.save
+
+    def refuse_second(directory: Path, paths: Any, message: str, **kwargs: Any) -> Any:
+        if message.startswith("[DATALAD RUNCMD] second"):
+            raise project.ProjectError("save refused")
+        return save(directory, paths, message, **kwargs)
+
+    monkeypatch.setattr(dataset, "save", refuse_second)
+    with pytest.raises(project.ProjectError, match="save refused.*lc collect"):
+        engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    monkeypatch.setattr(dataset, "save", save)
+    (retained,) = [path for path in (root / staging.RUNS).iterdir() if path.is_dir()]
+
+    report = engine.collect(root, [retained.name])
+
+    assert report.ok and report.made == ["second"]
+    assert not dataset.status(root) and not retained.exists()
+
+
+def test_collecting_commits_what_the_run_decided_not_what_the_collector_would(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The engine a run record pins is the one that ran the recipe."""
+    from lightcone.engine import worker
+
+    monkeypatch.setattr(worker, "lc_version", lambda: "1.2.3")
+    run = _stopped_run(root, monkeypatch)
+    monkeypatch.setattr(worker, "lc_version", lambda: "9.9.9")
+
+    engine.collect(root, [run])
+
+    message = dataset._git(["log", "-1", "--format=%B"], cwd=root)
+    assert "'lightcone-cli==1.2.3'" in message and "9.9.9" not in message
