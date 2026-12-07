@@ -49,7 +49,7 @@ jobs:
       - name: Install lightcone-cli + astra (uv tools)
         # The engine is the host's uv tool — install the branch under
         # test the way a user installs a release: `uv tool install`,
-        # which links `lc` and (via the mirrored entry points) the
+        # which links `lc` and, with the `bundled-annex` extra, the
         # git-annex executables into ~/.local/bin. The commit under test
         # is the checkout itself, stamped into the version by hatch-vcs.
         # astra's executable belongs to astra-tools, so it is its own
@@ -57,7 +57,8 @@ jobs:
         # venv is activated: the agent's shell sees the tools exactly as
         # an end user's would.
         run: |
-          uv tool install --python 3.12 "$GITHUB_WORKSPACE"
+          uv tool install --python 3.12 --with-executables-from git-annex \
+            "lightcone-cli[bundled-annex] @ $GITHUB_WORKSPACE"
           python3 - <<'PYTHON'
           import subprocess
           import tomllib

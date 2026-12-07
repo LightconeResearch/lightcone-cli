@@ -828,36 +828,33 @@ def test_git_dispatches_annex_from_the_ambient_path(repo: Path) -> None:
     assert "git-annex version:" in dataset._git(["annex", "version"], cwd=repo)
 
 
-def test_the_annex_executables_are_ours_to_install() -> None:
-    """An installer links only the requested package's executables, and the
-    researcher's own `git add` needs git-annex on the *shell's* PATH — so
-    lightcone-cli re-declares the git-annex wheel's entry points verbatim.
-    Mirrored, not invented: asserted against the wheel's own metadata, so
-    an executable upstream adds, drops, or renames fails this test instead
-    of failing `uv tool install lightcone-cli` for every user."""
+def test_the_bundled_annex_is_no_older_than_lc_runs() -> None:
+    """git-annex is a system requirement, and the `bundled-annex` extra is
+    one way to it: the wheel it asks for has to clear the floor
+    `require_git_annex` refuses below, or the extra installs a git-annex
+    lc then refuses."""
     from importlib.metadata import distribution
 
-    ours = {e.name: e.value for e in distribution("lightcone-cli").entry_points}
-    theirs = {e.name: e.value for e in distribution("git-annex").entry_points}
-    assert theirs  # the wheel stopped declaring entry points ⇒ redesign
-    for name, value in theirs.items():
-        assert ours.get(name) == value, f"{name} is not re-declared as {value}"
+    from lightcone.engine import project
+
+    floor = ".".join(map(str, project._ANNEX))
+    requirements = distribution("lightcone-cli").requires or []
+    assert f"git-annex>={floor}; extra == 'bundled-annex'" in requirements
 
 
-def test_the_worker_and_the_shim_are_never_console_scripts() -> None:
+def test_lc_is_the_one_console_script() -> None:
     """`python -m lightcone.engine.worker` makes an output unconditionally,
     commits nothing, and leaves the tree dirty by design; the shim is the
     sandbox's own plumbing. A `[project.scripts]` entry would put either
     on `$PATH` through `uv tool install` — a footgun `lc --help` already
-    refuses to advertise. Every entry point is either the CLI or a
-    mirrored git-annex executable, and nothing else."""
+    refuses to advertise. And git-annex's executables are its wheel's,
+    linked only where it is asked for: declared here as well, they would
+    be broken shims on every host that installs git-annex another way, and
+    could shadow the real one on PATH."""
     from importlib.metadata import distribution
 
-    theirs = {e.value for e in distribution("git-annex").entry_points}
-    for entry in distribution("lightcone-cli").entry_points:
-        assert "lightcone.engine" not in entry.value
-        assert "_sandbox_exec" not in entry.value
-        assert entry.value.startswith("lightcone.cli") or entry.value in theirs, entry
+    entries = {e.name: e.value for e in distribution("lightcone-cli").entry_points}
+    assert entries == {"lc": "lightcone.cli:main"}
 
 
 # ---- the annex filter, against a real shell ---------------------------------
