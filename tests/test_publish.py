@@ -11,13 +11,14 @@ cluster then does.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from conftest import CLUSTER_ID, FIRST, GitHub, clone_of, since
+from conftest import CLUSTER_ID, FIRST, GitHub, clone_of, since, upstream
 
 from lightcone.engine import dataset, materialize, project, publish
 from lightcone.engine import github as engine_github
@@ -884,6 +885,64 @@ def test_what_the_analysis_reads_at_a_commit_it_declares_is_sent_too(
     fetched = [argv for argv in ran if "get" in argv and "--batch-keys" in argv]
     assert fetched
     assert all("core.sshCommand=ssh -o BatchMode=yes" in argv for argv in fetched)
+
+
+def test_what_the_analysis_reads_at_another_repositorys_commit_is_left_to_it(
+    github: GitHub,
+    analysis: Callable[..., Path],
+    inline: None,
+    store: str,
+    tmp_path: Path,
+) -> None:
+    """Nothing of it is sent, and the commit the branch lacks refuses nothing:
+    its route is checked, that repository at that commit."""
+    reads = upstream(analysis, FIRST.replace("type: data", "type: report"), tmp_path)
+    url, at = re.findall(r'(?:url|commit): "([^"]+)"', reads)
+    root = _scaffolded(analysis(reads))
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+
+    report = publish.publish(root, _URL, visibility="private", data=store)
+
+    assert report.ok, (report.failed, report.warnings)
+    assert set(report.sent) == {"results/copy.txt"}
+    assert _heads(github)["main"] == dataset.head(root)
+    checked = report.elsewhere[f"{at}:results/fit.txt"]
+    assert (checked.reachable, checked.results) == ({"origin": (url,)}, ["results/copy.txt"])
+
+
+def test_a_reader_of_another_repositorys_input_is_published(
+    github: GitHub, analysis: Callable[..., Path], inline: None, store: str, tmp_path: Path,
+) -> None:
+    """As a reader of its results is: the input is checked, and not followed."""
+    reads = upstream(analysis, 'spec_version: "0.1.0"\ninputs:\n  catalog: {path: catalog.txt}\n',
+                     tmp_path, {"catalog.txt": "stars\n"})
+    at = re.findall(r'commit: "([^"]+)"', reads)[0]
+    root = _scaffolded(analysis(reads.replace("[upstream.fit]", "[upstream.catalog]")))
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+
+    report = publish.publish(root, _URL, visibility="private", data=store)
+
+    assert report.ok, (report.failed, report.warnings)
+    assert set(report.sent) == {"results/copy.txt"}
+    assert report.elsewhere[f"{at}:catalog.txt"].reachable
+
+
+def test_a_release_check_names_another_repository_it_cannot_reach(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path,
+) -> None:
+    """As it names an unreachable route, with what git said."""
+    reads = upstream(analysis, FIRST.replace("type: data", "type: report"), tmp_path)
+    url, at = re.findall(r'(?:url|commit): "([^"]+)"', reads)
+    root = _scaffolded(analysis(reads))
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    (tmp_path / "upstream").rename(tmp_path / "gone")
+
+    report = publish.publish(root, check=True)
+
+    name = f"{at}:results/fit.txt"
+    assert not report.elsewhere[name].reachable and url in report.elsewhere[name].errors
+    assert report.failed[name].startswith(f"results/copy.txt needs results/fit.txt at {at[:12]} "
+                                          f"of {url}: {url}: ")
 
 
 def test_a_release_requires_a_readable_committed_analysis(

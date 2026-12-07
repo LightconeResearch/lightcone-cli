@@ -1612,17 +1612,43 @@ def check_out(directory: Path, wanted: Mapping[tuple[str, str], Iterable[str]]) 
     for (url, commit), paths in sorted(wanted.items()):
         clone = clone_at(directory, url, commit)
         held = {path for path in paths if here(clone / path)}
-        if not (clone / ".git").is_dir():
-            clone.mkdir(parents=True, exist_ok=True)
-            _git(["init", "-q"], cwd=clone)
-            _git(["remote", "add", "origin", url], cwd=clone)
-        if not _git_ok(["cat-file", "-e", f"{commit}^{{commit}}"], cwd=clone):
-            _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1",
-                  "--filter=blob:none", "origin", commit], cwd=clone)
-        patterns = "".join("/" + re.sub(r"([*?\[\\])", r"\\\1", path) + "\n"
-                           for path in sorted(paths))
-        _git(["sparse-checkout", "set", "--no-cone", "--stdin"], cwd=clone, stdin=patterns)
-        _git([*reaching(clone), "checkout", "-q", "--detach", commit], cwd=clone)
+        _checked_out(clone, url, commit, sorted(paths))
         fetched += [f"{commit}:{path}" for path in sorted(paths)
                     if path not in held and here(clone / path)]
     return fetched
+
+
+def _checked_out(
+    clone: Path, url: str, commit: str, paths: list[str], *, ask: bool = False,
+) -> None:
+    """Make *clone* lc's checkout of exactly *paths* at *commit* of the
+    repository at *url*, fetching the commit where it lacks it, or *ask*."""
+    if not (clone / ".git").is_dir():
+        clone.mkdir(parents=True, exist_ok=True)
+        _git(["init", "-q"], cwd=clone)
+        _git(["remote", "add", "origin", url], cwd=clone)
+    if ask or not _git_ok(["cat-file", "-e", f"{commit}^{{commit}}"], cwd=clone):
+        # One commit deep, even one held: the repository is asked (measured).
+        _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1",
+              "--filter=blob:none", "origin", commit], cwd=clone)
+    patterns = "".join("/" + re.sub(r"([*?\[\\])", r"\\\1", path) + "\n" for path in paths)
+    _git(["sparse-checkout", "set", "--no-cone", "--stdin"], cwd=clone, stdin=patterns)
+    _git([*reaching(clone), "checkout", "-q", "--detach", commit], cwd=clone)
+
+
+def reach(
+    directory: Path, url: str, commit: str, paths: list[str],
+) -> dict[str, tuple[str, dict[str, tuple[str, ...]], dict[str, str]]]:
+    """Ask, as publication asks of a route, whether each file read at
+    *commit* of the repository at *url* can be read there: the commit
+    fetched from that URL into lc's checkout of it.
+
+    Returns:
+        Each path → its key, none for a file git keeps; each remote that
+        gives it → its address; and why each other could not.
+    """
+    try:
+        _checked_out(clone_at(directory, url, commit), url, commit, paths, ask=True)
+    except project.ProjectError as error:
+        return {path: ("", {}, {url: str(error)}) for path in paths}
+    return {path: ("", {"origin": (url,)}, {}) for path in paths}

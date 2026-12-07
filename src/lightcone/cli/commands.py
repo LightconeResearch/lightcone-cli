@@ -871,7 +871,7 @@ def _render_publish_output(report: PublishReport, *, dry_run: bool) -> None:
 
     target, store = report.target, escape(report.store)
     lines = []
-    for path, checked in report.inputs.items():
+    for path, checked in {**report.inputs, **report.elsewhere}.items():
         if checked.reachable:
             lines.append(f"  {_DONE} {escape(path)}  {escape(checked.key)}"
                          f"  required by {escape(', '.join(checked.results))}")

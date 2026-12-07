@@ -120,6 +120,9 @@ class PublishReport:
     #: store.
     unsent: dict[str, str] = field(default_factory=dict)
     inputs: dict[str, InputCheck] = field(default_factory=dict)
+    #: Each file the release reads at another repository's commit, as
+    #: ``<commit>:<path>``, and the routes checked for it.
+    elsewhere: dict[str, InputCheck] = field(default_factory=dict)
     #: Each file that blocked the release → why.
     failed: dict[str, str] = field(default_factory=dict)
     #: Files the commit names whose bytes are neither in this clone nor in
@@ -830,6 +833,7 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
     products: dict[str, api.Status] = {}
     required: dict[str, set[str]] = {}
     original: dict[str, dict[str, set[str]]] = {}
+    elsewhere: dict[tuple[str, str], dict[str, set[str]]] = {}
 
     def walk(
         model: api.ResolvedAnalysis, status: api.StatusReport, roots: dict[str, set[str]],
@@ -845,6 +849,12 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                 if item.id in seen:
                     continue
                 seen.add(item.id)
+                if item.commit and item.commit.repository:
+                    # Another repository's: its bytes, and what they were made
+                    # from, are for that repository's publication to send.
+                    elsewhere.setdefault((item.commit.repository, item.commit.id), {}).setdefault(
+                        item.places[0].file_path, set()).update(outputs)
+                    continue
                 path = item.places[0].file_path
                 found = status.statuses[item.id]
                 if not revision or item.commit:
@@ -861,6 +871,10 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                         pending.append(source.result)
                         continue
                     file = inputs[source.input]
+                    if file.commit and file.commit.repository:
+                        elsewhere.setdefault((file.commit.repository, file.commit.id),
+                                             {}).setdefault(file.path, set()).update(outputs)
+                        continue
                     at = file.commit.id if file.commit else revision
                     name = f"{at}:{file.path}" if at else file.path
                     if at:
@@ -1011,6 +1025,17 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
         path: InputCheck(keys[path], sorted(needed & order.keys(), key=order.__getitem__))
         for path, needed in required.items() if path in keys
     }
+    for (url, commit), needs in sorted(elsewhere.items()):
+        reached = dataset.reach(root, url, commit, sorted(needs))
+        for path, (key, reachable, errors) in reached.items():
+            name = f"{commit}:{path}"
+            check = InputCheck(key, sorted(needs[path] & order.keys(), key=order.__getitem__),
+                               reachable, errors)
+            report.elsewhere[name] = check
+            if not reachable:
+                failures = ", ".join(f"{address}: {why}" for address, why in errors.items())
+                report.failed[name] = (f"{', '.join(check.results)} needs {path} at "
+                                       f"{commit[:12]} of {url}: {failures}")
     return {path: keys[path] for path in kinds}, kinds
 
 
