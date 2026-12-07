@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from lightcone.engine import dataset, plan, project, sources
+from lightcone.engine import container, dataset, plan, project, sources
 from lightcone.engine.project import ProjectError
 
 
@@ -34,6 +34,9 @@ class FetchReport:
     failed: dict[str, str] = field(default_factory=dict)
     #: Which of the ids above are inputs': the ones a target named.
     inputs: list[str] = field(default_factory=list)
+    #: The image's tag, where the fetch was of every result of a
+    #: containerized project: the archive every run enters is fetched too.
+    image: str = ""
     #: The lock scan's prose, and what ASTRA notes for the author.
     warnings: list[str] = field(default_factory=list)
 
@@ -57,7 +60,10 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     A named input uses the file at its declared revision. A selected result is
     eligible when its recorded state is current or behind. A registered file
     is read in place from a verified mount; git-annex brings anything else
-    this clone lacks into it.
+    this clone lacks into it. With no target, a containerized project's
+    image archive comes too: every run enters it, and a cluster's compute
+    nodes may reach no remote, so the clone has to hold it before a run
+    starts there.
 
     Args:
         root: The project root.
@@ -117,6 +123,12 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
             file = plan.SourceFile(found.task.place.file_path, None)
             wanted.setdefault(file, []).append(name)
 
+    if not targets:
+        state, report.image, archive = container.image_state(root)
+        if state == "present":
+            present_results.append(report.image)
+        elif state == "unfetched":
+            wanted.setdefault(plan.SourceFile(archive, None), []).append(report.image)
     _retrieve(root, local, wanted, report)
     report.present.extend(present_results)
     return report
@@ -187,7 +199,7 @@ def _retrieve(
         for name in names:
             if not why:
                 report.fetched.append(name)
-            elif why == dataset.NO_REMOTE and name not in report.inputs:
+            elif why == dataset.NO_REMOTE and name not in (*report.inputs, report.image):
                 report.failed[name] = (
                     f"{why}, and it is missing now — `lc materialize` makes it again"
                 )

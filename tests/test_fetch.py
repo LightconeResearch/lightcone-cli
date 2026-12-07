@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from conftest import CLUSTER_ID, DISTINCT_RESULTS, clone_of, remote_origin
 
-from lightcone.engine import content, dataset, materialize
+from lightcone.engine import content, dataset, image, materialize
 from lightcone.engine.fetch import fetch
 from lightcone.engine.project import ProjectError
 
@@ -109,6 +109,33 @@ def test_fetch_brings_an_input_named_by_its_id(
     assert (again.fetched, again.present) == ([], ["catalog", "fit"])
     assert not dataset.status(clone)
 
+
+
+def test_fetch_with_no_target_brings_the_image_archive_too(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """A cluster's compute nodes may reach no remote: a clone holds the
+    archive every run enters once it has fetched everything."""
+    root = analysis(_READS, {"data/catalog.txt": "catalog v1\n"})
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    pyproject = root / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text() + "\n[tool.lightcone.image]\napt-install = []\n")
+    tag = image.tag(root)
+    archive = image.archive_path(root, tag)
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(b"an image archive\n")
+    dataset.save(root, [pyproject, archive], "declare and build an image")
+    clone = clone_of(root, tmp_path)
+    remote_origin(root, clone)
+
+    named = fetch(clone, ["fit"])
+    assert (named.fetched, named.image) == (["fit"], "")
+    report = fetch(clone, [])
+
+    assert (report.fetched, report.present, report.image) == ([tag], ["fit"], tag)
+    assert image.archive_path(clone, tag).read_bytes() == b"an image archive\n"
+    assert fetch(clone, []).present == ["fit", tag]
+    assert not dataset.status(clone)
 
 def test_fetch_of_what_names_nothing_says_what_there_is(
     analysis: Callable[..., Path], inline: None
