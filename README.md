@@ -7,7 +7,7 @@
 
 **lightcone-cli** (`lc`) is the execution layer for
 [ASTRA](https://astra-spec.org/latest/) (Agentic Schema for Transparent
-Research Analysis). Describe your analysis in an `astra.yaml`
+Research Artifacts). Describe your analysis in an `astra.yaml`
 specification and `lc` takes care of the rest — execution, environments,
 and provenance.
 
