@@ -365,8 +365,9 @@ def build(as_json: bool) -> None:
     "--refresh",
     is_flag=True,
     help=(
-        "Remake the requested results even when current; without targets, "
-        "remake every result. Dependencies are remade only where stale or missing."
+        "Remake the requested results even when current, starting over rather than "
+        "from a kept checkpoint; without targets, remake every result. Dependencies "
+        "are remade only where stale or missing."
     ),
 )
 @click.option(

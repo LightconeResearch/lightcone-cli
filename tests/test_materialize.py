@@ -900,6 +900,24 @@ def test_a_checkpoint_outlives_the_run_and_the_next_run_finishes_from_it(
     assert not (root / _KEPT).exists()
 
 
+def test_refresh_starts_a_result_over_rather_than_from_its_checkpoint(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """An edit to a script is not what a result is made from, so a
+    checkpoint the script saved before a fix would be carried on from:
+    `--refresh` discards it, and the recipe starts over."""
+    root = analysis(CHAIN.replace("echo {decisions.method} > {output}", _STOPS_ONCE))
+    assert engine.materialize(root, ["first"], cluster_id=CLUSTER_ID).failed == ["first#baseline"]
+    (saved,) = (root / _KEPT).iterdir()
+    (saved / "from-the-broken-script").write_text("wrong\n")
+
+    again = engine.materialize(root, ["first"], refresh=True, cluster_id=CLUSTER_ID)
+
+    assert again.failed == ["first#baseline"], "the recipe carried on from its checkpoint"
+    assert not (saved / "from-the-broken-script").exists()
+    assert (saved / "half").read_text() == "alpha\n"
+
+
 def test_a_run_in_which_everything_failed_is_not_up_to_date(
     analysis: Callable[..., Path], inline: None
 ) -> None:

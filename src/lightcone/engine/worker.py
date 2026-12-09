@@ -283,7 +283,7 @@ def _materialize(
         read={entry: reported[key].digest for entry, key in task.produced_by.items()},
     )
     if verdict.calls_for_a_remake(refresh=refresh):
-        return execute(root, task, reported, context, output=output)
+        return execute(root, task, reported, context, refresh=refresh, output=output)
 
     # Left alone, so the bytes on disk stand. Their *recorded* digest,
     # never a recomputed one: on a clone that has fetched no annex content
@@ -312,6 +312,7 @@ def execute(
     upstream: Mapping[ResultId, TaskOutcome],
     context: RunContext,
     *,
+    refresh: bool = False,
     output: Callable[[str, bytes], None] | None = None,
 ) -> TaskOutcome:
     """Run *task*'s recipe, and record what it produced and what it read.
@@ -338,6 +339,8 @@ def execute(
             was hashed once, by the task that made or kept it, is never
             hashed again here.
         context: The run's driver-resolved facts.
+        refresh: Whether this result was explicitly requested to be remade,
+            which starts it over: its checkpoint is discarded too.
         output: Optional receiver forwarding recipe stdout and stderr bytes.
 
     Returns:
@@ -390,7 +393,8 @@ def execute(
     # from, as a record names it: the command, the environment and the bytes
     # read, so the record of what the run makes stays true. Not the commit,
     # which an edit of anything else moves. A checkpoint of anything else is
-    # discarded, never resumed.
+    # discarded, never resumed, and so is this one where the result is to
+    # be remade regardless, which starts it over.
     made_from = json.dumps(
         {
             "command": task.command,
@@ -404,7 +408,7 @@ def execute(
     shown = f"{CHECKPOINTS}/{task.place.file_path}"
     try:
         for earlier in kept.iterdir() if kept.is_dir() else ():
-            if earlier != checkpoint:
+            if earlier != checkpoint or refresh:
                 shutil.rmtree(earlier)
         checkpoint.mkdir(parents=True, exist_ok=True)
     except OSError as e:
