@@ -433,6 +433,36 @@ def test_the_private_scope_is_writable(backend: sandbox.Backend, project: Path) 
     assert wrote == "ok"
 
 
+def test_a_checkpoint_kept_on_scratch_is_written_through_the_path_given(
+    backend: sandbox.Backend, project: Path, outside: Path, tmp_path: Path
+) -> None:
+    """Where checkpoints are kept on a scratch filesystem, the researcher's
+    `.lightcone/checkpoints` is a symlink there, in no grant of its own: a
+    recipe reads a run's checkout, not the project. The command writes
+    through the path it is given, and the grant is its own result's folder,
+    not the scratch folder that holds every result's. The other write
+    targets a user-owned path, so only the boundary can refuse it, which
+    the same write without one shows."""
+    checkpoints = tmp_path / "researcher" / ".lightcone" / "checkpoints"
+    checkpoints.parent.mkdir(parents=True)
+    checkpoints.symlink_to(outside)
+    checkpoint = checkpoints / "results/baseline/fit.nc/0123456789abcdef"
+    checkpoint.mkdir(parents=True)
+    other = outside / "results/baseline/other.nc"
+    other.mkdir(parents=True)
+    with sandbox.scope(sandbox.exec_policy(project, checkpoint=checkpoint)) as policy:
+        saved = shell(backend, policy, 'printf saved > "$LC_CHECKPOINT/state"', cwd=project)
+        assert saved.returncode == 0, saved.stderr
+        assert (outside / "results/baseline/fit.nc/0123456789abcdef/state").read_text() == "saved"
+        crossed = shell(backend, policy, f"printf forged > {other / 'state'}", cwd=project)
+        assert crossed.returncode != 0
+        assert not (other / "state").exists(), "the file was written anyway"
+        allowed = shell(sandbox.Unavailable(), policy, f"printf forged > {other / 'state'}",
+                        cwd=project)
+        assert allowed.returncode == 0
+        assert (other / "state").read_text() == "forged"
+
+
 def test_tempfile_works_inside_the_boundary(
     backend: sandbox.Backend, project: Path
 ) -> None:

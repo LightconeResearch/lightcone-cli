@@ -165,6 +165,38 @@ def test_a_symlinked_input_mounts_at_its_declared_path(root: Path, tmp_path: Pat
         shutil.rmtree(built.tmp_home, ignore_errors=True)
 
 
+def test_a_checkpoint_on_scratch_mounts_at_the_path_the_recipe_is_given(
+    root: Path, tmp_path: Path
+) -> None:
+    """The HPC case again: `.lightcone/checkpoints` is a symlink to a
+    scratch filesystem. The bind's source is the folder there, and its
+    destination the path `LC_CHECKPOINT` names, which the container holds
+    as a folder of its own."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (root / ".lightcone").mkdir()
+    (root / ".lightcone" / "checkpoints").symlink_to(scratch)
+    checkpoint = root / ".lightcone/checkpoints/results/baseline/fit.nc/0123456789abcdef"
+    checkpoint.mkdir(parents=True)
+
+    built = exec_policy(
+        root,
+        env_dir=root / ".lightcone" / "venv",
+        containerized=True,
+        write_dir=root / "results",
+        checkpoint=checkpoint,
+    )
+    try:
+        argv = _backend(root).wrap(built, ["true"])
+        stored = scratch / "results/baseline/fit.nc/0123456789abcdef"
+        assert f"--volume={stored}:{checkpoint}:rw" in argv
+        assert f"--env=LC_CHECKPOINT={checkpoint}" in argv
+    finally:
+        import shutil
+
+        shutil.rmtree(built.tmp_home, ignore_errors=True)
+
+
 def test_the_rootfs_is_read_only_and_labels_are_disabled(root: Path, policy: Policy) -> None:
     """`--read-only`: without it a write outside the declared set
     *succeeds* into the container's ephemeral layer and vanishes, while

@@ -504,7 +504,7 @@ def converge(runtime: Runtime) -> list[str]:
 
 def policy_for(
     runtime: Runtime, read_paths: list[Path], *, write_dir: Path | None = None,
-    use_gpus: bool = False,
+    checkpoint: Path | None = None, use_gpus: bool = False,
 ) -> sandbox.Policy:
     """Build the exec policy for a resolved runtime.
 
@@ -518,6 +518,7 @@ def policy_for(
         runtime: The resolved runtime.
         read_paths: Declared inputs, as :func:`sandbox.exec_policy` takes.
         write_dir: The directory a recipe's output lands in; absent for a probe.
+        checkpoint: The folder a recipe's checkpoint is kept in; absent for a probe.
         use_gpus: Inherit the allocation's CUDA mask; otherwise hide GPUs.
 
     Returns:
@@ -533,6 +534,7 @@ def policy_for(
         env_dir=runtime.env_dir,
         containerized=runtime.mode == "containerized",
         write_dir=write_dir,
+        checkpoint=checkpoint,
         use_gpus=use_gpus,
     )
 

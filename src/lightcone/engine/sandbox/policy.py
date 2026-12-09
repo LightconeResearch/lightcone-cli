@@ -7,11 +7,11 @@ touch; :mod:`~lightcone.engine.sandbox.landlock` and
 The shape it encodes is what a container gives the command, minus the
 container: the project and the declared inputs and the OS baseline
 readable, the in-tree write scope (a recipe's own output directory; a
-probe's ``results/``) and a private scratch scope writable, and only
-the project's own environment plus a versioned utility allowlist
-runnable. What it catches is a command reaching *outside* that set — a
-tool, a library, or a data file that is on this machine and would not be
-in the image.
+probe's ``results/``), a recipe's checkpoint folder and a private
+scratch scope writable, and only the project's own environment plus a
+versioned utility allowlist runnable. What it catches is a command
+reaching *outside* that set — a tool, a library, or a data file that is
+on this machine and would not be in the image.
 
 A read-only tree with one writable directory inside it is the shape all
 three mechanisms express *natively*, which is why it is the shape:
@@ -183,6 +183,7 @@ def exec_policy(
     env_dir: Path | None = None,
     containerized: bool = False,
     write_dir: Path | None = None,
+    checkpoint: Path | None = None,
     use_gpus: bool = False,
 ) -> Policy:
     """Build what a sandboxed command may touch.
@@ -214,6 +215,10 @@ def exec_policy(
             directory holding its output file, shared with the siblings
             declared beside it. Absent for a probe, which has no analysis
             node and gets the project's own ``results/`` whole.
+        checkpoint: The folder a recipe keeps what it needs to carry on
+            from after being stopped, which outlives the run: writable,
+            and named to the command by ``LC_CHECKPOINT``. Absent for a
+            probe, which has none.
         use_gpus: Inherit the allocation's CUDA mask; otherwise hide GPUs.
 
     Returns:
@@ -249,6 +254,10 @@ def exec_policy(
     overlay["CUDA_VISIBLE_DEVICES"] = gpu_mask
     if use_gpus and "CUDA_DEVICE_ORDER" in os.environ:
         overlay["CUDA_DEVICE_ORDER"] = os.environ["CUDA_DEVICE_ORDER"]
+    checkpoints: list[Path] = []
+    if checkpoint is not None:
+        checkpoints.append(checkpoint)
+        overlay["LC_CHECKPOINT"] = str(checkpoint)
     if containerized:
         # Declared spellings, not realpaths — the one shape that keeps
         # its paths unresolved. These become mount *destinations*, and a
@@ -261,7 +270,7 @@ def exec_policy(
                 project, env_dir,
                 *(path.resolve() if path.is_relative_to(project) else path for path in read_paths),
             ]),
-            write=_declared([tmp_home, in_tree_write]),
+            write=_declared([tmp_home, in_tree_write, *checkpoints]),
             execute=(),
             tmp_home=tmp_home,
             env=overlay,
@@ -273,7 +282,8 @@ def exec_policy(
     stdlib = _stdlib_root(python)
     devices = _gpu_device_paths() if use_gpus else ()
     write = _existing([
-        tmp_home, in_tree_write, *_write_roots(project, env_dir, *read_paths), *devices,
+        tmp_home, in_tree_write, *checkpoints, *_write_roots(project, env_dir, *read_paths),
+        *devices,
     ])
     read = _existing(
         [project, env_dir, *read_paths, *stdlib, *(Path(p) for p in _OS_READ_BASELINE)]

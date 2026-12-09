@@ -99,6 +99,38 @@ def test_the_containerized_recipe_mounts_only_that_directory(
         assert project / "results" not in built.write
 
 
+@pytest.mark.parametrize("containerized", [False, True])
+def test_a_recipe_may_write_its_checkpoint_and_is_told_where_it_is(
+    tmp_path: Path, containerized: bool
+) -> None:
+    """The folder outlives the run, outside the run's tree, so the command
+    can find it only through the variable, in either world."""
+    project = tmp_path / "proj"
+    own = project / "results" / "baseline"
+    own.mkdir(parents=True)
+    checkpoint = tmp_path / ".lightcone/checkpoints/results/baseline/first.txt/0123456789abcdef"
+    checkpoint.mkdir(parents=True)
+    with scope(policy_module.exec_policy(
+        project, containerized=containerized, env_dir=project / ".lightcone/venv",
+        write_dir=own, checkpoint=checkpoint,
+    )) as built:
+        assert built.grants(checkpoint / "state", built.write)
+        assert not built.grants(checkpoint.parent / "another", built.write)
+        assert built.env["LC_CHECKPOINT"] == str(checkpoint)
+
+
+@pytest.mark.parametrize("containerized", [False, True])
+def test_a_probe_has_no_checkpoint(tmp_path: Path, containerized: bool) -> None:
+    """A probe makes no result, so there is nothing for it to carry on."""
+    project = tmp_path / "proj"
+    (project / ".lightcone/checkpoints").mkdir(parents=True)
+    with scope(policy_module.exec_policy(
+        project, containerized=containerized, env_dir=project / ".lightcone/venv",
+    )) as built:
+        assert not built.grants(project / ".lightcone/checkpoints", built.write)
+        assert "LC_CHECKPOINT" not in built.env
+
+
 def test_results_is_granted_only_if_it_exists(tmp_path: Path) -> None:
     """Convergence makes it. A policy that made directories would be a
     side effect nobody asked a probe for."""
