@@ -1185,6 +1185,20 @@ def test_each_command_of_a_folder_registration_takes_every_file_at_once(
     assert not [call.args[0] for call in commands.call_args_list if named & set(call.args[0])]
 
 
+def test_each_command_of_a_checkout_folder_registration_takes_every_file_at_once(
+    analysis: Callable[..., Path], producer: Path, archive_ssh: None,
+) -> None:
+    root = analysis(_SPEC)
+    with patch.object(project, "_run", wraps=project._run) as commands:
+        register(root, str(producer), "data/calibration", ssh="archive.test")
+    pinned = {name: key for name, key in dataset.annexed(root).items()
+              if name.startswith("data/calibration/")}
+    assert len(pinned) == 3
+    files = ["cal/dark.fits", "cal/notes.txt", "flat.fits"]
+    named = {*pinned, *pinned.values(), *files, *(str(producer / file) for file in files)}
+    assert not [call.args[0] for call in commands.call_args_list if named & set(call.args[0])]
+
+
 def test_a_file_a_folder_cannot_stage_is_named_and_the_others_stay_staged(
     analysis: Callable[..., Path], night: Path,
 ) -> None:
