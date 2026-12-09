@@ -101,119 +101,183 @@ def _archive_for(
     return folder, remote, address
 
 
-def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[str, str]:
-    if not source.is_file():
-        raise ProjectError(f"no mounted regular file at {source}")
-    here = dataset._configured(root)
-    declared = dataset._declared(root, automatic=False)
-    folder, remote, address = _archive_for(
-        source, dest, ssh, here, sources.archives(dataset.readers(root))
-    )
-    relative = source.relative_to(folder).as_posix()
-    stamp = sources.file_version(source)
-    cache = sources.verification_dir(root)
-    measured = ""
-    if old and not sources.receipt(cache, old, stamp).is_file():
-        # A conflict must leave even the archive's import tree and its shared SSH route alone.
-        # A pin of another hash, DataLad's MD5E say, is checked in the same pass.
-        measured = content.digest_key(source, old)[0]
-    if remote in declared:
-        settings = declared[remote]
-        if settings.get("type") != "directory" or settings.get("importtree") != "yes":
-            raise ProjectError(f"the remote {remote} already names a different source")
-        existing = here.get(remote, {}).get("annex-directory")
-        if existing and Path(existing) != folder:
-            raise ProjectError(f"archive {remote} is already mounted at {existing}")
-    elif remote in here:
-        raise ProjectError(f"the remote {remote} already exists")
-    alias = remote + "-ssh"
-    advertised = declared.get(alias, {})
-    if (
-        address
-        and (alias in here or advertised)
-        and (
-            advertised.get("type") != "rsync"
-            or advertised.get("sameas-uuid") != declared.get(remote, {}).get("uuid")
-        )
-    ):
-        raise ProjectError(f"the remote {alias} already names another source")
-    if not here.get(remote, {}).get("annex-uuid"):
-        setup = (
-            ["enableremote", remote]
-            if remote in declared
-            else ["initremote", remote, "type=directory", "encryption=none", "importtree=yes"]
-        )
-        dataset._git(["annex", *setup, f"directory={folder}"], cwd=root)
-    if remote in declared:
-        (archive,) = (reader for reader in dataset.readers(root) if reader.name == remote)
-        expected = archive.settings()
-        assert expected is not None  # checked as an archive in a folder above
-        dataset.confirm(root, remote, expected)
-    # Directory imports use the preferred-content expression to select files.
-    # git-annex reuses unchanged imports and keeps each file's native version ID.
-    pattern = "include=" + escape(relative).replace(" ", "[[:space:]]")
-    wanted = dataset._git(["annex", "wanted", remote], cwd=root).strip()
-    if pattern not in wanted.split(" or "):
-        dataset._git(["annex", "wanted", remote, " or ".join(filter(None, (wanted, pattern)))],
-                     cwd=root)
-    ref = f"refs/remotes/{remote}/imports:{relative}"
+def _import(
+    root: Path, remote: str, files: list[tuple[str, str, sources.Version]], cache: Path,
+) -> None:
+    """Import an archive's files without their content, unless it names each by its pin.
+
+    Args:
+        root: The project root.
+        remote: The archive.
+        files: Each file's path in the archive, the key it pins now, if any, and its
+            filesystem version.
+        cache: The clone's verification receipts.
+    """
     # An import walks the whole archive folder (measured: 0.9 s for 40,000
     # files). A repeat of a registration whose file this clone verified,
     # and which the import tree already names by its pin, needs none.
-    key = (
-        dataset.keys(root, [ref]).get(ref, "")
-        if old and sources.receipt(cache, old, stamp).is_file()
-        and dataset._git_ok(["rev-parse", "--verify", "-q", f"refs/remotes/{remote}/imports"],
-                            cwd=root)
-        else ""
+    refs = [f"refs/remotes/{remote}/imports:{relative}" for relative, _, _ in files]
+    verified = [ref for ref, (_, old, stamp) in zip(refs, files, strict=True)
+                if old and sources.receipt(cache, old, stamp).is_file()]
+    known = (
+        dataset.keys(root, verified)
+        if verified and dataset._git_ok(
+            ["rev-parse", "--verify", "-q", f"refs/remotes/{remote}/imports"], cwd=root)
+        else {}
     )
-    if key != old or not key:
-        # The pin's own backend where it is a hash, so the archive gives the same key.
+    # The pin's own backend where it is a hash, so the archive gives the same key.
+    # Each backend's files are imported on their own, as one by one they would be.
+    backends: dict[str, list[tuple[str, str, str]]] = {}
+    for ref, (relative, old, _) in zip(refs, files, strict=True):
         backend = (old.split("-", 1)[0]
                    if old and content.key_fields(old)[0] in hashlib.algorithms_available
                    else "SHA256E")
-        dataset._git(
-            ["-c", "annex.largefiles=anything", "-c", "annex.dotfiles=true",
-             "annex", "import", "imports", "--from", remote, "--no-content",
-             f"--backend={backend}"],
-            cwd=root,
-        )
-        key = dataset.keys(root, [ref]).get(ref, "")
-    if not key:
-        raise ProjectError(f"git-annex could not import {relative} from {remote}")
-    alternates: tuple[sources.Route, ...] = ()
-    if old and key != old:
-        digest, size = content.key_sha256(key), content.key_fields(key)[1]
-        assert digest is not None and size is not None  # a native import's key
-        content.verify_key(old, (digest, size))
-        previous = sources.pins(root, [old])[old]
-        if (previous.origins or not previous.routes
-                or any(r.remote != "web" for r in previous.routes)):
-            raise ProjectError(f"{dest} already pins {old} and the archive imported {key}")
-        # Native imports use sized keys. Carry every URL of a previously unsized
-        # web pin to its byte-identical native key, keeping old revisions retrievable.
-        alternates = previous.routes
-    elif not old and remote in declared and not sources.receipt(cache, key, stamp).is_file():
-        # An existing import can reuse its key by filename and mtime.
-        content.verify_key(key, content.digest_file(source))
-    if sources.file_version(source) != stamp:
-        raise ProjectError(f"{source} changed during registration; try again")
-    if address and (advertised.get("rsyncurl") != address
-                    or here.get(alias, {}).get("annex-rsyncurl") != address):
-        setup = (
-            ["enableremote", alias]
-            if advertised
-            else ["initremote", alias, f"--sameas={remote}", "type=rsync",
-                  "importtree=yes", "autoenable=true"]
-        )
-        dataset._git([*dataset.reaching(root), "annex", *setup, f"rsyncurl={address}"], cwd=root)
-    for route in alternates:
-        for url in route.addresses:
-            dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)
-    _record(root, key, remote, relative)
-    if checked := content.key_sha256(key) or measured:
-        sources.remember(sources.receipt(cache, key, stamp), checked)
-    return key, f"archive {remote}" + (f" at {address} (shared read address)" if address else "")
+        backends.setdefault(backend, []).append((ref, relative, old))
+    for backend, group in backends.items():
+        # Directory imports use the preferred-content expression to select files.
+        # git-annex reuses unchanged imports and keeps each file's native version ID.
+        patterns = ["include=" + escape(relative).replace(" ", "[[:space:]]")
+                    for _, relative, _ in group]
+        wanted = dataset._git(["annex", "wanted", remote], cwd=root).strip()
+        if added := [p for p in dict.fromkeys(patterns) if p not in wanted.split(" or ")]:
+            dataset._git(["annex", "wanted", remote, " or ".join(filter(None, (wanted, *added)))],
+                         cwd=root)
+        if any(known.get(ref, "") != old or not old for ref, _, old in group):
+            dataset._git(
+                ["-c", "annex.largefiles=anything", "-c", "annex.dotfiles=true",
+                 "annex", "import", "imports", "--from", remote, "--no-content",
+                 f"--backend={backend}"],
+                cwd=root,
+            )
+
+
+def _mounted(
+    root: Path, files: list[tuple[Path, Path, str]], ssh: str,
+) -> list[tuple[str, str]]:
+    """Register mounted files from their archives, importing each archive once.
+
+    Args:
+        root: The project root.
+        files: Each file's resolved source, its destination and the key it pins now, if any.
+        ssh: Optional advertised SSH host and archive root.
+
+    Returns:
+        Each file's key and the read route registered for it.
+    """
+    here = dataset._configured(root)
+    declared = dataset._declared(root, automatic=False)
+    archived = sources.archives(dataset.readers(root))
+    cache = sources.verification_dir(root)
+    # Each file goes to the archive a registration of it alone would choose after
+    # those before it, which would have mounted and advertised theirs.
+    chosen = {name: dict(settings) for name, settings in here.items()}
+    archives: dict[str, tuple[Path, str]] = {}
+    mounts = []
+    for source, dest, old in files:
+        if not source.is_file():
+            raise ProjectError(f"no mounted regular file at {source}")
+        folder, remote, address = _archive_for(source, dest, ssh, chosen, archived)
+        if archives.setdefault(remote, (folder, address))[0] != folder:
+            raise ProjectError(f"archive {remote} is already mounted at {archives[remote][0]}")
+        chosen.setdefault(remote, {}).setdefault("annex-directory", str(folder))
+        if address:
+            archived.append(sources.Archive(remote, "", folder, address))
+        stamp = sources.file_version(source)
+        measured = ""
+        if old and not sources.receipt(cache, old, stamp).is_file():
+            # A conflict must leave even the archive's import tree and its shared SSH route
+            # alone. A pin of another hash, DataLad's MD5E say, is checked in the same pass.
+            measured = content.digest_key(source, old)[0]
+        mounts.append((remote, source.relative_to(folder).as_posix(), stamp, measured))
+    for remote, (folder, address) in archives.items():
+        if remote in declared:
+            settings = declared[remote]
+            if settings.get("type") != "directory" or settings.get("importtree") != "yes":
+                raise ProjectError(f"the remote {remote} already names a different source")
+            existing = here.get(remote, {}).get("annex-directory")
+            if existing and Path(existing) != folder:
+                raise ProjectError(f"archive {remote} is already mounted at {existing}")
+        elif remote in here:
+            raise ProjectError(f"the remote {remote} already exists")
+        alias = remote + "-ssh"
+        advertised = declared.get(alias, {})
+        if (
+            address
+            and (alias in here or advertised)
+            and (
+                advertised.get("type") != "rsync"
+                or advertised.get("sameas-uuid") != declared.get(remote, {}).get("uuid")
+            )
+        ):
+            raise ProjectError(f"the remote {alias} already names another source")
+    for remote, (folder, _) in archives.items():
+        if not here.get(remote, {}).get("annex-uuid"):
+            setup = (
+                ["enableremote", remote]
+                if remote in declared
+                else ["initremote", remote, "type=directory", "encryption=none", "importtree=yes"]
+            )
+            dataset._git(["annex", *setup, f"directory={folder}"], cwd=root)
+        if remote in declared:
+            (archive,) = (reader for reader in dataset.readers(root) if reader.name == remote)
+            expected = archive.settings()
+            assert expected is not None  # checked as an archive in a folder above
+            dataset.confirm(root, remote, expected)
+        _import(root, remote, [(relative, old, stamp) for (_, _, old), (owner, relative, stamp, _)
+                               in zip(files, mounts, strict=True) if owner == remote], cache)
+    refs = [f"refs/remotes/{remote}/imports:{relative}" for remote, relative, _, _ in mounts]
+    imported = dataset.keys(root, refs)
+    alternates: list[tuple[sources.Route, ...]] = []
+    for (source, dest, old), (remote, relative, stamp, _), ref in zip(files, mounts, refs,
+                                                                      strict=True):
+        key = imported.get(ref, "")
+        if not key:
+            raise ProjectError(f"git-annex could not import {relative} from {remote}")
+        carried: tuple[sources.Route, ...] = ()
+        if old and key != old:
+            digest, size = content.key_sha256(key), content.key_fields(key)[1]
+            assert digest is not None and size is not None  # a native import's key
+            content.verify_key(old, (digest, size))
+            previous = sources.pins(root, [old])[old]
+            if (previous.origins or not previous.routes
+                    or any(r.remote != "web" for r in previous.routes)):
+                raise ProjectError(f"{dest} already pins {old} and the archive imported {key}")
+            # Native imports use sized keys. Carry every URL of a previously unsized
+            # web pin to its byte-identical native key, keeping old revisions retrievable.
+            carried = previous.routes
+        elif not old and remote in declared and not sources.receipt(cache, key, stamp).is_file():
+            # An existing import can reuse its key by filename and mtime.
+            content.verify_key(key, content.digest_file(source))
+        if sources.file_version(source) != stamp:
+            raise ProjectError(f"{source} changed during registration; try again")
+        alternates.append(carried)
+    for remote, (_, address) in archives.items():
+        alias = remote + "-ssh"
+        advertised = declared.get(alias, {})
+        if address and (advertised.get("rsyncurl") != address
+                        or here.get(alias, {}).get("annex-rsyncurl") != address):
+            setup = (
+                ["enableremote", alias]
+                if advertised
+                else ["initremote", alias, f"--sameas={remote}", "type=rsync",
+                      "importtree=yes", "autoenable=true"]
+            )
+            dataset._git([*dataset.reaching(root), "annex", *setup, f"rsyncurl={address}"],
+                         cwd=root)
+    routes = []
+    for ref, carried, (remote, relative, stamp, measured) in zip(refs, alternates, mounts,
+                                                                  strict=True):
+        key = imported[ref]
+        for route in carried:
+            for url in route.addresses:
+                dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)
+        _record(root, key, remote, relative)
+        if checked := content.key_sha256(key) or measured:
+            sources.remember(sources.receipt(cache, key, stamp), checked)
+        address = archives[remote][1]
+        routes.append((key, f"archive {remote}"
+                       + (f" at {address} (shared read address)" if address else "")))
+    return routes
 
 
 def _producer(root: Path, checkout: Path, file: str, key: str, ssh: str) -> str:
@@ -405,7 +469,7 @@ def register(
                     raise ProjectError(f"{name} pins {old}; the producer pins {key}")
                 route = _producer(root, checkout, file, key, ssh)
             else:
-                key, route = _mounted(root, local.resolve(), dest, old, ssh)
+                ((key, route),) = _mounted(root, [(local.resolve(), dest, old)], ssh)
         if line:
             _append_rule(root, attrs, line)
         if not old and not (remote_url and not sha256):
