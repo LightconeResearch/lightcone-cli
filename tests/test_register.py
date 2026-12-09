@@ -1169,3 +1169,33 @@ def test_an_empty_folder_is_refused(analysis: Callable[..., Path], tmp_path: Pat
     (empty / ".git/HEAD").write_text("ref: refs/heads/main\n")
     with pytest.raises(ProjectError, match="no file to register"):
         register(root, str(empty), "data/empty")
+
+
+def test_each_command_of_a_folder_registration_takes_every_file_at_once(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    """A command per file costs git-annex's start-up thousands of times over."""
+    root = analysis(_SPEC)
+    with patch.object(project, "_run", wraps=project._run) as commands:
+        register(root, str(night), "data/survey/night")
+    pinned = {name: key for name, key in dataset.annexed(root).items()
+              if name.startswith("data/survey/night/")}
+    assert len(pinned) == len(_NIGHT)
+    named = {*pinned, *pinned.values(), *(str(night / file) for file in _NIGHT)}
+    assert not [call.args[0] for call in commands.call_args_list if named & set(call.args[0])]
+
+
+def test_a_file_a_folder_cannot_stage_is_named_and_the_others_stay_staged(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    root = analysis(_SPEC)
+    closed = root / "data/survey/night/sub"
+    closed.mkdir(parents=True)
+    closed.chmod(0o555)
+    try:
+        with pytest.raises(ProjectError, match=r"could not stage data/survey/night/sub/deep/"):
+            register(root, str(night), "data/survey/night")
+    finally:
+        closed.chmod(0o755)
+    assert dataset.status(root) == [("A ", "data/survey/night/.notes"),
+                                    ("A ", "data/survey/night/raw.fits")]

@@ -18,7 +18,7 @@ import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from glob import escape
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from lightcone.engine import content, dataset, project, sources
@@ -36,23 +36,29 @@ def _ssh(value: str, folder: Path) -> tuple[str, str]:
     return host, path if sep else str(folder)
 
 
-def _attribute(root: Path, name: str) -> str:
-    """The literal rule this path needs, including on projects with a size threshold."""
+def _attribute(root: Path, names: list[str]) -> list[str]:
+    """The literal rule each path needs, including on projects with a size threshold."""
+    given: dict[str, list[str]] = {name: [] for name in names}
     for options in ([], ["--cached"]):
         attrs = dataset._git(
-            ["check-attr", *options, "-z", "filter", "annex.largefiles", "--", name], cwd=root
-        )
-        if attrs.split("\0")[2::3] != ["annex", "anything"]:
-            break
-    else:
-        return ""
-    # Write beside the pin so a nested attributes file cannot take precedence.
-    pattern = re.sub(r"([*?\[\\])", r"\\\1", "/" + Path(name).name)
-    return json.dumps(pattern, ensure_ascii=False) + " filter=annex annex.largefiles=anything\n"
+            ["check-attr", *options, "-z", "--stdin", "filter", "annex.largefiles"],
+            cwd=root,
+            stdin="".join(f"{name}\0" for name in names),
+        ).split("\0")
+        for name, _, value in zip(attrs[::3], attrs[1::3], attrs[2::3]):
+            given[name].append(value)
+    rules = []
+    for name in names:
+        # Write beside the pin so a nested attributes file cannot take precedence.
+        pattern = re.sub(r"([*?\[\\])", r"\\\1", "/" + Path(name).name)
+        rules.append("" if given[name] == ["annex", "anything"] * 2 else
+                     json.dumps(pattern, ensure_ascii=False)
+                     + " filter=annex annex.largefiles=anything\n")
+    return rules
 
 
 def _append_rule(root: Path, attr: Path, line: str) -> None:
-    """Append just the rule to both copies, preserving staged and unstaged edits."""
+    """Append just the rules to both copies, preserving staged and unstaged edits."""
     name = attr.relative_to(root).as_posix()
     indexed = dataset._ask(["show", f":{name}"], cwd=root) or ""
     contents = indexed + ("" if not indexed or indexed.endswith("\n") else "\n") + line
@@ -68,11 +74,26 @@ def _append_rule(root: Path, attr: Path, line: str) -> None:
     dataset._git(["update-index", "--add", "--cacheinfo", mode or "100644", blob, name], cwd=root)
 
 
-def _record(root: Path, key: str, remote: str, relative: str) -> None:
-    origin = json.dumps((remote, relative), ensure_ascii=False, separators=(",", ":"))
-    command = ["annex", "metadata", "--key", key]
-    if origin not in dataset._git([*command, "--get", "lc-source"], cwd=root).splitlines():
-        dataset._git([*command, "-s", f"lc-source+={origin}"], cwd=root)
+def _record(root: Path, origins: list[tuple[str, str, str]]) -> None:
+    """Add each key's remote and its path there to the sources of that key."""
+    added: dict[str, list[str]] = {}
+    for key, remote, relative in origins:
+        added.setdefault(key, []).append(
+            json.dumps((remote, relative), ensure_ascii=False, separators=(",", ":"))
+        )
+    command = ["annex", "metadata", "--batch", "--json"]
+    asked = dataset._git(command, cwd=root,
+                         stdin="".join(json.dumps({"key": key}) + "\n" for key in added))
+    known = {item["key"]: item["fields"].get("lc-source", [])
+             for item in map(json.loads, filter(None, asked.splitlines()))}
+    # Given in a batch, a field takes the values given: the known ones are given again.
+    changed = {key: [*known[key], *(v for v in dict.fromkeys(values) if v not in known[key])]
+               for key, values in added.items() if not set(values) <= set(known[key])}
+    if changed:
+        dataset._git(command, cwd=root, stdin="".join(
+            json.dumps({"key": key, "fields": {"lc-source": values}}) + "\n"
+            for key, values in changed.items()
+        ))
 
 
 def _archive_for(
@@ -308,14 +329,14 @@ def _mounted(
             )
             dataset._git([*dataset.reaching(root), "annex", *setup, f"rsyncurl={address}"],
                          cwd=root)
+    _record(root, [(imported[ref], remote, relative)
+                   for ref, (remote, relative, _, _) in zip(refs, mounts, strict=True)])
     routes = []
-    for ref, carried, (remote, relative, stamp, measured) in zip(refs, alternates, mounts,
-                                                                  strict=True):
+    for ref, carried, (remote, _, stamp, measured) in zip(refs, alternates, mounts, strict=True):
         key = imported[ref]
         for route in carried:
             for url in route.addresses:
                 dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)
-        _record(root, key, remote, relative)
         if checked := content.key_sha256(key) or measured:
             sources.remember(sources.receipt(cache, key, stamp), checked)
         address = archives[remote][1]
@@ -378,7 +399,7 @@ def _producer(root: Path, checkout: Path, file: str, key: str, ssh: str) -> str:
     uuid = dataset._declared(root)[remote]["uuid"]
     if uuid not in {copy["uuid"] for copy in dataset.whereis(root, [key]).get(key, [])}:
         dataset._git(["annex", "setpresentkey", key, uuid, "1"], cwd=root)
-    _record(root, key, remote, file)
+    _record(root, [(key, remote, file)])
     return address
 
 
@@ -398,6 +419,103 @@ def _url(root: Path, url: str, dest: str, old: str, trusted: str) -> str:
         cwd=root,
     )
     return dataset._git(["annex", "lookupkey", "--", dest], cwd=root).strip()
+
+
+def _local(
+    root: Path, files: list[str], names: list[str], olds: list[str], ssh: str,
+    links: set[str], folder: Path | None, walked: bool,
+) -> list[tuple[str, str]]:
+    """Register each local file's read route: its producer's annex where a checkout
+    commits it, otherwise its archive.
+
+    Args:
+        root: The project root.
+        files: Each file as given.
+        names: Each one's destination.
+        olds: The key each destination pins now, if any.
+        ssh: Optional advertised SSH host and archive or annex root.
+        links: The files a checkout commits as links, which have to be annexed.
+        folder: The folder registered, whose files these all are, if one was.
+        walked: Whether that folder's files are what is on disk there.
+
+    Returns:
+        Each file's key and the read route registered for it.
+    """
+    found = []
+    checkouts: dict[Path, Path | None] = {}
+    for file in files:
+        local = (root / file).absolute()
+        local = local.parent.resolve() / local.name
+        if local.is_relative_to(root):
+            raise ProjectError(f"{local} is inside the project; register an external source")
+        if local.parent not in checkouts:
+            repository = (
+                dataset._ask(["rev-parse", "--show-toplevel"], cwd=local.parent)
+                if local.parent.is_dir()
+                else None
+            )
+            checkouts[local.parent] = Path(repository.strip()) if repository else None
+        found.append(local)
+    pinned: dict[Path, tuple[Path, str]] = {}
+    for checkout in dict.fromkeys(filter(None, checkouts.values())):
+        committed = [local for local in found
+                     if checkouts[local.parent] == checkout and local.is_relative_to(checkout)]
+        commit = dataset._ask(["rev-parse", "--verify", "HEAD"], cwd=checkout)
+        if committed and commit:
+            # Ask our initialized annex about the producer's commit. Running
+            # git-annex in a plain clone would initialize and modify that clone.
+            objects = dataset._git(
+                ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
+                cwd=checkout,
+            ).strip()
+            env = project.child_env()
+            alternates = [json.dumps(objects, ensure_ascii=False)]
+            if previous := env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+                alternates.append(previous)
+            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(alternates)
+            looked = project._run(
+                ["git", "annex", "lookupkey", "--ref", "--batch", "-z"],
+                cwd=root,
+                env=env,
+                stdin="".join(f"{commit.strip()}:{local.relative_to(checkout).as_posix()}\0"
+                              for local in committed),
+            )
+            if looked.returncode == 0:
+                pinned.update((local, (checkout, key)) for local, key
+                              in zip(committed, looked.stdout.splitlines(), strict=True) if key)
+    for file, local in zip(files, found, strict=True):
+        if file in links and local not in pinned:
+            raise ProjectError(f"{local} is a link git keeps, not an annexed file")
+    routes: dict[int, tuple[str, str]] = {}
+    produced: list[int] = []
+    mounted: dict[int, tuple[Path, Path, str]] = {}
+    for index, (local, name, old) in enumerate(zip(found, names, olds, strict=True)):
+        if local in pinned:
+            if old and pinned[local][1] != old:
+                raise ProjectError(f"{name} pins {old}; the producer pins {pinned[local][1]}")
+            produced.append(index)
+        else:
+            mounted[index] = (local.resolve(), Path(name), old)
+    if produced and mounted and ":" in ssh:
+        # One path cannot be both the producer's annex and the folder's archive.
+        raise ProjectError(
+            f"the files of {folder} are read both from the producer's annex and from "
+            "the folder itself: give --ssh HOST alone, and each read address is "
+            "taken from its own path"
+        )
+    if mounted:
+        # One pattern selects a folder's files where all of them are read there,
+        # and they are all of what is on disk there.
+        whole = walked and len(mounted) == len(files)
+        routes.update(zip(mounted, _mounted(root, list(mounted.values()), ssh, folder, whole),
+                          strict=True))
+    # After the archive: a producer's declaration takes a name no remote has, where
+    # an archive's refuses one a producer of the same folder took.
+    for index in produced:
+        checkout, key = pinned[found[index]]
+        file = found[index].relative_to(checkout).as_posix()
+        routes[index] = key, _producer(root, checkout, file, key, ssh)
+    return [routes[index] for index in range(len(files))]
 
 
 def _files(folder: Path) -> list[str]:
@@ -452,38 +570,55 @@ def _committed(folder: Path) -> tuple[list[str], set[str]]:
     return sorted(files), links
 
 
-def _vacant(root: Path, name: str) -> tuple[str, str, Path]:
-    """Refuse a destination that is occupied, edited or ignored, or whose rule cannot be added.
+def _vacant(root: Path, names: list[str], scope: str) -> list[tuple[str, str, Path]]:
+    """Refuse every destination that is occupied, edited or ignored, or whose rule cannot
+    be added, before any is staged.
+
+    Args:
+        root: The project root.
+        names: The destinations.
+        scope: The destination named, a folder that holds them all for a folder.
 
     Returns:
-        The key it pins now, if any, the attributes rule it needs, if any, and the
-        attributes file that rule goes in.
+        For each, the key it pins now, if any, the attributes rule it needs, if any, and
+        the attributes file that rule goes in.
     """
-    dest = Path(name)
-    old = dataset.keys(root, [f":{name}"]).get(f":{name}", "")
-    changes = dataset.status(root, [name], untracked_files=True)
-    if (
-        any(code not in ("A ",) for code, _ in changes)
-        or not old
-        and (
-            os.path.lexists(root / dest)
-            or dataset._git(["--literal-pathspecs", "ls-files", "--", name], cwd=root).strip()
-        )
-    ):
-        raise ProjectError(f"{name} is occupied or has local edits")
-    if rule := dataset.ignore_rule(root, name):
-        raise ProjectError(f"{name} is ignored by {rule}")
-    line = _attribute(root, name)
-    attrs = root / dest.parent / ".gitattributes"
-    if line and (
-        attrs.is_symlink()
-        or dataset._git(
-            ["--literal-pathspecs", "ls-files", "--unmerged", "--", str(attrs)],
-            cwd=root,
-        )
-    ):
-        raise ProjectError(f"cannot add a rule to the linked or unmerged {attrs}")
-    return old, line, attrs
+    wanted = set(names)
+    edited: set[str] = set()
+    tracked: set[str] = set()
+    # What git lists at a destination, or under it as a folder, is at that destination.
+    for code, path in dataset.status(root, [scope], untracked_files=True):
+        if code != "A ":
+            edited.update({path, *map(str, PurePosixPath(path).parents)} & wanted)
+    indexed = set(filter(None, dataset._git(
+        ["--literal-pathspecs", "ls-files", "-z", "--", scope], cwd=root).split("\0")))
+    for path in indexed:
+        tracked.update({path, *map(str, PurePosixPath(path).parents)} & wanted)
+    olds = dataset.keys(root, [f":{name}" for name in names if name in indexed])
+    for name in names:
+        if name in edited or not olds.get(f":{name}") and (
+            os.path.lexists(root / name) or name in tracked
+        ):
+            raise ProjectError(f"{name} is occupied or has local edits")
+    # NUL-separated and on stdin: a folder holds more paths than a command line.
+    # `check-ignore` takes `-z` no other way.
+    ignored = project._run(
+        ["git", "check-ignore", "-v", "-z", "--no-index", "--stdin"],
+        cwd=root,
+        stdin="".join(f"{name}\0" for name in names),
+    ).stdout.split("\0")
+    if len(ignored) >= 4:
+        rules, number, pattern, name = ignored[:4]
+        raise ProjectError(f"{name} is ignored by {rules}:{number}:{pattern}")
+    lines = _attribute(root, names)
+    attrs = [root / Path(name).parent / ".gitattributes" for name in names]
+    for file in dict.fromkeys(file for file, line in zip(attrs, lines, strict=True) if line):
+        if file.is_symlink() or dataset._git(
+            ["--literal-pathspecs", "ls-files", "--unmerged", "--", str(file)], cwd=root,
+        ):
+            raise ProjectError(f"cannot add a rule to the linked or unmerged {file}")
+    return [(olds.get(f":{name}", ""), line, file)
+            for name, line, file in zip(names, lines, attrs, strict=True)]
 
 
 def register(
@@ -565,84 +700,39 @@ def register(
             "lock directory."
         ) from None
     try:
-        checked = [_vacant(root, name) for name in names]
-        found = []
-        for at in [] if remote_url else [at for at, _ in pairs]:
-            local = (root / at).absolute()
-            local = local.parent.resolve() / local.name
-            if local.is_relative_to(root):
-                raise ProjectError(f"{local} is inside the project; register an external source")
-            repository = (
-                dataset._ask(["rev-parse", "--show-toplevel"], cwd=local.parent)
-                if local.parent.is_dir()
-                else None
-            )
-            checkout = Path(repository.strip()) if repository else None
-            file, key = "", ""
-            if checkout and local.is_relative_to(checkout):
-                file = local.relative_to(checkout).as_posix()
-                commit = dataset._ask(["rev-parse", "--verify", "HEAD"], cwd=checkout)
-                if commit:
-                    # Ask our initialized annex about the producer's commit. Running
-                    # git-annex in a plain clone would initialize and modify that clone.
-                    objects = dataset._git(
-                        ["rev-parse", "--path-format=absolute", "--git-path", "objects"],
-                        cwd=checkout,
-                    ).strip()
-                    env = project.child_env()
-                    alternates = [json.dumps(objects, ensure_ascii=False)]
-                    if previous := env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"):
-                        alternates.append(previous)
-                    env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(alternates)
-                    key = project._run(
-                        ["git", "annex", "lookupkey", "--ref", f"{commit.strip()}:{file}"],
-                        cwd=root,
-                        env=env,
-                    ).stdout.strip()
-            if at in links and not (key and checkout):
-                raise ProjectError(f"{local} is a link git keeps, not an annexed file")
-            found.append((local, checkout, file, key))
-        routes: dict[int, tuple[str, str]] = {}
-        if remote_url:
-            routes[0] = _url(root, source, names[0], checked[0][0], sha256), source
-        produced: list[tuple[int, Path, str, str]] = []
-        mounted: dict[int, tuple[Path, Path, str]] = {}
-        for index, (local, checkout, file, key) in enumerate(found):
-            name, (old, _, _) = names[index], checked[index]
-            if key and checkout:
-                if old and key != old:
-                    raise ProjectError(f"{name} pins {old}; the producer pins {key}")
-                produced.append((index, checkout, file, key))
-            else:
-                mounted[index] = (local.resolve(), Path(name), old)
-        if produced and mounted and ":" in ssh:
-            # One path cannot be both the producer's annex and the folder's archive.
-            raise ProjectError(
-                f"the files of {given} are read both from the producer's annex and from "
-                "the folder itself: give --ssh HOST alone, and each read address is "
-                "taken from its own path"
-            )
-        if mounted:
-            # One pattern selects a folder's files where all of them are read there,
-            # and they are all of what is on disk there.
-            whole = walked and len(mounted) == len(pairs)
-            routes.update(zip(mounted, _mounted(root, list(mounted.values()), ssh, folder, whole),
-                              strict=True))
-        # After the archive: a producer's declaration takes a name no remote has, where
-        # an archive's refuses one a producer of the same folder took.
-        for index, checkout, file, key in produced:
-            routes[index] = key, _producer(root, checkout, file, key, ssh)
-        lines = []
-        for index, (name, (old, line, attrs)) in enumerate(zip(names, checked, strict=True)):
-            key, route = routes[index]
+        checked = _vacant(root, names, Path(path).as_posix())
+        routes = (
+            [(_url(root, source, names[0], checked[0][0], sha256), source)] if remote_url
+            else _local(root, [at for at, _ in pairs], names, [old for old, _, _ in checked],
+                        ssh, links, folder, walked)
+        )
+        rules: dict[Path, str] = {}
+        for _, line, attrs in checked:
             if line:
-                _append_rule(root, attrs, line)
-            if not old and not (remote_url and not sha256):
-                dataset._git(["annex", "fromkey", "--force", "--", key, name], cwd=root)
-            elif old and old != key:
+                rules[attrs] = rules.get(attrs, "") + line
+        for attrs, line in rules.items():
+            _append_rule(root, attrs, line)
+        made = [(key, name) for name, (old, _, _), (key, _) in zip(names, checked, routes,
+                                                                    strict=True)
+                if not old and not (remote_url and not sha256)]
+        if made:
+            answers = dataset._run(
+                ["annex", "fromkey", "--force", "--batch", "-z", "--json",
+                 "--json-error-messages"],
+                cwd=root,
+                stdin="".join(f"{key} {name}\0" for key, name in made),
+            )
+            for answer in map(json.loads, filter(None, answers.stdout.splitlines())):
+                if not answer["success"]:
+                    raise ProjectError(f"could not stage {answer['file']}: "
+                                       + " ".join(answer["error-messages"]))
+            if answers.returncode:
+                raise ProjectError(f"`git annex fromkey` failed:\n{answers.stderr.strip()}")
+        for name, (old, _, _), (key, _) in zip(names, checked, routes, strict=True):
+            if old and old != key:
                 dataset._git(["annex", "rekey", "--force", "--", name, key], cwd=root)
-            lines.append(f"{name}  {key}  {route}")
-        return "\n".join(lines)
+        return "\n".join(f"{name}  {key}  {route}"
+                         for name, (key, route) in zip(names, routes, strict=True))
     except (OSError, ValueError) as error:
         raise ProjectError(str(error)) from error
     finally:
