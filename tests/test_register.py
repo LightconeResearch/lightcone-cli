@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -66,6 +67,26 @@ def exposure(tmp_path: Path) -> Path:
     source.parent.mkdir(parents=True)
     source.write_bytes(b"exposure\n")
     return source
+
+
+@pytest.fixture
+def night(exposure: Path) -> Path:
+    """The exposure's folder, with nested and hidden files beside a link, a named
+    pipe and what a repository keeps of its own, none of which is a file of it."""
+    folder = exposure.parent
+    (folder / "sub/deep").mkdir(parents=True)
+    (folder / "sub/flat.fits").write_bytes(b"flat\n")
+    (folder / "sub/deep/dark [1].fits").write_bytes(b"dark\n")
+    (folder / ".notes").write_bytes(b"seeing 0.8\n")
+    (folder / "alias.fits").symlink_to("raw.fits")
+    os.mkfifo(folder / "pipe")
+    (folder / ".git").mkdir()
+    (folder / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    (folder / "sub/.git").write_text("gitdir: elsewhere\n")
+    return folder
+
+
+_NIGHT = [".notes", "raw.fits", "sub/deep/dark [1].fits", "sub/flat.fits"]
 
 
 @pytest.fixture
@@ -964,3 +985,125 @@ def test_a_retried_probe_shows_only_the_files_it_still_verifies(
         assert any(note.startswith(f"{_PATH} is unavailable") for note in outcome.notes)
     else:
         assert outcome.returncode == 0
+
+
+def test_a_folder_pins_each_file_as_registering_it_alone_would(
+    analysis: Callable[..., Path], night: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = analysis(_SPEC)
+    alone = clone_of(root, tmp_path)
+    monkeypatch.chdir(root)
+    result = CliRunner().invoke(main, ["register", str(night), "data/survey/night"])
+    assert result.exit_code == 0, result.output
+    names = [f"data/survey/night/{file}" for file in _NIGHT]
+    assert [line.split("  ")[0] for line in result.output.splitlines()] == names
+    for file, name in zip(_NIGHT, names, strict=True):
+        register(alone, str(night / file), name)
+    pinned = {name: key for name, key in dataset.annexed(root).items() if name in names}
+    assert sorted(pinned) == names
+    assert pinned == {name: key for name, key in dataset.annexed(alone).items() if name in names}
+    assert dataset.status(root) == [("A ", name) for name in names]
+    assert sorted(dataset.annexed(root, "survey/imports")) == [f"night/{file}" for file in _NIGHT]
+    found = sources.pins(root, pinned.values())
+    assert found == sources.pins(alone, pinned.values())
+    assert [found[pinned[name]].mounts for name in names] == [(night / file,) for file in _NIGHT]
+
+
+def test_a_folder_in_an_archive_is_imported_once_by_one_pattern(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    """An import matches every file of the archive against each pattern."""
+    root = analysis(_SPEC)
+    with patch.object(dataset, "_run", wraps=dataset._run) as commands:
+        register(root, str(night / "sub"), "data/survey/night/sub")
+    assert len([call for call in commands.call_args_list if "import" in call.args[0]]) == 1
+    assert dataset._git(["annex", "wanted", "survey"], cwd=root).strip() == "include=night/sub/*"
+    assert sorted(dataset.annexed(root, "survey/imports")) == [
+        "night/sub/deep/dark [1].fits", "night/sub/flat.fits",
+    ]
+    register(root, str(night / "raw.fits"), _PATH)
+    assert dataset._git(["annex", "wanted", "survey"], cwd=root).strip() == (
+        "include=night/sub/* or include=night/raw.fits"
+    )
+
+
+@pytest.mark.parametrize("dest", ["inputs/runs", "data"])
+def test_a_folder_of_subfolders_is_one_archive_imported_once(
+    analysis: Callable[..., Path], tmp_path: Path, dest: str,
+) -> None:
+    """A file no mount or `data/<name>` claims is read from the folder registered, not
+    from its own: an archive for each subfolder would be thousands of them. Registered
+    into `data/` itself, each file's `data/<name>` is a subfolder, which claims nothing."""
+    root = analysis(_SPEC)
+    runs = tmp_path / "archive/runs"
+    fits = [f"fit-{name}/chain.nc" for name in "abc"]
+    for fit in fits:
+        (runs / fit).parent.mkdir(parents=True)
+        (runs / fit).write_text(f"{fit}\n")
+    with patch.object(dataset, "_run", wraps=dataset._run) as commands:
+        register(root, str(runs), dest)
+    assert len([call for call in commands.call_args_list if "import" in call.args[0]]) == 1
+    (archive,) = sources.archives(dataset.readers(root))
+    assert archive.name == "runs" and archive.mounted == runs.resolve()
+    assert dataset._git(["annex", "wanted", "runs"], cwd=root).strip() == "include=*"
+    assert sorted(dataset.annexed(root, "runs/imports")) == fits
+    assert sorted(dataset.annexed(root)) == [f"{dest}/{fit}" for fit in fits]
+
+
+def test_a_folder_stages_nothing_where_one_destination_is_occupied(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    root = analysis(_SPEC)
+    taken = root / "data/survey/night/sub/flat.fits"
+    taken.parent.mkdir(parents=True)
+    taken.write_text("my own flat")
+    with pytest.raises(ProjectError, match="data/survey/night/sub/flat.fits is occupied"):
+        register(root, str(night), "data/survey/night")
+    assert dataset.status(root, untracked_files=True) == [("??", "data/survey/night/sub/flat.fits")]
+    assert not dataset._declared(root, automatic=False)
+    assert not (root / ".git/lc-registering").exists()
+
+
+def test_a_folder_names_the_file_whose_bytes_its_pin_does_not_name(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    root = analysis(_SPEC)
+    register(root, str(night), "data/survey/night")
+    forged = night / "sub/flat.fits"
+    forged.write_bytes(b"flaT\n")
+    with pytest.raises(ProjectError, match=f"^{re.escape(str(forged))}: content does not match"):
+        register(root, str(night), "data/survey/night")
+
+
+def test_a_folder_in_a_producer_checkout_pins_each_committed_key(
+    analysis: Callable[..., Path], archive_ssh: None, tmp_path: Path,
+) -> None:
+    root = analysis(_SPEC)
+    producer = tmp_path / "producer"
+    (producer / "cal").mkdir(parents=True)
+    dataset.init_git(producer)
+    for k, v in (("user.name", "Producer"), ("user.email", "producer@example.org"),
+                 ("annex.addunlocked", "true")):
+        dataset._git(["config", k, v], cwd=producer)
+    dataset.init_annex(producer)
+    (producer / "flat.fits").write_bytes(b"flat")
+    (producer / "cal/dark.fits").write_bytes(b"dark")
+    dataset._git(["annex", "add", "."], cwd=producer)
+    dataset._git(["commit", "-qm", "calibration"], cwd=producer)
+    register(root, str(producer), "data/calibration", ssh=f"archive.test:{producer}")
+    committed = dataset.annexed(producer, "HEAD")
+    assert {name: key for name, key in dataset.annexed(root).items()
+            if name.startswith("data/")} == {f"data/calibration/{f}": committed[f]
+                                             for f in ("cal/dark.fits", "flat.fits")}
+    (reader,) = dataset.readers(root)
+    assert not reader.imported and reader.address == f"ssh://archive.test{producer}"
+
+
+def test_an_empty_folder_is_refused(analysis: Callable[..., Path], tmp_path: Path) -> None:
+    root = analysis(_SPEC)
+    empty = tmp_path / "empty"
+    (empty / ".git").mkdir(parents=True)
+    (empty / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    (empty / "elsewhere").symlink_to(root / "astra.yaml")
+    with pytest.raises(ProjectError, match="no file to register"):
+        register(root, str(empty), "data/empty")
