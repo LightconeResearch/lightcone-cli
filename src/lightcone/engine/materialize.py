@@ -398,6 +398,7 @@ def materialize(
                 runtime=runtime,
                 hashed=hashed,
                 external=external,
+                checkpoints=root / worker.CHECKPOINTS,
             )
             pending: dict[ResultId, Any] = {}
             handles = []

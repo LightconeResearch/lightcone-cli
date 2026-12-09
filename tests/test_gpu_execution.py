@@ -37,6 +37,7 @@ def project(analysis: Callable[..., Path]) -> tuple[Path, plan.Task, worker.RunC
         commit=dataset.head(root),
         runtime=container.runtime_for_run(root, build=False),
         external={},
+        checkpoints=root / worker.CHECKPOINTS,
     )
     return root, task, context
 

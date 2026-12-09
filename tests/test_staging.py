@@ -390,7 +390,8 @@ def test_a_second_attempt_never_races_an_attempt_without_a_report(root: Path) ->
         runtime = container.runtime_for_run(root, build=False).at(tree.root)
         result = worker.materialize(
             tree.root, task, graph.checked.statuses[task.id], None,
-            worker.RunContext("unused", tree.commit, runtime, {}), False,
+            worker.RunContext("unused", tree.commit, runtime, {}, root / worker.CHECKPOINTS),
+            False,
         )
         assert result.status == "failed" and "earlier attempt" in result.reason
         assert not task.path.exists()

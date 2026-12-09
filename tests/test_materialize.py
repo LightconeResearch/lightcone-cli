@@ -866,6 +866,40 @@ def test_a_failing_recipe_commits_nothing_and_leaves_the_tree_clean(
     assert not dataset.status(root)
 
 
+#: How `first` is made when its recipe, the first time, saves its word in
+#: its checkpoint and stops, and the next time finishes from it.
+_STOPS_ONCE = (
+    'if test -e "$LC_CHECKPOINT/half"; then cat "$LC_CHECKPOINT/half" > {output}; '
+    'else echo {decisions.method} > "$LC_CHECKPOINT/half"; exit 3; fi'
+)
+
+#: Where `first`'s checkpoint is kept, from the project root.
+_KEPT = ".lightcone/checkpoints/results/baseline/first.txt"
+
+
+def test_a_checkpoint_outlives_the_run_and_the_next_run_finishes_from_it(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A run's checkout goes with it, so a checkpoint is kept in the
+    project, where git ignores it: the tree stays clean, and the next run,
+    in a checkout of its own, finishes from it."""
+    root = analysis(CHAIN.replace("echo {decisions.method} > {output}", _STOPS_ONCE))
+
+    stopped = engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
+
+    assert stopped.failed == ["first#baseline"]
+    assert any(f"its checkpoint is kept at {_KEPT}" in line for line in stopped.warnings)
+    (saved,) = (root / _KEPT).iterdir()
+    assert (saved / "half").read_text() == "alpha\n"
+    assert not dataset.status(root)
+
+    finished = engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
+
+    assert finished.made == ["first#baseline"]
+    assert (root / "results/baseline/first.txt").read_text() == "alpha\n"
+    assert not (root / _KEPT).exists()
+
+
 def test_a_run_in_which_everything_failed_is_not_up_to_date(
     analysis: Callable[..., Path], inline: None
 ) -> None:

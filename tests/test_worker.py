@@ -81,6 +81,29 @@ outputs:
       command: wc -c < {inputs.fit} > {output}
 """
 
+#: A result built once whose recipe, the first time, saves what it read in
+#: its checkpoint and stops, as a fit stopped by a job's time limit does, and
+#: the next time finishes from what it saved.
+_RESUMES = """
+spec_version: "0.1.0"
+
+inputs:
+  catalog: {path: data/catalog.txt}
+
+outputs:
+  fit:
+    type: metric
+    format: txt
+    inputs: [catalog]
+    recipe:
+      command: >-
+        if test -e "$LC_CHECKPOINT/half"; then cat "$LC_CHECKPOINT/half" > {output};
+        else cat {inputs.catalog} > "$LC_CHECKPOINT/half"; exit 3; fi
+"""
+
+#: Where `fit`'s checkpoint is kept, from the project root.
+_KEPT = ".lightcone/checkpoints/results/fit.txt"
+
 _FIRST = "results/baseline/first.txt"
 _SECOND = "results/baseline/second.txt"
 _FIRST_RECORD = ".astra/records/baseline/first.txt.json"
@@ -108,6 +131,7 @@ def _context(root: Path, environment: str | None = None) -> worker.RunContext:
         commit=dataset.head(root),
         runtime=container.runtime_for_run(root, build=False),
         external={},
+        checkpoints=root / worker.CHECKPOINTS,
     )
 
 
@@ -698,6 +722,74 @@ def test_whatever_goes_wrong_is_returned_rather_than_raised(
     assert "RuntimeError: nobody guarded this" in result.reason
 
 
+# ---- the checkpoint a recipe carries on from -------------------------------
+
+
+def test_a_recipe_stopped_part_way_carries_on_from_its_checkpoint(
+    analysis: Callable[..., Path],
+) -> None:
+    """What a recipe saved before it stopped is there at the next run, which
+    finishes from it; once the result is made, it is gone."""
+    root = analysis(_RESUMES, {"data/catalog.txt": "stars\n"})
+
+    stopped = _make(root, "fit")
+
+    assert stopped.status == "failed"
+    assert stopped.reason == (
+        f"the recipe exited 3; its checkpoint is kept at {_KEPT}, and the next run "
+        "continues from it"
+    )
+    (saved,) = (root / _KEPT).iterdir()
+    assert (saved / "half").read_text() == "stars\n"
+
+    finished = _make(root, "fit")
+
+    assert finished.status == "made", finished.reason
+    assert (root / "results/fit.txt").read_text() == "stars\n"
+    assert not (root / _KEPT).exists()
+
+
+def test_a_checkpoint_made_from_other_bytes_is_never_resumed(
+    analysis: Callable[..., Path],
+) -> None:
+    """What a checkpoint holds was made from what was read then. Given other
+    bytes, the recipe starts over in an empty folder, so its record names
+    only what it read, and the earlier checkpoint is gone."""
+    root = analysis(_RESUMES, {"data/catalog.txt": "stars\n"})
+    assert _make(root, "fit").status == "failed"
+    (root / "data/catalog.txt").write_text("galaxies\n")
+
+    again = _make(root, "fit")
+
+    assert again.status == "failed" and "kept" in again.reason
+    (saved,) = (root / _KEPT).iterdir()
+    assert (saved / "half").read_text() == "galaxies\n"
+
+
+def test_a_commit_that_changes_nothing_the_result_is_made_from_keeps_its_checkpoint(
+    analysis: Callable[..., Path],
+) -> None:
+    """The commit is not what a result is made from: a note committed
+    between two runs costs none of the compute the first one saved."""
+    root = analysis(_RESUMES, {"data/catalog.txt": "stars\n"})
+    assert _make(root, "fit").status == "failed"
+    (root / "NOTES.md").write_text("the fit stopped at the time limit\n")
+    dataset.save(root, [root / "NOTES.md"], "notes")
+
+    assert _make(root, "fit").status == "made"
+
+
+def test_a_failed_recipe_that_saved_nothing_leaves_no_folder(root: Path) -> None:
+    """An empty folder is no checkpoint, and the project does not fill up
+    with them."""
+    (root / "astra.yaml").write_text(_SPEC.replace("> {output}", "> {output} && false", 1))
+
+    result = _make(root, "first#baseline")
+
+    assert result.reason == "the recipe exited 1"
+    assert not (root / ".lightcone/checkpoints/results/baseline/first.txt").exists()
+
+
 # ---- the environment gates -------------------------------------------------
 
 
@@ -864,6 +956,23 @@ def test_the_module_records_the_bytes_its_task_read_in_the_tree(
         {"entry": "first", **dict(zip(("content_hash", "size"), _digest(
             b"not the bytes the record gives\n"), strict=True))}
     ]
+
+
+def test_the_module_keeps_a_checkpoint_in_the_project_not_its_checkout(
+    analysis: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A rerun stopped part way keeps its checkpoint where the next one
+    finds it, not in the checkout it discards."""
+    root = analysis(_RESUMES, {"data/catalog.txt": "stars\n"})
+    monkeypatch.chdir(root)
+
+    assert worker.main(["fit"]) == 1
+    assert f"its checkpoint is kept at {_KEPT}" in capsys.readouterr().err
+    assert worker.main(["fit"]) == 0
+    assert (root / "results/fit.txt").read_text() == "stars\n"
+    assert not (root / _KEPT).exists()
 
 
 def test_the_module_refuses_a_tree_that_is_not_its_commit(

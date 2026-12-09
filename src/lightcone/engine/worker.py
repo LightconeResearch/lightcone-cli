@@ -28,9 +28,12 @@ owning the loop.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
+import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,6 +65,11 @@ if TYPE_CHECKING:
 #: bash is in the exec allowlist, so it is granted by the same rule that
 #: grants everything else the boundary lets a recipe run.
 _SHELL = "bash"
+
+#: Where each result's checkpoint is kept between runs, from the project
+#: root: in the researcher's project, where git ignores it, since a run's
+#: checkout goes with the run.
+CHECKPOINTS = ".lightcone/checkpoints"
 
 
 @dataclass(frozen=True)
@@ -125,6 +133,9 @@ class RunContext:
     #: (:func:`staging.prepare`): the recipe verifies it against its key
     #: when it opens it.
     external: Mapping[plan.SourceFile, sources.LocalFile]
+    #: The researcher's own :data:`CHECKPOINTS`, where each result's
+    #: checkpoint is kept, at its place: never in the run's checkout.
+    checkpoints: Path
     #: Each declared input more than one task of the run reads → the stamp
     #: of the file the driver hashed, and its digest. A task that finds
     #: that very file takes the digest; one that finds any other hashes
@@ -314,6 +325,12 @@ def execute(
     recipe, so a mid-run lock edit cannot be recorded as if it had been in
     force.
 
+    The recipe is also given a folder that outlives the run, named by
+    ``LC_CHECKPOINT``, for what it needs to carry on from if it is stopped
+    part way — by a job's time limit, say. What a failed recipe left there
+    is kept for the next run of the same result made from the same things,
+    and discarded once the result is made.
+
     Args:
         root: The project root.
         task: The result to make.
@@ -369,6 +386,32 @@ def execute(
         watched[entry] = path, stamp
         read.append(api.RecordedInput(entry, *digest))
 
+    # A checkpoint is carried on from only by a run of what it was made
+    # from, as a record names it: the command, the environment and the bytes
+    # read, so the record of what the run makes stays true. Not the commit,
+    # which an edit of anything else moves. A checkpoint of anything else is
+    # discarded, never resumed.
+    made_from = json.dumps(
+        {
+            "command": task.command,
+            "environment": context.environment,
+            "inputs": [[each.entry, each.content_hash, each.size] for each in read],
+        },
+        sort_keys=True,
+    )
+    kept = context.checkpoints / task.place.file_path
+    checkpoint = kept / hashlib.sha256(made_from.encode()).hexdigest()[:16]
+    shown = f"{CHECKPOINTS}/{task.place.file_path}"
+    try:
+        for earlier in kept.iterdir() if kept.is_dir() else ():
+            if earlier != checkpoint:
+                shutil.rmtree(earlier)
+        checkpoint.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return TaskOutcome(
+            task.id, "failed", reason=f"its checkpoint folder in {shown} cannot be made: {e}"
+        )
+
     # Never the parent directory: siblings share it, and under Dask they
     # are being written concurrently. What this result owns there is its
     # file and its records (`Task.owns`).
@@ -377,6 +420,7 @@ def execute(
         context.runtime,
         [path for path in task.inputs.values() if path.exists()],
         write_dir=task.path.parent,
+        checkpoint=checkpoint,
         use_gpus=resources.gpus > 0,
     )
     with sandbox.scope(policy):
@@ -399,12 +443,15 @@ def execute(
     finished = datetime.now(UTC)
 
     if outcome.returncode != 0:
-        return TaskOutcome(
-            task.id,
-            "failed",
-            reason=f"the recipe exited {outcome.returncode}",
-            notes=outcome.notes,
-        )
+        reason = f"the recipe exited {outcome.returncode}"
+        if checkpoint.is_dir() and any(checkpoint.iterdir()):
+            reason += f"; its checkpoint is kept at {shown}, and the next run continues from it"
+        else:
+            # An empty folder is no checkpoint, and is not left behind.
+            with suppress(OSError):
+                checkpoint.rmdir()
+                kept.rmdir()
+        return TaskOutcome(task.id, "failed", reason=reason, notes=outcome.notes)
     if moved := _gate(root, context.environment):
         return TaskOutcome(task.id, "failed", reason=moved, notes=outcome.notes)
     # A declared input is a file in the project's tree, which only a
@@ -489,6 +536,8 @@ def execute(
         )
     if context.runtime.staged:
         staging.seal(task)
+    # Made, so there is nothing left to carry on from.
+    shutil.rmtree(kept, ignore_errors=True)
     return TaskOutcome(
         task.id, "made", content_hash=content_hash, size=size, stamp=stamp, notes=outcome.notes
     )
@@ -607,7 +656,7 @@ def main(argv: list[str]) -> int:
             stage.busy = True
             made = execute(
                 stage.root, task, upstream,
-                RunContext(environment, stage.commit, runtime, external),
+                RunContext(environment, stage.commit, runtime, external, root / CHECKPOINTS),
             )
             if made.status == "made":
                 # DataLad removed/unlocked this task's destinations before calling us.

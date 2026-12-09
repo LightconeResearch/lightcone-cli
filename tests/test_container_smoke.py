@@ -271,6 +271,38 @@ def test_materialize_end_to_end_in_the_image(runtime: str, cproject: Path, clust
     assert json.loads(body)["extra_inputs"] == [archive.relative_to(cproject).as_posix()]
 
 
+def test_a_checkpoint_on_scratch_is_carried_on_from_in_the_image(
+    runtime: str, cproject: Path, cluster_id: str, tmp_path: Path
+) -> None:
+    """`.lightcone/checkpoints` a symlink to a scratch filesystem: the
+    container is given the folder there at the path `LC_CHECKPOINT` names,
+    and the next run finishes from what the first saved."""
+    spec = cproject / "astra.yaml"
+    spec.write_text(spec.read_text().replace(
+        "test -L {inputs.seed} && cp {inputs.seed} {output}",
+        'if test -e "$LC_CHECKPOINT/half"; then cp "$LC_CHECKPOINT/half" {output}; '
+        'else cp {inputs.seed} "$LC_CHECKPOINT/half"; exit 3; fi',
+    ))
+    dataset.save(cproject, [spec], "stop once")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (cproject / ".lightcone").mkdir(exist_ok=True)
+    (cproject / ".lightcone" / "checkpoints").symlink_to(scratch)
+
+    stopped = engine.materialize(cproject, ["catalog"], cluster_id=cluster_id)
+
+    assert stopped.failed == ["catalog"], stopped.warnings
+    (saved,) = (scratch / "results/catalog.fits").iterdir()
+    assert (saved / "half").read_text() == "stars\n"
+
+    finished = engine.materialize(cproject, [], cluster_id=cluster_id)
+
+    assert finished.made == ["catalog", "sums"], finished.warnings
+    assert (cproject / "results/catalog.fits").read_text() == "stars\n"
+    assert not (scratch / "results/catalog.fits").exists()
+    assert not dataset.status(cproject)
+
+
 def test_registered_input_is_read_in_place_in_the_image(
     runtime: str, cproject: Path, cluster_id: str, tmp_path: Path,
 ) -> None:
