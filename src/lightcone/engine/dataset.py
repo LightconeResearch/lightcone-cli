@@ -19,6 +19,7 @@ asks anyone to run a git-annex command by hand.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1307,6 +1308,20 @@ def reaching(directory: Path) -> list[str]:
     return options
 
 
+def reaching_environment(directory: Path) -> dict[str, str]:
+    """:func:`reaching`, for git that another program runs in lc's process,
+    as ASTRA does: its options as configuration in the environment, after
+    any already there, and no program asked for a password
+    (:func:`~lightcone.engine.project.child_env`)."""
+    options = reaching(directory)[1::2]
+    count = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    environment = {"GIT_ASKPASS": "", "GIT_TERMINAL_PROMPT": "0",
+                   "GIT_CONFIG_COUNT": str(count + len(options))}
+    for at, option in enumerate(options, count):
+        key, _, value = option.partition("=")
+        environment[f"GIT_CONFIG_KEY_{at}"], environment[f"GIT_CONFIG_VALUE_{at}"] = key, value
+    return environment
+
 def _remotes(directory: Path) -> dict[str, str]:
     """Each repository this clone can fetch from, by git-annex's id for it
     → the remote's name. One reached at two addresses is named by the
@@ -1563,3 +1578,71 @@ def locations(directory: Path, keys: Sequence[str]) -> dict[str, Path]:
         for key, name in zip(keys, asked.stdout.splitlines(), strict=True)
         if name and (path := directory / name).is_file()
     }
+
+
+#: Where lc keeps its checkouts of other repositories, in the project's
+#: ignored ``.lightcone/``: nothing of them enters the project's repository.
+#: A cache: deleted, the next run that reads one makes it again. git-annex
+#: leaves its objects read-only: ``chmod -R u+w`` first.
+CLONES = ".lightcone/clones"
+
+
+def clone_at(directory: Path, url: str, commit: str) -> Path:
+    """Where lc keeps its checkout of the repository at *url*, at *commit*."""
+    return directory / CLONES / hashlib.sha256(url.encode()).hexdigest()[:12] / commit
+
+
+def check_out(
+    directory: Path, wanted: Mapping[tuple[str, str], Iterable[str]],
+) -> tuple[list[str], dict[str, str]]:
+    """Check out each other repository at each commit read, for the files read there.
+
+    The whole commit, one commit deep, in a clone of that repository of
+    lc's own (:func:`clone_at`), made once. One repository that cannot be
+    reached holds back only the files read there.
+
+    Args:
+        directory: The project root.
+        wanted: Each repository's URL and commit → the files read there.
+
+    Returns:
+        Each file it fetched, as ``<commit>:<path>``; and each it could
+        not → why, naming it and its repository.
+    """
+    from lightcone.engine import content
+
+    def here(path: Path) -> bool:
+        return path.is_file() and not content.standin(path)
+
+    fetched: list[str] = []
+    failed: dict[str, str] = {}
+    for (url, commit), read in sorted(wanted.items()):
+        clone, paths = clone_at(directory, url, commit), sorted(set(read))
+        held = {path for path in paths if here(clone / path)}
+        why = ""
+        try:
+            _checked_out(directory, clone, url, commit)
+        except project.ProjectError as error:
+            why = str(error)
+        for path in paths:
+            name = f"{commit}:{path}"
+            if here(clone / path):
+                if path not in held:
+                    fetched.append(name)
+            else:
+                failed[name] = (f"{path} at {commit[:12]} of {url} could not be fetched: "
+                                f"{why or 'lc has no copy of its bytes'}")
+    return fetched, failed
+
+
+def _checked_out(directory: Path, clone: Path, url: str, commit: str) -> None:
+    """Make *clone* a checkout of *commit* of the repository at *url*, one
+    commit deep, where it is not one yet."""
+    if (_ask(["rev-parse", "-q", "--verify", "HEAD"], cwd=clone) or "").strip() == commit:
+        return
+    clone.mkdir(parents=True, exist_ok=True)
+    if not (clone / ".git").is_dir():
+        _git(["init", "-q"], cwd=clone)
+        _git(["remote", "add", "origin", url], cwd=clone)
+    _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin", commit], cwd=clone)
+    _git(["checkout", "-q", "--detach", commit], cwd=clone)

@@ -349,10 +349,14 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
     ids: dict[str, list[str]] = {}
     historical: set[str] = set()
     for name, (_, file) in plan.named_inputs(analysis).items():
+        if file.commit and file.commit.repository:
+            continue
         ids.setdefault(file.qualified, []).append(name)
         if file.commit:
             historical.add(file.qualified)
     for result in analysis.results:
+        if result.commit and result.commit.repository:
+            continue
         path = plan.SourceFile(result.places[0].file_path, result.commit).qualified
         ids.setdefault(path, []).append(result.id)
         if result.commit:
