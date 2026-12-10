@@ -3,7 +3,8 @@
 Selection follows the shared project plan. A registered file verified where it is,
 and a file at another commit whose object the clone holds, satisfy a request in place.
 Git-annex brings the rest into the clone, by project path or historical key, even from
-a repository beside it: otherwise the working tree would keep its stand-in.
+a repository beside it: otherwise the working tree would keep its stand-in. A named
+input of another repository is checked out in lc's checkout of that repository.
 """
 
 from __future__ import annotations
@@ -54,7 +55,9 @@ class FetchReport:
 def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     """Make current results and named inputs readable, fetching any missing bytes.
 
-    A named input uses the file at its declared revision. A selected result is
+    A named input uses the file at its declared revision; one of another
+    repository is checked out in lc's checkout of it
+    (:func:`dataset.check_out`). A selected result is
     eligible when its recorded state is current or behind. A registered file
     is read in place from a verified mount; git-annex brings anything else
     this clone lacks into it.
@@ -94,10 +97,13 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     wanted: dict[plan.SourceFile, list[str]] = {}
     local: dict[plan.SourceFile, list[str]] = {}
     present_results = []
+    theirs: dict[plan.SourceFile, list[str]] = {}
     for name in report.inputs:
         ref, file = graph.inputs[name]
         kept = graph.checked.inputs.get(ref)
-        if kept is None or kept.state == "present":
+        if file.commit and file.commit.repository:
+            theirs.setdefault(file, []).append(name)
+        elif kept is None or kept.state == "present":
             local.setdefault(file, []).append(name)
         elif kept.kept_by != "git-annex":
             report.failed[name] = f"its bytes are kept by {kept.kept_by}, not git-annex"
@@ -118,6 +124,12 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
             wanted.setdefault(file, []).append(name)
 
     _retrieve(root, local, wanted, report)
+    fetched, failed = dataset.check_out(root, plan.elsewhere(theirs))
+    ids = {file.qualified: names for file, names in theirs.items()}
+    report.fetched += [name for each in fetched for name in ids[each]]
+    report.failed.update({name: why for each, why in failed.items() for name in ids[each]})
+    report.present += [name for file, names in theirs.items()
+                       if file.qualified not in {*fetched, *failed} for name in names]
     report.present.extend(present_results)
     return report
 
