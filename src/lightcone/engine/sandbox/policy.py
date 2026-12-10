@@ -139,6 +139,22 @@ _WRITE_BASELINE = (
     "/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/pts", "/dev/ptmx",
 )  # fmt: skip
 
+#: The variable naming a site's shared data roots: absolute paths,
+#: separated by ``os.pathsep``, that every sandboxed command may read.
+#: Data a site holds outside any project — a survey release on a shared
+#: filesystem, too large and too many files to annex — is reached at its
+#: own path, read-only. Its identity is not the sandbox's to vouch for:
+#: an analysis records it as a result (a manifest of every file's hash)
+#: that what reads it declares as an input. Set where the compute is
+#: launched, so every worker of an allocation inherits it.
+READ_ROOTS_ENV = "LC_READ_ROOTS"
+
+
+def site_read_roots() -> list[Path]:
+    """The site's shared data roots, from :data:`READ_ROOTS_ENV`."""
+    return [Path(p) for p in os.environ.get(READ_ROOTS_ENV, "").split(os.pathsep) if p]
+
+
 #: The ELF program header type naming a binary's loader.
 _PT_INTERP = 3
 
@@ -212,7 +228,8 @@ def exec_policy(
 
     Args:
         project: The project root, granted read.
-        read_paths: Declared inputs outside the tree.
+        read_paths: Declared inputs outside the tree. The site's shared
+            data roots (:func:`site_read_roots`) are granted beside them.
         env_dir: The project environment prefix; defaults to the host
             ``.venv``.
         containerized: Build the mount-shaped policy instead of the host
@@ -277,6 +294,7 @@ def exec_policy(
             read=_declared([
                 project, env_dir,
                 *(path.resolve() if path.is_relative_to(project) else path for path in read_paths),
+                *site_read_roots(),
             ]),
             write=_declared([tmp_home, in_tree_write]),
             execute=(),
@@ -293,7 +311,10 @@ def exec_policy(
         tmp_home, in_tree_write, *_write_roots(project, env_dir, *read_paths), *devices,
     ])
     read = _existing(
-        [project, env_dir, *read_paths, *stdlib, *(Path(p) for p in _OS_READ_BASELINE)]
+        [
+            project, env_dir, *read_paths, *site_read_roots(), *stdlib,
+            *(Path(p) for p in _OS_READ_BASELINE),
+        ]
     )
 
     return Policy(

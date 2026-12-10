@@ -99,6 +99,25 @@ def test_the_containerized_recipe_mounts_only_that_directory(
         assert project / "results" not in built.write
 
 
+@pytest.mark.parametrize("containerized", [False, True])
+def test_a_site_read_root_is_readable_and_never_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, containerized: bool
+) -> None:
+    """A site's shared data root reaches every command read-only, at its
+    own path, in both shapes; one that does not exist is left out."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    shared = tmp_path / "survey"
+    shared.mkdir()
+    monkeypatch.setenv(
+        policy_module.READ_ROOTS_ENV, os.pathsep.join([str(shared), str(tmp_path / "absent")])
+    )
+    with scope(policy_module.exec_policy(project, containerized=containerized)) as built:
+        assert built.grants(shared / "catalog.parquet", built.read)
+        assert not built.grants(shared / "catalog.parquet", built.write)
+        assert tmp_path / "absent" not in built.read
+
+
 def test_results_is_granted_only_if_it_exists(tmp_path: Path) -> None:
     """Convergence makes it. A policy that made directories would be a
     side effect nobody asked a probe for."""
