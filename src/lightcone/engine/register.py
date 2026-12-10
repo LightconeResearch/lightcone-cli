@@ -5,6 +5,7 @@ HTTPS uses the native web remote. A producer checkout contributes only its commi
 key and the advertised address of its annex. A folder pins each of its files as a
 registration of that file alone would, but reads one no mount or `data/<name>` claims
 from the folder itself, and imports each archive once for all of them.
+The files of a folder in a checkout are those its commit holds there.
 """
 
 from __future__ import annotations
@@ -422,7 +423,7 @@ def _url(root: Path, url: str, dest: str, old: str, trusted: str) -> str:
 
 def _local(
     root: Path, files: list[str], names: list[str], olds: list[str], ssh: str,
-    folder: Path | None,
+    links: set[str], folder: Path | None, walked: bool,
 ) -> list[tuple[str, str]]:
     """Register each local file's read route: its producer's annex where a checkout
     commits it, otherwise its archive.
@@ -433,7 +434,9 @@ def _local(
         names: Each one's destination.
         olds: The key each destination pins now, if any.
         ssh: Optional advertised SSH host and archive or annex root.
+        links: The files a checkout commits as links, which have to be annexed.
         folder: The folder registered, whose files these all are, if one was.
+        walked: Whether that folder's files are what is on disk there.
 
     Returns:
         Each file's key and the read route registered for it.
@@ -479,22 +482,39 @@ def _local(
             ).stdout.strip()
             if key:
                 pinned[local] = (checkout, key)
+    for file, local in zip(files, found, strict=True):
+        if file in links and local not in pinned:
+            raise ProjectError(f"{local} is a link git keeps, not an annexed file")
     routes: dict[int, tuple[str, str]] = {}
+    produced: list[int] = []
     mounted: dict[int, tuple[Path, Path, str]] = {}
     for index, (local, name, old) in enumerate(zip(found, names, olds, strict=True)):
         if local in pinned:
             checkout, key = pinned[local]
             if old and key != old:
                 raise ProjectError(f"{name} pins {old}; the producer pins {key}")
-            file = local.relative_to(checkout).as_posix()
-            routes[index] = key, _producer(root, checkout, file, key, ssh)
+            produced.append(index)
         else:
             mounted[index] = (local.resolve(), Path(name), old)
+    if produced and mounted and ":" in ssh:
+        # One path cannot be both the producer's annex and the folder's archive.
+        raise ProjectError(
+            f"the files of {folder} are read both from the producer's annex and from "
+            "the folder itself: give --ssh HOST alone, and each read address is "
+            "taken from its own path"
+        )
     if mounted:
-        # One pattern selects a folder's files where all of them are read there.
-        whole = len(mounted) == len(files)
+        # One pattern selects a folder's files where all of them are read there,
+        # and they are all of what is on disk there.
+        whole = walked and len(mounted) == len(files)
         routes.update(zip(mounted, _mounted(root, list(mounted.values()), ssh, folder, whole),
                           strict=True))
+    # After the archive: a producer's declaration takes a name no remote has, where
+    # an archive's refuses one a producer of the same folder took.
+    for index in produced:
+        checkout, key = pinned[found[index]]
+        file = found[index].relative_to(checkout).as_posix()
+        routes[index] = key, _producer(root, checkout, file, key, ssh)
     return [routes[index] for index in range(len(files))]
 
 
@@ -526,6 +546,28 @@ def _files(folder: Path) -> list[str]:
     except OSError as error:
         raise ProjectError(f"cannot read {error.filename}: {error.strerror}") from error
     return sorted(found)
+
+
+def _committed(folder: Path) -> tuple[list[str], set[str]]:
+    """The files a checkout's commit holds in a folder of it, by their paths in the
+    folder, and those of them it holds as links.
+
+    A producer contributes only what it committed, and an annexed file it locked, as
+    DataLad does by default, is committed as a link.
+    """
+    files, links = [], set()
+    listed = dataset._ask(["ls-tree", "-r", "-z", "HEAD"], cwd=folder) or ""
+    for entry in filter(None, listed.split("\0")):
+        head, _, file = entry.partition("\t")
+        mode = head.split()[0]
+        if mode == "160000":
+            raise ProjectError(
+                f"{folder / file} is a subdataset or submodule; register it on its own"
+            )
+        files.append(file)
+        if mode == "120000":
+            links.add(file)
+    return sorted(files), links
 
 
 def _vacant(root: Path, names: list[str], scope: str) -> list[tuple[str, str, Path]]:
@@ -609,15 +651,21 @@ def register(
     given = given.parent.resolve() / given.name
     folder = given.resolve() if not remote_url and given.is_dir() else None
     pairs = [(source, path)]
+    links: set[str] = set()
+    walked = False
     if folder:
-        # Which of its files a repository holds is its commit's to say, not the disk's.
+        # A folder of a checkout is what its commit holds there; any other is what
+        # is on disk.
         if dataset._ask(["rev-parse", "--show-toplevel"], cwd=folder) is not None:
+            files, linked = _committed(folder)
+            links = {str(given / file) for file in linked}
+        else:
+            files, walked = _files(folder), True
+        if not files:
             raise ProjectError(
-                f"{given} is in a git repository: register its files one by one"
+                f"no {'' if walked else 'committed '}file to register in {given}"
             )
-        pairs = [(str(given / file), (Path(path) / file).as_posix()) for file in _files(folder)]
-        if not pairs:
-            raise ProjectError(f"no file to register in {given}")
+        pairs = [(str(given / file), (Path(path) / file).as_posix()) for file in files]
     for at, name in pairs:
         dest = Path(name)
         if (
@@ -656,7 +704,7 @@ def register(
         routes = (
             [(_url(root, source, names[0], checked[0][0], sha256), source)] if remote_url
             else _local(root, [at for at, _ in pairs], names, [old for old, _, _ in checked],
-                        ssh, folder)
+                        ssh, links, folder, walked)
         )
         rules: dict[Path, str] = {}
         for _, line, attrs in checked:

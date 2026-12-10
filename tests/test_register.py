@@ -88,6 +88,25 @@ _NIGHT = [".notes", "raw.fits", "sub/deep/dark [1].fits", "sub/flat.fits"]
 
 
 @pytest.fixture
+def producer(tmp_path: Path) -> Path:
+    """A producer's checkout as DataLad leaves one: its annexed files locked, so
+    committed as links, beside a file git keeps itself."""
+    folder = tmp_path / "producer"
+    (folder / "cal").mkdir(parents=True)
+    dataset.init_git(folder)
+    for k, v in (("user.name", "Producer"), ("user.email", "producer@example.org")):
+        dataset._git(["config", k, v], cwd=folder)
+    dataset.init_annex(folder)
+    (folder / "flat.fits").write_bytes(b"flat")
+    (folder / "cal/dark.fits").write_bytes(b"dark")
+    dataset._git(["annex", "add", "flat.fits", "cal"], cwd=folder)
+    (folder / "cal/notes.txt").write_text("darks taken at -100 C\n")
+    dataset._git(["-c", "annex.gitaddtoannex=false", "add", "cal/notes.txt"], cwd=folder)
+    dataset._git(["commit", "-qm", "calibration"], cwd=folder)
+    return folder
+
+
+@pytest.fixture
 def archive_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Use the native rsync protocol with a local transport standing in for the SSH server."""
     if not shutil.which("rsync"):
@@ -1073,6 +1092,59 @@ def test_a_folder_names_the_file_whose_bytes_its_pin_does_not_name(
         register(root, str(night), "data/survey/night")
 
 
+def test_a_folder_of_a_checkout_pins_what_its_commit_holds_there(
+    analysis: Callable[..., Path], producer: Path, archive_ssh: None,
+) -> None:
+    """A producer contributes only committed keys: a file it has not committed is
+    none of the folder's. One git keeps itself is read from the folder."""
+    root = analysis(_SPEC)
+    (producer / "cal/tonight.fits").write_bytes(b"not committed")
+    register(root, str(producer), "data/calibration", ssh="archive.test")
+    committed = dataset.annexed(producer, "HEAD")
+    pinned = {name: key for name, key in dataset.annexed(root).items()
+              if name.startswith("data/")}
+    notes = pinned.pop("data/calibration/cal/notes.txt")
+    assert pinned == {f"data/calibration/{f}": committed[f] for f in ("cal/dark.fits", "flat.fits")}
+    assert content.key_sha256(notes) == content.digest_file(producer / "cal/notes.txt")[0]
+    assert list(dataset.annexed(root, "producer/imports")) == ["cal/notes.txt"]
+    assert {(r.type, r.address) for r in dataset.readers(root)} == {
+        ("git", f"ssh://archive.test{producer}"),
+        ("directory", ""),
+        ("rsync", f"archive.test:{producer}"),
+    }
+
+
+def test_one_ssh_path_is_refused_for_a_folder_read_from_a_producer_and_from_itself(
+    analysis: Callable[..., Path], producer: Path,
+) -> None:
+    """The path would be the producer's annex and the folder's archive at once."""
+    root = analysis(_SPEC)
+    with pytest.raises(ProjectError, match="give --ssh HOST alone"):
+        register(root, str(producer), "data/calibration", ssh=f"archive.test:{producer}")
+    assert dataset.status(root) == []
+    assert not dataset._declared(root, automatic=False)
+
+
+@pytest.mark.parametrize("kind", ["subdataset", "link"])
+def test_a_folder_of_a_checkout_refuses_what_its_commit_holds_but_no_file(
+    kind: str, analysis: Callable[..., Path], producer: Path,
+) -> None:
+    root = analysis(_SPEC)
+    if kind == "subdataset":
+        dataset._git(["update-index", "--add", "--cacheinfo",
+                      f"160000,{dataset.head(producer)},cal/raw"], cwd=producer)
+        refusal = "cal/raw is a subdataset or submodule; register it on its own"
+    else:
+        (producer / "cal/alias.fits").symlink_to("dark.fits")
+        dataset._git(["add", "cal/alias.fits"], cwd=producer)
+        refusal = "cal/alias.fits is a link git keeps, not an annexed file"
+    dataset._git(["commit", "-qm", kind], cwd=producer)
+    with pytest.raises(ProjectError, match=re.escape(refusal)):
+        register(root, str(producer), "data/calibration")
+    assert dataset.status(root) == []
+    assert not dataset._declared(root, automatic=False)
+
+
 @pytest.mark.parametrize("stray", ["link", "pipe"])
 def test_a_mounted_folder_refuses_a_link_or_a_special_file(
     stray: str, analysis: Callable[..., Path], night: Path,
@@ -1097,21 +1169,6 @@ def test_an_empty_folder_is_refused(analysis: Callable[..., Path], tmp_path: Pat
     (empty / ".git/HEAD").write_text("ref: refs/heads/main\n")
     with pytest.raises(ProjectError, match="no file to register"):
         register(root, str(empty), "data/empty")
-
-
-def test_a_folder_in_a_git_repository_is_refused(
-    analysis: Callable[..., Path], tmp_path: Path,
-) -> None:
-    """Which of its files a repository holds is its commit's to say, not the disk's."""
-    root = analysis(_SPEC)
-    runs = tmp_path / "repository/runs"
-    runs.mkdir(parents=True)
-    (runs / "chain.nc").write_text("chain\n")
-    dataset.init_git(runs.parent)
-    with pytest.raises(ProjectError, match="is in a git repository"):
-        register(root, str(runs), "inputs/runs")
-    assert dataset.status(root) == []
-    assert not dataset._declared(root, automatic=False)
 
 
 def test_each_command_of_a_folder_registration_takes_every_file_at_once(

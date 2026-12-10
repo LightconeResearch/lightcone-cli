@@ -481,8 +481,9 @@ def register(source: str, project_path: str, ssh: str, sha256: str) -> None:
 
     SOURCE may be a mounted file, a direct HTTPS download URL, or an annexed file
     in a producer checkout. A local folder stages each file in it, recursively, at
-    the same path under PROJECT_PATH. Repeat a registration to add a read address to
-    the same pin. Review the staged pointer and commit it with Git.
+    the same path under PROJECT_PATH; in a git checkout, each file committed there.
+    Repeat a registration to add a read address to the same pin. Review the staged
+    pointer and commit it with Git.
     """
     from lightcone.engine.project import declared_project
     from lightcone.engine.register import register as pin
