@@ -2,7 +2,9 @@
 
 A mounted archive is a directory import, optionally accessible via an rsync alias.
 HTTPS uses the native web remote. A producer checkout contributes only its committed
-key and the advertised address of its annex.
+key and the advertised address of its annex. A folder pins each of its files as a
+registration of that file alone would, but reads one no mount or `data/<name>` claims
+from the folder itself, and imports each archive once for all of them.
 """
 
 from __future__ import annotations
@@ -11,6 +13,9 @@ import hashlib
 import json
 import os
 import re
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from glob import escape
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -71,11 +76,13 @@ def _record(root: Path, key: str, remote: str, relative: str) -> None:
 
 def _archive_for(
     source: Path, dest: Path, ssh: str, here: dict[str, dict[str, str]],
-    archived: list[sources.Archive],
+    archived: list[sources.Archive], registered: Path | None = None,
 ) -> tuple[Path, str, str]:
     """Choose the directory remote that owns this source, including one inherited by a clone."""
-    # data/survey/ identifies the archive when the source has that ancestor. For a
-    # stand-alone file the directory containing it is the archive.
+    # data/survey/ identifies the archive when the source has that ancestor, the folder
+    # registered or one above it. For a stand-alone file the directory containing it is
+    # the archive, and for a file of a registered folder the folder: its own would make
+    # an archive of each subfolder.
     existing_mounts = {
         Path(path): name for name, cfg in here.items() if (path := cfg.get("annex-directory"))
     }
@@ -84,9 +91,11 @@ def _archive_for(
         shared = archive.shared
         if shared and shared in source.parents and archive.name not in existing_mounts.values():
             existing_mounts.setdefault(shared, archive.name)
-    folder = next((p for p in source.parents if p in existing_mounts), source.parent)
+    folder = next((p for p in source.parents if p in existing_mounts),
+                  registered or source.parent)
     if folder not in existing_mounts and len(dest.parts) >= 3 and dest.parts[0] == "data":
-        matches = [p for p in source.parents if p.name == dest.parts[1]]
+        matches = [p for p in source.parents if p.name == dest.parts[1]
+                   and (registered is None or registered.is_relative_to(p))]
         if len(matches) > 1:
             raise ProjectError(f"ambiguous archive {dest.parts[1]} in {source}")
         if matches:
@@ -101,8 +110,20 @@ def _archive_for(
     return folder, remote, address
 
 
+@contextmanager
+def _naming(source: Path, named: bool) -> Iterator[None]:
+    """Name the file a check refuses, where it is one of many registered at once."""
+    try:
+        yield
+    except ProjectError as error:
+        if not named:
+            raise
+        raise ProjectError(f"{source}: {error}") from error
+
+
 def _import(
     root: Path, remote: str, files: list[tuple[str, str, sources.Version]], cache: Path,
+    within: str | None = None,
 ) -> None:
     """Import an archive's files without their content, unless it names each by its pin.
 
@@ -112,6 +133,8 @@ def _import(
         files: Each file's path in the archive, the key it pins now, if any, and its
             filesystem version.
         cache: The clone's verification receipts.
+        within: The folder of the archive whose every file these are, empty for the
+            whole archive, which one pattern then selects; None to select each file.
     """
     # An import walks the whole archive folder (measured: 0.9 s for 40,000
     # files). A repeat of a registration whose file this clone verified,
@@ -136,8 +159,14 @@ def _import(
     for backend, group in backends.items():
         # Directory imports use the preferred-content expression to select files.
         # git-annex reuses unchanged imports and keeps each file's native version ID.
-        patterns = ["include=" + escape(relative).replace(" ", "[[:space:]]")
-                    for _, relative, _ in group]
+        # Its `*` matches a `/` too, and its import takes no link, no special file
+        # and nothing in a `.git` (measured), none of which a folder registers.
+        if within is not None and len(backends) == 1:
+            patterns = ["include=" + escape(f"{within}/" if within else "")
+                        .replace(" ", "[[:space:]]") + "*"]
+        else:
+            patterns = ["include=" + escape(relative).replace(" ", "[[:space:]]")
+                        for _, relative, _ in group]
         wanted = dataset._git(["annex", "wanted", remote], cwd=root).strip()
         if added := [p for p in dict.fromkeys(patterns) if p not in wanted.split(" or ")]:
             dataset._git(["annex", "wanted", remote, " or ".join(filter(None, (wanted, *added)))],
@@ -152,7 +181,8 @@ def _import(
 
 
 def _mounted(
-    root: Path, files: list[tuple[Path, Path, str]], ssh: str,
+    root: Path, files: list[tuple[Path, Path, str]], ssh: str, registered: Path | None = None,
+    whole: bool = False,
 ) -> list[tuple[str, str]]:
     """Register mounted files from their archives, importing each archive once.
 
@@ -160,6 +190,8 @@ def _mounted(
         root: The project root.
         files: Each file's resolved source, its destination and the key it pins now, if any.
         ssh: Optional advertised SSH host and archive root.
+        registered: The folder registered, whose files these are, if one was.
+        whole: Whether these are all of its files.
 
     Returns:
         Each file's key and the read route registered for it.
@@ -169,14 +201,15 @@ def _mounted(
     archived = sources.archives(dataset.readers(root))
     cache = sources.verification_dir(root)
     # Each file goes to the archive a registration of it alone would choose after
-    # those before it, which would have mounted and advertised theirs.
+    # those before it, which would have mounted and advertised theirs; a file of a
+    # folder that no mount or `data/<name>` claims goes to the folder's.
     chosen = {name: dict(settings) for name, settings in here.items()}
     archives: dict[str, tuple[Path, str]] = {}
     mounts = []
     for source, dest, old in files:
         if not source.is_file():
             raise ProjectError(f"no mounted regular file at {source}")
-        folder, remote, address = _archive_for(source, dest, ssh, chosen, archived)
+        folder, remote, address = _archive_for(source, dest, ssh, chosen, archived, registered)
         if archives.setdefault(remote, (folder, address))[0] != folder:
             raise ProjectError(f"archive {remote} is already mounted at {archives[remote][0]}")
         chosen.setdefault(remote, {}).setdefault("annex-directory", str(folder))
@@ -187,7 +220,8 @@ def _mounted(
         if old and not sources.receipt(cache, old, stamp).is_file():
             # A conflict must leave even the archive's import tree and its shared SSH route
             # alone. A pin of another hash, DataLad's MD5E say, is checked in the same pass.
-            measured = content.digest_key(source, old)[0]
+            with _naming(source, len(files) > 1):
+                measured = content.digest_key(source, old)[0]
         mounts.append((remote, source.relative_to(folder).as_posix(), stamp, measured))
     for remote, (folder, address) in archives.items():
         if remote in declared:
@@ -223,8 +257,15 @@ def _mounted(
             expected = archive.settings()
             assert expected is not None  # checked as an archive in a folder above
             dataset.confirm(root, remote, expected)
+        # A folder that is all in one archive is selected by one pattern, however many
+        # files it holds: an import matches every file of the archive against each.
+        within = None
+        if registered is not None and whole and len(archives) == 1:
+            within = ("" if registered == folder or not registered.is_relative_to(folder)
+                      else registered.relative_to(folder).as_posix())
         _import(root, remote, [(relative, old, stamp) for (_, _, old), (owner, relative, stamp, _)
-                               in zip(files, mounts, strict=True) if owner == remote], cache)
+                               in zip(files, mounts, strict=True) if owner == remote],
+                cache, within)
     refs = [f"refs/remotes/{remote}/imports:{relative}" for remote, relative, _, _ in mounts]
     imported = dataset.keys(root, refs)
     alternates: list[tuple[sources.Route, ...]] = []
@@ -237,7 +278,8 @@ def _mounted(
         if old and key != old:
             digest, size = content.key_sha256(key), content.key_fields(key)[1]
             assert digest is not None and size is not None  # a native import's key
-            content.verify_key(old, (digest, size))
+            with _naming(source, len(files) > 1):
+                content.verify_key(old, (digest, size))
             previous = sources.pins(root, [old])[old]
             if (previous.origins or not previous.routes
                     or any(r.remote != "web" for r in previous.routes)):
@@ -247,7 +289,8 @@ def _mounted(
             carried = previous.routes
         elif not old and remote in declared and not sources.receipt(cache, key, stamp).is_file():
             # An existing import can reuse its key by filename and mtime.
-            content.verify_key(key, content.digest_file(source))
+            with _naming(source, len(files) > 1):
+                content.verify_key(key, content.digest_file(source))
         if sources.file_version(source) != stamp:
             raise ProjectError(f"{source} changed during registration; try again")
         alternates.append(carried)
@@ -356,6 +399,70 @@ def _url(root: Path, url: str, dest: str, old: str, trusted: str) -> str:
     return dataset._git(["annex", "lookupkey", "--", dest], cwd=root).strip()
 
 
+def _files(folder: Path) -> list[str]:
+    """Each file of a folder no checkout holds, recursively, by its path in it.
+
+    A `.git` is a repository's own, never a file of the folder, as git-annex imports
+    one. A link or a special file is refused: which file it stands for is not the
+    folder's to say.
+    """
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    found = []
+    try:
+        for top, folders, names in os.walk(folder, onerror=unreadable):
+            folders[:] = [name for name in folders if name != ".git"]
+            for name in [*folders, *names]:
+                file = Path(top, name)
+                mode = os.lstat(file).st_mode
+                if name == ".git" or stat.S_ISDIR(mode):
+                    continue
+                if stat.S_ISLNK(mode):
+                    raise ProjectError(f"{file} is a link, not a file")
+                if not stat.S_ISREG(mode):
+                    raise ProjectError(f"{file} is not a regular file")
+                found.append(file.relative_to(folder).as_posix())
+    except OSError as error:
+        raise ProjectError(f"cannot read {error.filename}: {error.strerror}") from error
+    return sorted(found)
+
+
+def _vacant(root: Path, name: str) -> tuple[str, str, Path]:
+    """Refuse a destination that is occupied, edited or ignored, or whose rule cannot be added.
+
+    Returns:
+        The key it pins now, if any, the attributes rule it needs, if any, and the
+        attributes file that rule goes in.
+    """
+    dest = Path(name)
+    old = dataset.keys(root, [f":{name}"]).get(f":{name}", "")
+    changes = dataset.status(root, [name], untracked_files=True)
+    if (
+        any(code not in ("A ",) for code, _ in changes)
+        or not old
+        and (
+            os.path.lexists(root / dest)
+            or dataset._git(["--literal-pathspecs", "ls-files", "--", name], cwd=root).strip()
+        )
+    ):
+        raise ProjectError(f"{name} is occupied or has local edits")
+    if rule := dataset.ignore_rule(root, name):
+        raise ProjectError(f"{name} is ignored by {rule}")
+    line = _attribute(root, name)
+    attrs = root / dest.parent / ".gitattributes"
+    if line and (
+        attrs.is_symlink()
+        or dataset._git(
+            ["--literal-pathspecs", "ls-files", "--unmerged", "--", str(attrs)],
+            cwd=root,
+        )
+    ):
+        raise ProjectError(f"cannot add a rule to the linked or unmerged {attrs}")
+    return old, line, attrs
+
+
 def register(
     root: Path,
     source: str,
@@ -364,29 +471,51 @@ def register(
     ssh: str = "",
     sha256: str = "",
 ) -> str:
-    """Stage an external pin and report the archive or URL used for reads.
+    """Stage an external pin, or one for each file of a folder, and report the reads.
+
+    Each file of a folder is pinned at its path under the destination, as it would
+    be registered on its own, but read from the folder where no mount or `data/<name>`
+    names its archive. Every destination is checked before any is staged.
 
     Args:
         root: The project root.
-        source: Mounted filename, file in a producer checkout, or direct HTTPS URL.
-        path: The destination relative to the project root.
+        source: Mounted filename or folder, file or folder in a producer checkout, or
+            direct HTTPS URL.
+        path: The destination relative to the project root, a folder for a folder.
         ssh: Optional advertised SSH host and archive root.
         sha256: Optional trusted digest of the bytes at a versioned HTTPS URL.
+
+    Returns:
+        A line for each pin staged: its path, its key and the archive or URL used for reads.
     """
-    dest = Path(path)
-    if (
-        dest.is_absolute()
-        or not dest.parts
-        or ".." in dest.parts
-        or any(p.lower() in {".git", ".gitattributes", ".lightcone"} for p in dest.parts)
-        or (root / dest.parent).resolve() != root.resolve() / dest.parent
-        or any(p.exists() and not p.is_dir() for p in (root / dest).parents)
-        or any(ord(c) < 32 for c in path + source)
-    ):
-        raise ProjectError(f"{path!r} must name a file inside the project")
+    remote_url = urlsplit(source) if "://" in source else None
+    given = (root / source).absolute()
+    given = given.parent.resolve() / given.name
+    folder = given.resolve() if not remote_url and given.is_dir() else None
+    pairs = [(source, path)]
+    if folder:
+        # Which of its files a repository holds is its commit's to say, not the disk's.
+        if dataset._ask(["rev-parse", "--show-toplevel"], cwd=folder) is not None:
+            raise ProjectError(
+                f"{given} is in a git repository: register its files one by one"
+            )
+        pairs = [(str(given / file), (Path(path) / file).as_posix()) for file in _files(folder)]
+        if not pairs:
+            raise ProjectError(f"no file to register in {given}")
+    for at, name in pairs:
+        dest = Path(name)
+        if (
+            dest.is_absolute()
+            or not dest.parts
+            or ".." in dest.parts
+            or any(p.lower() in {".git", ".gitattributes", ".lightcone"} for p in dest.parts)
+            or (root / dest.parent).resolve() != root.resolve() / dest.parent
+            or any(p.exists() and not p.is_dir() for p in (root / dest).parents)
+            or any(ord(c) < 32 for c in name + at)
+        ):
+            raise ProjectError(f"{name!r} must name a file inside the project")
     if not dataset.is_annexed(root):
         raise ProjectError("git-annex is not set up in this clone; run `lc init`")
-    remote_url = urlsplit(source) if "://" in source else None
     if remote_url and (
         remote_url.scheme != "https" or not remote_url.hostname or remote_url.username is not None
     ):
@@ -395,7 +524,7 @@ def register(
         raise ProjectError("--sha256 requires an HTTPS source")
     if ssh and remote_url:
         raise ProjectError("--ssh requires a local source")
-    name = dest.as_posix()
+    names = [Path(name).as_posix() for _, name in pairs]
     git_dir = dataset._git(["rev-parse", "--git-common-dir"], cwd=root).strip()
     # A directory, not flock: NERSC home filesystems do not support flock.
     lock = root / git_dir / "lc-registering"
@@ -407,33 +536,15 @@ def register(
             "lock directory."
         ) from None
     try:
-        old = dataset.keys(root, [f":{name}"]).get(f":{name}", "")
-        changes = dataset.status(root, [name], untracked_files=True)
-        if (
-            any(code not in ("A ",) for code, _ in changes)
-            or not old
-            and (
-                os.path.lexists(root / dest)
-                or dataset._git(["--literal-pathspecs", "ls-files", "--", name], cwd=root).strip()
-            )
-        ):
-            raise ProjectError(f"{name} is occupied or has local edits")
-        if rule := dataset.ignore_rule(root, name):
-            raise ProjectError(f"{name} is ignored by {rule}")
-        line = _attribute(root, name)
-        attrs = root / dest.parent / ".gitattributes"
-        if line and (
-            attrs.is_symlink()
-            or dataset._git(
-                ["--literal-pathspecs", "ls-files", "--unmerged", "--", str(attrs)],
-                cwd=root,
-            )
-        ):
-            raise ProjectError(f"cannot add a rule to the linked or unmerged {attrs}")
-        if remote_url:
-            key, route = _url(root, source, name, old, sha256), source
-        else:
-            local = (root / source).absolute()
+        checked = [_vacant(root, name) for name in names]
+        routes: dict[int, tuple[str, str]] = {}
+        mounted: dict[int, tuple[Path, Path, str]] = {}
+        for index, ((at, _), name, (old, _, _)) in enumerate(zip(pairs, names, checked,
+                                                                  strict=True)):
+            if remote_url:
+                routes[index] = _url(root, source, name, old, sha256), source
+                continue
+            local = (root / at).absolute()
             local = local.parent.resolve() / local.name
             if local.is_relative_to(root):
                 raise ProjectError(f"{local} is inside the project; register an external source")
@@ -467,16 +578,25 @@ def register(
             if key and checkout:
                 if old and key != old:
                     raise ProjectError(f"{name} pins {old}; the producer pins {key}")
-                route = _producer(root, checkout, file, key, ssh)
+                routes[index] = key, _producer(root, checkout, file, key, ssh)
             else:
-                ((key, route),) = _mounted(root, [(local.resolve(), dest, old)], ssh)
-        if line:
-            _append_rule(root, attrs, line)
-        if not old and not (remote_url and not sha256):
-            dataset._git(["annex", "fromkey", "--force", "--", key, name], cwd=root)
-        elif old and old != key:
-            dataset._git(["annex", "rekey", "--force", "--", name, key], cwd=root)
-        return f"{name}  {key}  {route}"
+                mounted[index] = (local.resolve(), Path(name), old)
+        if mounted:
+            # One pattern selects a folder's files where all of them are read there.
+            whole = len(mounted) == len(pairs)
+            routes.update(zip(mounted, _mounted(root, list(mounted.values()), ssh, folder, whole),
+                              strict=True))
+        lines = []
+        for index, (name, (old, line, attrs)) in enumerate(zip(names, checked, strict=True)):
+            key, route = routes[index]
+            if line:
+                _append_rule(root, attrs, line)
+            if not old and not (remote_url and not sha256):
+                dataset._git(["annex", "fromkey", "--force", "--", key, name], cwd=root)
+            elif old and old != key:
+                dataset._git(["annex", "rekey", "--force", "--", name, key], cwd=root)
+            lines.append(f"{name}  {key}  {route}")
+        return "\n".join(lines)
     except (OSError, ValueError) as error:
         raise ProjectError(str(error)) from error
     finally:
