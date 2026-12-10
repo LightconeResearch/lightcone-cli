@@ -29,8 +29,18 @@ from conftest import (
     upstream,
 )
 
-from lightcone.engine import dataset, plan, project, publish, staging, templates, worker
+from lightcone.engine import (
+    dataset,
+    plan,
+    project,
+    publish,
+    sources,
+    staging,
+    templates,
+    worker,
+)
 from lightcone.engine import materialize as engine
+from lightcone.engine.fetch import fetch
 from lightcone.engine.project import ProjectError, child_env
 
 #: An analysis another declares: an output per universe, which says where
@@ -565,6 +575,32 @@ def test_a_locked_file_of_another_repository_is_given_as_its_object(
     target = (stage.root / plan.COMMITS / locked / "results" / "fit.txt").readlink()
     assert target.is_absolute() and not target.is_symlink()
     assert target.read_text() == "first\n"
+
+
+def test_status_lists_what_is_read_of_another_repository_as_lcs_checkout_holds_it(
+    github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """As it lists a file at another commit of the project's own history:
+    by the id it is read as, a named input of it whether read or not, with
+    that repository as its source, to fetch until lc's checkout holds it."""
+    spec = upstream(github, analysis, FIRST + "inputs:\n  catalog: {path: catalog.txt}\n",
+                    {"catalog.txt": "stars\n"}, store=str(tmp_path / "store"))[1]
+    at = re.findall(r'commit: "(\w+)"', spec)[0]
+    root = analysis(spec)
+    assert fetch(root, []).ok
+    (unread,) = [f for f in sources.file_status(root, ()) if f["ids"] == ["upstream.catalog"]]
+    assert (unread["path"], unread["sources"]) == (f"{at}:catalog.txt", [UPSTREAM])
+
+    def theirs() -> dict[str, object]:
+        (fact,) = [f for f in sources.file_status(root, ()) if f["ids"] == ["upstream.fit"]]
+        return fact
+
+    assert (theirs()["path"], theirs()["ids"]) == (f"{at}:results/fit.txt", ["upstream.fit"])
+    assert (theirs()["availability"], theirs()["key"]) == ("fetch needed", None)
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    assert (theirs()["availability"], theirs()["verification"]) == ("available locally",
+                                                                   "annex object")
+    assert str(theirs()["key"]).startswith("SHA256E-")
 
 
 def test_the_recorded_command_gives_a_past_commits_tree_on_a_fresh_clone(
