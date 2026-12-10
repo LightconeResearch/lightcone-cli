@@ -345,45 +345,58 @@ def _mounted(
     return routes
 
 
-def _producer(root: Path, checkout: Path, file: str, key: str, ssh: str) -> str:
-    """Declare the producer as a read remote for its committed key."""
+def _producer(root: Path, checkout: Path, files: list[tuple[str, str]], ssh: str) -> list[str]:
+    """Declare the producer as a read remote for its committed keys.
+
+    Args:
+        root: The project root.
+        checkout: The producer's checkout.
+        files: Each file's path in the checkout and the key its commit gives it.
+        ssh: Optional advertised SSH host and annex root.
+
+    Returns:
+        The address of the producer's annex each file is read from.
+    """
     declared = dataset._declared(root)
+    keys = [key for _, key in files]
     if ssh:
         host, path = _ssh(ssh, checkout)
-        address = f"ssh://{host}{path}"
+        addresses = [f"ssh://{host}{path}"] * len(files)
     else:
         # A plain metadata-only clone can name its SSH origin before git-annex
         # has assigned local UUIDs.
-        holders = (
-            {copy["uuid"] for copy in dataset.whereis(checkout, [key]).get(key, [])}
-            if dataset.is_annexed(checkout)
-            else None
-        )
+        found = dataset.whereis(checkout, keys) if dataset.is_annexed(checkout) else None
         declared_there = dataset._declared(checkout)
-        endpoints = {
-            address
-            for name, cfg in dataset._configured(checkout).items()
-            if (address := cfg.get("url", ""))
-            and dataset.ssh_location(address)
-            and (
-                holders is None
-                or (cfg.get("annex-uuid") or declared_there.get(name, {}).get("uuid")) in holders
+        configured = dataset._configured(checkout)
+        addresses = []
+        for file, key in files:
+            holders = None if found is None else {copy["uuid"] for copy in found.get(key, [])}
+            endpoints = {
+                address
+                for name, cfg in configured.items()
+                if (address := cfg.get("url", ""))
+                and dataset.ssh_location(address)
+                and (
+                    holders is None
+                    or (cfg.get("annex-uuid") or declared_there.get(name, {}).get("uuid"))
+                    in holders
+                )
+            }
+            endpoints.update(
+                cfg["location"]
+                for cfg in declared_there.values()
+                if (holders is None or cfg["uuid"] in holders)
+                and cfg.get("location", "").startswith("ssh://")
             )
-        }
-        endpoints.update(
-            cfg["location"]
-            for cfg in declared_there.values()
-            if (holders is None or cfg["uuid"] in holders)
-            and cfg.get("location", "").startswith("ssh://")
-        )
-        if len(endpoints) != 1:
-            raise ProjectError(
-                f"{file} ({key}) needs one durable SSH holder; specify --ssh "
-                "HOST:/PATH to the producer's annex"
-            )
-        address = endpoints.pop()
-    remote = next((name for name, cfg in declared.items() if cfg.get("location") == address), "")
-    if not remote:
+            if len(endpoints) != 1:
+                raise ProjectError(
+                    f"{file} ({key}) needs one durable SSH holder; specify --ssh "
+                    "HOST:/PATH to the producer's annex"
+                )
+            addresses.append(endpoints.pop())
+    for address in dict.fromkeys(addresses):
+        if any(cfg.get("location") == address for cfg in declared.values()):
+            continue
         remote = _name(Path(urlsplit(address).path))
         taken = dataset._declared(root, automatic=False).keys() | dataset._configured(root).keys()
         if remote in taken:
@@ -396,11 +409,22 @@ def _producer(root: Path, checkout: Path, file: str, key: str, ssh: str) -> str:
         )
         dataset._git(["config", f"remote.{remote}.annex-readonly", "true"], cwd=root)
         dataset._git(["annex", "group", remote, "source"], cwd=root)
-    uuid = dataset._declared(root)[remote]["uuid"]
-    if uuid not in {copy["uuid"] for copy in dataset.whereis(root, [key]).get(key, [])}:
-        dataset._git(["annex", "setpresentkey", key, uuid, "1"], cwd=root)
-    _record(root, [(key, remote, file)])
-    return address
+    declared = dataset._declared(root)
+    remotes = {address: next(name for name, cfg in declared.items()
+                             if cfg.get("location") == address) for address in addresses}
+    present = dataset.whereis(root, keys)
+    absent = {
+        (key, uuid)
+        for key, address in zip(keys, addresses, strict=True)
+        if (uuid := declared[remotes[address]]["uuid"])
+        not in {copy["uuid"] for copy in present.get(key, [])}
+    }
+    if absent:
+        dataset._git(["annex", "setpresentkey", "--batch"], cwd=root,
+                     stdin="".join(f"{key} {uuid} 1\n" for key, uuid in sorted(absent)))
+    _record(root, [(key, remotes[address], file)
+                   for (file, key), address in zip(files, addresses, strict=True)])
+    return addresses
 
 
 def _url(root: Path, url: str, dest: str, old: str, trusted: str) -> str:
@@ -457,12 +481,11 @@ def _local(
             checkouts[local.parent] = Path(repository.strip()) if repository else None
         found.append(local)
     pinned: dict[Path, tuple[Path, str]] = {}
-    for local in found:
-        checkout = checkouts[local.parent]
-        if not checkout or not local.is_relative_to(checkout):
-            continue
+    for checkout in dict.fromkeys(filter(None, checkouts.values())):
+        committed = [local for local in found
+                     if checkouts[local.parent] == checkout and local.is_relative_to(checkout)]
         commit = dataset._ask(["rev-parse", "--verify", "HEAD"], cwd=checkout)
-        if commit:
+        if committed and commit:
             # Ask our initialized annex about the producer's commit. Running
             # git-annex in a plain clone would initialize and modify that clone.
             objects = dataset._git(
@@ -474,26 +497,28 @@ def _local(
             if previous := env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"):
                 alternates.append(previous)
             env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(alternates)
-            relative = local.relative_to(checkout).as_posix()
-            key = project._run(
-                ["git", "annex", "lookupkey", "--ref", f"{commit.strip()}:{relative}"],
+            looked = project._run(
+                ["git", "annex", "lookupkey", "--ref", "--batch", "-z"],
                 cwd=root,
                 env=env,
-            ).stdout.strip()
-            if key:
-                pinned[local] = (checkout, key)
+                stdin="".join(f"{commit.strip()}:{local.relative_to(checkout).as_posix()}\0"
+                              for local in committed),
+            )
+            if looked.returncode == 0:
+                pinned.update((local, (checkout, key)) for local, key
+                              in zip(committed, looked.stdout.splitlines(), strict=True) if key)
     for file, local in zip(files, found, strict=True):
         if file in links and local not in pinned:
             raise ProjectError(f"{local} is a link git keeps, not an annexed file")
     routes: dict[int, tuple[str, str]] = {}
-    produced: list[int] = []
+    produced: dict[Path, list[int]] = {}
     mounted: dict[int, tuple[Path, Path, str]] = {}
     for index, (local, name, old) in enumerate(zip(found, names, olds, strict=True)):
         if local in pinned:
             checkout, key = pinned[local]
             if old and key != old:
                 raise ProjectError(f"{name} pins {old}; the producer pins {key}")
-            produced.append(index)
+            produced.setdefault(checkout, []).append(index)
         else:
             mounted[index] = (local.resolve(), Path(name), old)
     if produced and mounted and ":" in ssh:
@@ -511,10 +536,13 @@ def _local(
                           strict=True))
     # After the archive: a producer's declaration takes a name no remote has, where
     # an archive's refuses one a producer of the same folder took.
-    for index in produced:
-        checkout, key = pinned[found[index]]
-        file = found[index].relative_to(checkout).as_posix()
-        routes[index] = key, _producer(root, checkout, file, key, ssh)
+    for checkout, indexes in produced.items():
+        keys = [pinned[found[index]][1] for index in indexes]
+        addresses = _producer(root, checkout, [
+            (found[index].relative_to(checkout).as_posix(), key)
+            for index, key in zip(indexes, keys, strict=True)
+        ], ssh)
+        routes.update(zip(indexes, zip(keys, addresses, strict=True), strict=True))
     return [routes[index] for index in range(len(files))]
 
 
