@@ -11,6 +11,7 @@ cluster then does.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -889,6 +890,28 @@ def test_git_lfs_is_not_sent_a_file_it_takes_on_no_plan() -> None:
 
     assert "results/cube.h5 (6.0 GB)" in str(refused.value)
     assert _FIT not in str(refused.value)
+
+
+def test_a_reader_of_another_repository_publishes_nothing_of_it(
+    github: GitHub, analysis: Callable[..., Path], inline: None, store: str, tmp_path: Path,
+) -> None:
+    """Neither its branch nor git-annex's carries anything of that
+    repository, nor of its store, and no byte of that store is sent."""
+    theirs = str(tmp_path / "theirs")
+    producer, reads = upstream(github, analysis, FIRST, store=theirs)
+    at = re.findall(r'commit: "(\w+)"', reads)[0]
+    root = _scaffolded(analysis(reads))
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    ids = [dataset._git(["config", "annex.uuid"], cwd=place).strip()
+           for place in (producer, Path(theirs))]
+
+    report = publish.publish(root, _URL, visibility="private", data=store)
+
+    assert report.ok, (report.failed, report.warnings)
+    assert set(report.sent) == {"results/copy.txt"}
+    ours = github.at("alice/analysis")
+    assert not [uuid for uuid in ids if uuid in dataset._git(["log", "-p", "git-annex"], cwd=ours)]
+    assert not dataset._git_ok(["cat-file", "-e", f"{at}^{{commit}}"], cwd=ours)
 
 
 def test_what_the_analysis_reads_at_a_commit_it_declares_is_sent_too(

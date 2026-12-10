@@ -29,7 +29,7 @@ from conftest import (
     upstream,
 )
 
-from lightcone.engine import dataset, plan, staging, templates, worker
+from lightcone.engine import dataset, plan, project, publish, staging, templates, worker
 from lightcone.engine import materialize as engine
 from lightcone.engine.project import ProjectError, child_env
 
@@ -492,6 +492,79 @@ def test_the_rerun_entry_point_checks_out_what_it_reads_of_another_repository(
 
     assert worker.main(["copy"]) == 0
     assert (root / "results" / "copy.txt").read_text() == "first\n"
+
+
+def test_a_result_git_annex_keeps_at_another_repositorys_commit_is_fetched_from_its_store(
+    github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Into lc's checkout of that repository, once, with that repository's
+    `git-annex` branch: a second run fetches neither."""
+    root = analysis(upstream(github, analysis, FIRST, store=str(tmp_path / "store"))[1])
+    real, ran = project._run, []
+
+    def recording(argv: list[str], **kwargs: object) -> object:
+        ran.append(argv)
+        return real(argv, **kwargs)  # type: ignore[arg-type]
+
+    def fetches() -> int:
+        return len([argv for argv in ran if "get" in argv or any(
+            a.endswith(":refs/remotes/origin/git-annex") for a in argv)])
+
+    monkeypatch.setattr(project, "_run", recording)
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    assert report.made == ["copy"], (report.failed, report.warnings)
+    assert (root / "results" / "copy.txt").read_text() == "first\n"
+    assert fetches() == 2
+
+    assert engine.materialize(root, ["copy"], refresh=True, cluster_id=CLUSTER_ID).made
+    assert fetches() == 2
+
+
+def test_a_result_no_store_holds_at_another_repositorys_commit_is_named(
+    github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """With git-annex's reason: a run makes nothing from it, until that
+    repository is published with a store, which lc's checkout, set up
+    before, enables as a clone does once a pull brings it."""
+    producer, spec = upstream(github, analysis, FIRST)
+    at = re.findall(r'commit: "(\w+)"', spec)[0]
+    root = analysis(spec)
+    said = f"results/fit.txt at {at[:12]} of {UPSTREAM} could not be fetched: "
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert (report.made, report.blocked, report.ok) == ([], ["copy"], False)
+    assert any(note.startswith(said) for note in report.warnings), report.warnings
+    project.converge(producer)
+    dataset.save(producer, [producer], "what lc init scaffolds")
+    store = str(tmp_path / "store")
+    assert publish.publish(producer, "github.com/alice/upstream", visibility="private",
+                           data=store).ok
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).made == ["copy"]
+
+
+def test_a_locked_file_of_another_repository_is_given_as_its_object(
+    github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """A run links the file itself, as it links one of the project's own
+    commits: a container is shown a link's target alone, at its real path,
+    and a locked file in lc's checkout is a link too."""
+    producer, spec = upstream(github, analysis, FIRST, store=str(tmp_path / "store"))
+    dataset._git(["annex", "lock", "-q", "results/fit.txt"], cwd=producer)
+    dataset._git(["commit", "-q", "-m", "lock fit"], cwd=producer)
+    assert publish.publish(producer).ok
+    locked = dataset.head(producer)
+    root = analysis(spec)
+    assert not dataset.check_out(root, {(UPSTREAM, locked): ["results/fit.txt"]})[1]
+    assert (dataset.clone_at(root, UPSTREAM, locked) / "results" / "fit.txt").is_symlink()
+
+    stage = staging.take(root, dataset.head(root))
+    staging.give(stage, locked, ["results/fit.txt"], repository=UPSTREAM)
+
+    target = (stage.root / plan.COMMITS / locked / "results" / "fit.txt").readlink()
+    assert target.is_absolute() and not target.is_symlink()
+    assert target.read_text() == "first\n"
 
 
 def test_the_recorded_command_gives_a_past_commits_tree_on_a_fresh_clone(

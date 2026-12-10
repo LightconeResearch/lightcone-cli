@@ -1267,7 +1267,7 @@ def test_a_declared_store_is_enabled_only_where_one_waits(
 
     dataset._git(["remote", "remove", "shared"], cwd=repo)
     dataset.enable_store(repo)
-    assert forced == [["git", "annex", "init", "--autoenable", "--force"]]
+    assert forced == [["git", *dataset.reaching(repo), "annex", "init", "--autoenable", "--force"]]
     assert dataset.remote_url(repo, "shared") == str(tmp_path / "store")
 
     dataset._git(["annex", "dead", "shared"], cwd=repo)

@@ -622,13 +622,15 @@ def enable_store(directory: Path) -> None:
     it is not waited for.
 
     Naming the store to ``git annex enableremote`` instead leaves it
-    unreadable until confirmed (measured).
+    unreadable until confirmed (measured). Enabling one may reach it, so
+    git-annex is given lc's options for reaching a remote (:func:`reaching`).
 
     Args:
         directory: The repository root, where git-annex is set up.
     """
     if _waiting(directory, _configured(directory), _declared(directory)):
-        project._run(["git", "annex", "init", "--autoenable", "--force"], cwd=directory)
+        project._run(["git", *reaching(directory), "annex", "init", "--autoenable", "--force"],
+                     cwd=directory)
 
 
 def _waiting(
@@ -1598,8 +1600,10 @@ def check_out(
     """Check out each other repository at each commit read, for the files read there.
 
     The whole commit, one commit deep, in a clone of that repository of
-    lc's own (:func:`clone_at`), made once. One repository that cannot be
-    reached holds back only the files read there.
+    lc's own (:func:`clone_at`), made once. What git-annex keeps among the
+    files read is fetched from that repository's stores, which the clone
+    enables as any clone does. One repository that cannot be reached holds
+    back only the files read there.
 
     Args:
         directory: The project root.
@@ -1619,30 +1623,62 @@ def check_out(
     for (url, commit), read in sorted(wanted.items()):
         clone, paths = clone_at(directory, url, commit), sorted(set(read))
         held = {path for path in paths if here(clone / path)}
-        why = ""
+        why: dict[str, str] = {}
         try:
             _checked_out(directory, clone, url, commit)
+            annexed = [path for path in paths
+                       if not here(clone / path) and content.annex_key(clone / path)]
+            if annexed:
+                _annexed(clone)
+                why = get(clone, annexed)
         except project.ProjectError as error:
-            why = str(error)
+            why = dict.fromkeys(paths, str(error))
         for path in paths:
             name = f"{commit}:{path}"
             if here(clone / path):
                 if path not in held:
                     fetched.append(name)
-            else:
-                failed[name] = (f"{path} at {commit[:12]} of {url} could not be fetched: "
-                                f"{why or 'lc has no copy of its bytes'}")
+                continue
+            kept = content.standin(clone / path)
+            reason = why.get(path) or (f"its bytes are kept by {kept}, not git-annex"
+                                       if kept not in (None, "git-annex") else
+                                       "lc has no copy of its bytes")
+            failed[name] = f"{path} at {commit[:12]} of {url} could not be fetched: {reason}"
     return fetched, failed
 
 
 def _checked_out(directory: Path, clone: Path, url: str, commit: str) -> None:
     """Make *clone* a checkout of *commit* of the repository at *url*, one
-    commit deep, where it is not one yet."""
+    commit deep, where it is not one yet. git-annex commits there as the
+    project's committer, where git names one: a file git keeps needs none."""
     if (_ask(["rev-parse", "-q", "--verify", "HEAD"], cwd=clone) or "").strip() == commit:
         return
     clone.mkdir(parents=True, exist_ok=True)
     if not (clone / ".git").is_dir():
+        ident = re.match(r"(.*) <(.*)>", _ask(["var", "GIT_COMMITTER_IDENT"], cwd=directory) or "")
         _git(["init", "-q"], cwd=clone)
         _git(["remote", "add", "origin", url], cwd=clone)
+        if ident:
+            _git(["config", "user.name", ident[1]], cwd=clone)
+            _git(["config", "user.email", ident[2]], cwd=clone)
     _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin", commit], cwd=clone)
     _git(["checkout", "-q", "--detach", commit], cwd=clone)
+
+
+def _annexed(clone: Path) -> None:
+    """Fetch the other repository's ``git-annex`` branch into *clone*, and set
+    git-annex up there as any clone of it: the first time, and for a store
+    that repository declared since (:func:`enable_store`). A repository
+    git-annex was never set up in has no such branch."""
+    _ask([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin",
+          "+refs/heads/git-annex:refs/remotes/origin/git-annex"], cwd=clone)
+    if is_annexed(clone):
+        enable_store(clone)
+        return
+    if target(clone) is not None:
+        # As in a clone of a project on GitHub, which holds no annexed bytes.
+        _git(["config", "remote.origin.annex-ignore", "true"], cwd=clone)
+    # A fetched file is its object, hard-linked: nothing writes there.
+    _git(["config", "annex.thin", "true"], cwd=clone)
+    # It enables each store that repository declares, which may reach it.
+    _git([*reaching(clone), "annex", "init", "-q"], cwd=clone)
