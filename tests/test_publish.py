@@ -325,6 +325,48 @@ def test_a_clone_from_github_learns_the_store_and_fetches_from_it(
     assert _config(clone, "remote.origin.datalad-publish-depends") == dataset.STORE
 
 
+def test_the_projects_own_data_goes_to_the_store_and_a_clone_fetches_it(
+    github: GitHub, analysis: Callable[..., Path], inline: None, store: str, tmp_path: Path
+) -> None:
+    """A file the project put in `data/` is the project's, as its results
+    are: no source outside it holds the bytes, so the store does, and so
+    for an annexed file nothing reads."""
+    catalog, notes = "data/catalog.csv", "data/notes.txt"
+    root = _scaffolded(
+        analysis(_SPEC.replace(_CATALOG, catalog), {catalog: "catalog v1\n", notes: "notes\n"})
+    )
+    assert {catalog, notes} <= dataset.annexed(root, "HEAD").keys()
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+
+    report = publish.publish(root, _URL, visibility="private", data=store)
+
+    assert report.ok and report.published and not report.warnings, report.as_dict()
+    assert report.sent == {_FIT: "result", _SUMMARY: "result", catalog: "input", notes: "file"}
+    clone = _join(tmp_path)
+    fetched = fetch(clone, ["catalog"])
+    assert fetched.fetched == ["catalog"] and fetched.ok
+    assert (clone / catalog).read_text() == "catalog v1\n"
+
+
+def test_data_whose_bytes_are_nowhere_keeps_the_commits_back(
+    published: Path, github: GitHub, store: str, tmp_path: Path
+) -> None:
+    """A clone that never fetched a file the project added cannot publish
+    a commit naming it: no other clone could fetch it either."""
+    clone = _join(tmp_path)
+    added = clone / "data/extra.csv"
+    added.write_text("extra\n")
+    dataset.save(clone, [added], "more data")
+    key = dataset.annexed(clone, "HEAD")["data/extra.csv"]
+    dataset._git(["annex", "drop", "--force", "--key", key], cwd=clone)
+    before = _heads(github)
+
+    report = publish.publish(clone, confirm=store)
+
+    assert not report.ok and "neither this clone nor the store" in report.failed["data/extra.csv"]
+    assert _heads(github) == before
+
+
 def test_a_clone_that_has_yet_to_reach_the_store_takes_nothing_for_lost(
     published: Path, store: str, tmp_path: Path
 ) -> None:

@@ -759,21 +759,6 @@ def get(directory: Path, paths: Sequence[str], *, by_key: bool = False) -> dict[
     return {path: NO_REMOTE if now.get(path) == () else why for path, why in failed.items()}
 
 
-def held_by(directory: Path, remote: str, wanted: Sequence[str]) -> set[str]:
-    """Ask a remote, once, which of these keys it holds.
-
-    ``checkpresentkey --batch`` answers one ``1`` or ``0`` per key, and
-    ``0`` for every key of a remote it cannot reach (measured): only a
-    ``1`` says anything, and :func:`present` says why for the others.
-    """
-    if not wanted:
-        return set()
-    asked = _run([*reaching(directory), "annex", "checkpresentkey", "--batch", remote],
-                 cwd=directory, stdin="".join(f"{key}\n" for key in wanted))
-    return {key for key, answer in zip(wanted, asked.stdout.splitlines(), strict=False)
-            if answer.strip() == "1"}
-
-
 def present(directory: Path, key: str, remote: str) -> tuple[bool | None, str]:
     """Ask a remote whether it holds a key's bytes.
 
@@ -974,12 +959,13 @@ def readers(directory: Path) -> list[Reader]:
     return found
 
 
-def confirm_readers(directory: Path) -> None:
+def confirm_readers(directory: Path, *, check: bool = False) -> None:
     """Let git publish the log of an inherited source while keeping that source read-only.
 
     git-annex's pre-push hook requires verification even for a remote used only for
     reads. Keep that hook and verify only the exact import or producer declaration.
-    A changed address still needs the clone's explicit acceptance.
+    A changed address still needs the clone's explicit acceptance. With *check*, refuse
+    as a publication would, and confirm nothing.
     """
     for reader in readers(directory):
         expected = reader.settings()
@@ -991,6 +977,8 @@ def confirm_readers(directory: Path) -> None:
             raise project.ProjectError(
                 f"the advertised read address for {reader.name} has changed"
             )
+        if check:
+            continue
         _git(["config", f"remote.{reader.name}.annex-readonly", "true"], cwd=directory)
         confirm(directory, reader.name, expected)
 

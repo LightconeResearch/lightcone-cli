@@ -69,25 +69,16 @@ def remember(marker: Path, digest: str) -> None:
 
 @dataclass(frozen=True)
 class Route:
-    """The addresses of one read remote. Git-annex checks presence per remote."""
+    """The addresses of one read remote, as the project declares them."""
 
     remote: str
     addresses: tuple[str, ...]
-    # git-annex keeps a previously enabled remote at its old address until verified.
-    effective: bool = True
-
-    def check(self, root: Path, key: str) -> str:
-        """Ask git-annex whether this remote can supply the key."""
-        if not self.effective:
-            return f"this clone has not verified the advertised address for {self.remote}"
-        return dataset.present(root, key, self.remote)[1]
 
 
 @dataclass(frozen=True)
 class Pin:
     """Sources recorded for one exact key, including local-only registrations."""
 
-    key: str
     origins: tuple[str, ...]
     mounts: tuple[Path, ...]
     routes: tuple[Route, ...]
@@ -155,7 +146,6 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
     if not wanted:
         return {}
     declared = dataset._declared(root, automatic=False)
-    here = dataset._configured(root)
     archived = archives(dataset.readers(root))
     directories = {archive.name: archive.uuid for archive in archived}
     mounted = {archive.name: folder for archive in archived if (folder := archive.folder)}
@@ -205,15 +195,13 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
             if address and (
                 address.startswith("https://") or dataset.ssh_location(address)
             ):
-                local = here.get(remote, {})
-                active = local.get("annex-rsyncurl") or local.get("url")
-                routes.append(Route(remote, (address,), active == address))
+                routes.append(Route(remote, (address,)))
         # git-annex checks the web remote as a whole. Any of its URLs can supply the key.
         urls = tuple(dict.fromkeys(url for copy in found for url in copy.get("urls", [])
                                   if url.startswith("https://")))
         if urls:
             routes.append(Route("web", urls))
-        result[key] = Pin(key, tuple(origins), tuple(dict.fromkeys(mounts)), tuple(routes))
+        result[key] = Pin(tuple(origins), tuple(dict.fromkeys(mounts)), tuple(routes))
     return result
 
 
