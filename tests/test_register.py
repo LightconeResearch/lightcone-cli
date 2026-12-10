@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -66,6 +67,24 @@ def exposure(tmp_path: Path) -> Path:
     source.parent.mkdir(parents=True)
     source.write_bytes(b"exposure\n")
     return source
+
+
+@pytest.fixture
+def night(exposure: Path) -> Path:
+    """The exposure's folder, with nested and hidden files beside what a repository
+    keeps of its own, which is no file of it."""
+    folder = exposure.parent
+    (folder / "sub/deep").mkdir(parents=True)
+    (folder / "sub/flat.fits").write_bytes(b"flat\n")
+    (folder / "sub/deep/dark [1].fits").write_bytes(b"dark\n")
+    (folder / ".notes").write_bytes(b"seeing 0.8\n")
+    (folder / ".git").mkdir()
+    (folder / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    (folder / "sub/.git").write_text("gitdir: elsewhere\n")
+    return folder
+
+
+_NIGHT = [".notes", "raw.fits", "sub/deep/dark [1].fits", "sub/flat.fits"]
 
 
 @pytest.fixture
@@ -964,3 +983,162 @@ def test_a_retried_probe_shows_only_the_files_it_still_verifies(
         assert any(note.startswith(f"{_PATH} is unavailable") for note in outcome.notes)
     else:
         assert outcome.returncode == 0
+
+
+def test_a_folder_pins_each_file_as_registering_it_alone_would(
+    analysis: Callable[..., Path], night: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = analysis(_SPEC)
+    alone = clone_of(root, tmp_path)
+    monkeypatch.chdir(root)
+    result = CliRunner().invoke(main, ["register", str(night), "data/survey/night"])
+    assert result.exit_code == 0, result.output
+    names = [f"data/survey/night/{file}" for file in _NIGHT]
+    assert [line.split("  ")[0] for line in result.output.splitlines()] == names
+    for file, name in zip(_NIGHT, names, strict=True):
+        register(alone, str(night / file), name)
+    pinned = {name: key for name, key in dataset.annexed(root).items() if name in names}
+    assert sorted(pinned) == names
+    assert pinned == {name: key for name, key in dataset.annexed(alone).items() if name in names}
+    assert dataset.status(root) == [("A ", name) for name in names]
+    assert sorted(dataset.annexed(root, "survey/imports")) == [f"night/{file}" for file in _NIGHT]
+    found = sources.pins(root, pinned.values())
+    assert found == sources.pins(alone, pinned.values())
+    assert [found[pinned[name]].mounts for name in names] == [(night / file,) for file in _NIGHT]
+
+
+def test_a_folder_in_an_archive_is_imported_once_by_one_pattern(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    """An import matches every file of the archive against each pattern."""
+    root = analysis(_SPEC)
+    with patch.object(dataset, "_run", wraps=dataset._run) as commands:
+        register(root, str(night / "sub"), "data/survey/night/sub")
+    assert len([call for call in commands.call_args_list if "import" in call.args[0]]) == 1
+    assert dataset._git(["annex", "wanted", "survey"], cwd=root).strip() == "include=night/sub/*"
+    assert sorted(dataset.annexed(root, "survey/imports")) == [
+        "night/sub/deep/dark [1].fits", "night/sub/flat.fits",
+    ]
+    register(root, str(night / "raw.fits"), _PATH)
+    assert dataset._git(["annex", "wanted", "survey"], cwd=root).strip() == (
+        "include=night/sub/* or include=night/raw.fits"
+    )
+
+
+@pytest.mark.parametrize("dest", ["inputs/runs", "data"])
+def test_a_folder_of_subfolders_is_one_archive_imported_once(
+    analysis: Callable[..., Path], tmp_path: Path, dest: str,
+) -> None:
+    """A file no mount or `data/<name>` claims is read from the folder registered, not
+    from its own: an archive for each subfolder would be thousands of them. Registered
+    into `data/` itself, each file's `data/<name>` is a subfolder, which claims nothing."""
+    root = analysis(_SPEC)
+    runs = tmp_path / "archive/runs"
+    fits = [f"fit-{name}/chain.nc" for name in "abc"]
+    for fit in fits:
+        (runs / fit).parent.mkdir(parents=True)
+        (runs / fit).write_text(f"{fit}\n")
+    with patch.object(dataset, "_run", wraps=dataset._run) as commands:
+        register(root, str(runs), dest)
+    assert len([call for call in commands.call_args_list if "import" in call.args[0]]) == 1
+    (archive,) = sources.archives(dataset.readers(root))
+    assert archive.name == "runs" and archive.mounted == runs.resolve()
+    assert dataset._git(["annex", "wanted", "runs"], cwd=root).strip() == "include=*"
+    assert sorted(dataset.annexed(root, "runs/imports")) == fits
+    assert sorted(dataset.annexed(root)) == [f"{dest}/{fit}" for fit in fits]
+
+
+def test_a_folder_stages_nothing_where_one_destination_is_occupied(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    root = analysis(_SPEC)
+    taken = root / "data/survey/night/sub/flat.fits"
+    taken.parent.mkdir(parents=True)
+    taken.write_text("my own flat")
+    with pytest.raises(ProjectError, match="data/survey/night/sub/flat.fits is occupied"):
+        register(root, str(night), "data/survey/night")
+    assert dataset.status(root, untracked_files=True) == [("??", "data/survey/night/sub/flat.fits")]
+    assert not dataset._declared(root, automatic=False)
+    assert not (root / ".git/lc-registering").exists()
+
+
+def test_a_folder_names_the_file_whose_bytes_its_pin_does_not_name(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    root = analysis(_SPEC)
+    register(root, str(night), "data/survey/night")
+    forged = night / "sub/flat.fits"
+    forged.write_bytes(b"flaT\n")
+    with pytest.raises(ProjectError, match=f"^{re.escape(str(forged))}: content does not match"):
+        register(root, str(night), "data/survey/night")
+
+
+@pytest.mark.parametrize("stray", ["link", "pipe"])
+def test_a_mounted_folder_refuses_a_link_or_a_special_file(
+    stray: str, analysis: Callable[..., Path], night: Path,
+) -> None:
+    """Which file a link stands for is not the folder's to say."""
+    root = analysis(_SPEC)
+    odd = night / "sub/odd"
+    if stray == "link":
+        odd.symlink_to("flat.fits")
+    else:
+        os.mkfifo(odd)
+    with pytest.raises(ProjectError, match=f"^{re.escape(str(odd))} is (a link|not a regular)"):
+        register(root, str(night), "data/survey/night")
+    assert dataset.status(root) == []
+    assert not dataset._declared(root, automatic=False)
+
+
+def test_an_empty_folder_is_refused(analysis: Callable[..., Path], tmp_path: Path) -> None:
+    root = analysis(_SPEC)
+    empty = tmp_path / "empty"
+    (empty / ".git").mkdir(parents=True)
+    (empty / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    with pytest.raises(ProjectError, match="no file to register"):
+        register(root, str(empty), "data/empty")
+
+
+def test_a_folder_in_a_git_repository_is_refused(
+    analysis: Callable[..., Path], tmp_path: Path,
+) -> None:
+    """Which of its files a repository holds is its commit's to say, not the disk's."""
+    root = analysis(_SPEC)
+    runs = tmp_path / "repository/runs"
+    runs.mkdir(parents=True)
+    (runs / "chain.nc").write_text("chain\n")
+    dataset.init_git(runs.parent)
+    with pytest.raises(ProjectError, match="is in a git repository"):
+        register(root, str(runs), "inputs/runs")
+    assert dataset.status(root) == []
+    assert not dataset._declared(root, automatic=False)
+
+
+def test_each_command_of_a_folder_registration_takes_every_file_at_once(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    """A command per file costs git-annex's start-up thousands of times over."""
+    root = analysis(_SPEC)
+    with patch.object(project, "_run", wraps=project._run) as commands:
+        register(root, str(night), "data/survey/night")
+    pinned = {name: key for name, key in dataset.annexed(root).items()
+              if name.startswith("data/survey/night/")}
+    assert len(pinned) == len(_NIGHT)
+    named = {*pinned, *pinned.values(), *(str(night / file) for file in _NIGHT)}
+    assert not [call.args[0] for call in commands.call_args_list if named & set(call.args[0])]
+
+
+def test_a_file_a_folder_cannot_stage_is_named_and_the_others_stay_staged(
+    analysis: Callable[..., Path], night: Path,
+) -> None:
+    root = analysis(_SPEC)
+    closed = root / "data/survey/night/sub"
+    closed.mkdir(parents=True)
+    closed.chmod(0o555)
+    try:
+        with pytest.raises(ProjectError, match=r"could not stage data/survey/night/sub/deep/"):
+            register(root, str(night), "data/survey/night")
+    finally:
+        closed.chmod(0o755)
+    assert dataset.status(root) == [("A ", "data/survey/night/.notes"),
+                                    ("A ", "data/survey/night/raw.fits")]
