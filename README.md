@@ -45,7 +45,7 @@ drafted with any AI coding assistant.
 
 - **Multiverse analysis** — declare methodological decisions with multiple defensible options; `lc` materializes your analysis across every universe you define
 - **Provenance by construction** — every result is committed to git together with its ASTRA provenance record and a re-runnable run record; figures, metrics, tables and reports are committed to git itself and git-annex carries the data, so results travel with the repository
-- **External data** — `lc register` pins a mounted file, a versioned HTTPS download, or a file in another annex. Workers can read verified inputs in place. `lc publish` checks their read routes and sends generated outputs to the project’s store.
+- **External data** — `lc register` pins a mounted file, a versioned HTTPS download, or a file in another annex. Workers can read verified inputs in place. `lc publish` leaves them with their source, says which one no SSH address reaches, and sends the project’s own annexed files, results and data alike, to its store.
 - **Locked, isolated execution** — a project's environment is `pyproject.toml` + `uv.lock`; recipes run in it under a sandbox (Landlock on Linux, Seatbelt on macOS) that keeps undeclared files out and stray writes contained
 - **Containers and HPC** — declare `[tool.lightcone.image]` and recipes run in a content-addressed image archived in the repository itself; allocate local or Slurm Dask clusters explicitly with `lc compute`, then pass the cluster name or full ID to `run` or `materialize`
 

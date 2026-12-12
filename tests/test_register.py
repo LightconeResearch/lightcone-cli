@@ -304,7 +304,7 @@ def test_probe_verifies_the_mount_on_its_worker_and_leaves_the_reference(
     assert not dataset.locations(root, list(dataset.annexed(root).values()))
 
 
-def test_release_checks_archive_presence_and_a_reader_rejects_replaced_bytes(
+def test_a_release_names_an_archive_no_ssh_reaches_and_a_reader_rejects_replaced_bytes(
     analysis: Callable[..., Path],
     exposure: Path,
     inline: None,
@@ -312,28 +312,30 @@ def test_release_checks_archive_presence_and_a_reader_rejects_replaced_bytes(
     tmp_path: Path,
     github: GitHub,
 ) -> None:
+    """A registered file is read from its archive and never sent to the
+    store. One only this machine reaches is said, and holds nothing back."""
     root = analysis(_SPEC)
     register(root, str(exposure), _PATH)
     dataset.save(root, [root], "pin")
     key = dataset.annexed(root)[_PATH]
     assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    # Even a cached private original is never a solution to a missing read route.
+    # A copy cached in this clone is not sent either.
     assert dataset.get(root, [_PATH]) == {}
     before = publish.publish(root, check=True)
-    assert key in before.failed[_PATH] and _OUTPUT in before.failed[_PATH]
-    store = tmp_path / "output-store"
-    url = "github.com/alice/analysis"
-    blocked = publish.publish(root, url, visibility="private", data=str(store))
-    assert not blocked.ok and not store.exists() and not github.at("alice/analysis").exists()
+    assert before.ok and before.unsent == {_OUTPUT: "result"}
+    (said,) = [warning for warning in before.warnings if warning.startswith(_PATH)]
+    assert str(exposure) in said and "--ssh" in said
     register(root, str(exposure), _PATH, ssh="archive.test")
     register(root, str(exposure), _PATH, ssh="archive.test:" + str(exposure.parents[1]))
     assert len(dataset.stores(root)) == 0
+    store = tmp_path / "output-store"
+    url = "github.com/alice/analysis"
     released = publish.publish(root, url, visibility="private", data=str(store))
     assert released.ok and released.published, released.as_dict()
+    assert not any(w.startswith(_PATH) for w in released.warnings)
     assert released.sent == {_OUTPUT: "result"}
     assert "results/report.txt" not in dataset.annexed(root, "HEAD")
     assert not dataset.locations(store, [key])
-    assert released.inputs[_PATH].results == [_OUTPUT, "results/report.txt"]
 
     clone = clone_of(root, tmp_path)
     assert sources.file_status(clone, (_PATH,))[0]["mounts"] == [str(exposure)]
@@ -354,15 +356,17 @@ def test_release_checks_archive_presence_and_a_reader_rejects_replaced_bytes(
     assert not dataset.locations(clone, [key])
 
 
-def test_a_concurrent_change_to_the_advertised_route_keeps_the_release_back(
+def test_a_clone_publishes_with_an_inherited_archive_kept_read_only(
     analysis: Callable[..., Path],
     exposure: Path,
     inline: None,
     archive_ssh: None,
     tmp_path: Path,
     github: GitHub,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """git-annex's pre-push hook asks a clone to confirm every remote it
+    enabled, an archive's SSH address among them: lc confirms that one,
+    read-only, so nothing is ever sent there."""
     root = analysis(_SPEC)
     server = tmp_path / "mounted survey"
     shutil.copytree(exposure.parents[1], server)
@@ -371,38 +375,58 @@ def test_a_concurrent_change_to_the_advertised_route_keeps_the_release_back(
     assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
     target = "github.com/alice/analysis"
     assert publish.publish(root, target, visibility="private", data=str(tmp_path / "store")).ok
-    released = dataset.head(root)
     peer = clone_of(root, tmp_path)
     dataset._git(["remote", "set-url", "origin", "https://github.com/alice/analysis"], cwd=peer)
     assert publish.publish(peer, confirm=str(tmp_path / "store")).ok
     assert dataset._git(["config", "remote.survey-ssh.annex-readonly"], cwd=peer).strip() == "true"
-    (root / "notes").write_text("another release")
-    dataset.save(root, ["notes"], "another release")
-    bare = github.at("alice/analysis")
-    original = project._run
-    raced = False
 
-    def change_route(argv, **kwargs):  # type: ignore[no-untyped-def]
-        nonlocal raced
-        if "push" in argv and not raced:
-            raced = True
-            dataset._git(
-                [
-                    "annex",
-                    "enableremote",
-                    "survey-ssh",
-                    f"rsyncurl=archive.test:{tmp_path}/retired",
-                ],
-                cwd=peer,
-            )
-            dataset.record_copies(peer)
-            dataset._git(["push", "-q", str(bare), "git-annex"], cwd=peer)
-        return original(argv, **kwargs)
 
-    monkeypatch.setattr(project, "_run", change_route)
-    report = publish.publish(root)
-    assert raced and not report.ok and "retired" in report.failed[_PATH]
-    assert dataset._git(["rev-parse", "main"], cwd=bare).strip() == released
+def test_a_changed_archive_address_holds_back_only_a_clone_that_has_not_confirmed_it(
+    analysis: Callable[..., Path],
+    exposure: Path,
+    inline: None,
+    archive_ssh: None,
+    tmp_path: Path,
+    github: GitHub,
+) -> None:
+    """lc confirms an inherited archive only as the clone enabled it. A
+    clone that confirmed it before publishes on, its address in effect
+    until it confirms another; one that did not is refused before anything
+    is sent, and `--check` says so as soon as the clone has the change."""
+    root = analysis(_SPEC)
+    server = tmp_path / "mounted survey"
+    shutil.copytree(exposure.parents[1], server)
+    register(root, str(exposure), _PATH, ssh=f"archive.test:{server}")
+    dataset.save(root, [root], "registered input")
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    store = str(tmp_path / "store")
+    assert publish.publish(root, "github.com/alice/analysis", visibility="private", data=store).ok
+    clones = []
+    for name in ("confirmed", "unconfirmed"):
+        (tmp_path / name).mkdir()
+        clones.append(clone_of(root, tmp_path / name))
+        dataset._git(["remote", "set-url", "origin", "https://github.com/alice/analysis"],
+                     cwd=clones[-1])
+    confirmed, unconfirmed = clones
+    assert publish.publish(confirmed, confirm=store).ok
+    dataset._git(["fetch", "-q", "origin"], cwd=root)
+    dataset.record_copies(root)
+    dataset._git(["annex", "enableremote", "survey-ssh",
+                  f"rsyncurl=archive.test:{tmp_path}/retired"], cwd=root)
+    dataset.record_copies(root)
+    dataset._git(["push", "-q", "origin", "git-annex"], cwd=root)
+    (confirmed / "notes").write_text("another release")
+    dataset.save(confirmed, ["notes"], "another release")
+    dataset._git(["fetch", "-q", "origin"], cwd=confirmed)
+    assert publish.publish(confirmed, check=True).ok
+    assert publish.publish(confirmed).ok
+    shown = dataset._git(["rev-parse", "main"], cwd=github.at("alice/analysis")).strip()
+    dataset._git(["pull", "-q", "origin", "main"], cwd=unconfirmed)
+    dataset._git(["fetch", "-q", "origin"], cwd=unconfirmed)
+    for check in (True, False):
+        with pytest.raises(ProjectError, match="read address for survey-ssh has changed"):
+            publish.publish(unconfirmed, confirm=store, check=check)
+    assert dataset._git(["rev-parse", "main"], cwd=github.at("alice/analysis")).strip() == shown
 
 
 def test_release_follows_historical_results_to_their_original_inputs(
@@ -438,8 +462,8 @@ outputs:
     # Staged and unstaged declarations must never change which revision a release checks.
     (root / "astra.yaml").write_text('spec_version: "0.1.0"\n')
     check = publish.publish(root, check=True)
-    assert check.inputs[name].key == key
-    assert "results/summary.txt" in check.failed[name]
+    assert check.ok and name not in check.unsent
+    assert any(w.startswith(name) for w in check.warnings)
     assert check.unsent[f"{revision}:{_OUTPUT}"] == "result"
     # A fresh clone can fetch the historical pin even with different bytes at the same path.
     dataset._git(["annex", "get", "--from=survey", "--key", key], cwd=root)
@@ -455,18 +479,20 @@ outputs:
     assert current.read_text() == "new exposure\n"
 
 
-def test_an_unrelated_pin_needs_neither_a_read_route_nor_an_output_store(
+def test_an_unrelated_pin_needs_no_output_store(
     analysis: Callable[..., Path],
     exposure: Path,
     github: GitHub,
 ) -> None:
     root = analysis('spec_version: "0.1.0"\n')
+    image = ".datalad/environments/lc-env-0123456789abcdef/image"
     register(root, str(exposure), _PATH)
-    register(root, str(exposure), ".datalad/environments/lc-env-0123456789abcdef/image")
+    register(root, str(exposure), image)
     dataset.save(root, [root], "standalone pin")
     report = publish.publish(root, "github.com/alice/standalone", visibility="private")
     assert report.ok and report.published and not report.sent and not report.store
     assert not dataset.stores(root)
+    assert sorted(warning.split()[0] for warning in report.warnings) == [image, _PATH]
 
 
 @pytest.mark.parametrize("initialized", [True, False])
@@ -508,11 +534,9 @@ def test_a_metadata_only_producer_checkout_registers_its_durable_ssh_holder(
     assert not dataset.locations(root, [key]) and not dataset.stores(root)
     (endpoint,) = sources.pins(root, [key])[key].routes
     assert endpoint.addresses == (f"ssh://archive.test{producer}",)
-    assert endpoint.check(root, key)
     flat = tmp_path / "flat"
     flat.write_bytes(b"flat")
     dataset._git(["annex", "setkey", key, str(flat)], cwd=producer)
-    assert not endpoint.check(root, key)
     # The temporary producer checkout is gone. Fetch uses the durable endpoint for this key.
     clone.rename(tmp_path / "retired-checkout")
     assert fetch(root, ["raw"]).fetched == ["raw"]
@@ -573,14 +597,10 @@ def test_a_changed_mount_requires_an_explicit_fetch_from_a_working_alternate(
     assert not dataset.locations(root, [key])
     with patch.object(dataset, "_run", wraps=dataset._run) as commands:
         release = publish.publish(root, check=True)
-    assert release.ok and release.inputs[_PATH].reachable == {"survey-ssh": (address,)}
-    assert url in str(release.warnings)
-    # Each remote is asked once; only the one that does not answer for the
-    # key is asked again on its own, for the reason.
-    queries = [call.args[0][call.args[0].index("checkpresentkey") + 1:]
-               for call in commands.call_args_list if "checkpresentkey" in call.args[0]]
-    assert sorted(queries) == sorted([["--batch", "survey-ssh"], ["--batch", "web"],
-                                      [key, "web"]])
+    # Its sources are for readers to reach: a release asks none of them.
+    assert release.ok and _PATH not in release.unsent
+    assert not any(w.startswith(_PATH) for w in release.warnings)
+    assert not [call for call in commands.call_args_list if "checkpresentkey" in call.args[0]]
     assert fetch(root, ["raw"]).fetched == ["raw"]
     assert dataset.locations(root, [key])[key].read_bytes() == b"exposure\n"
     assert materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID).ok
@@ -634,7 +654,7 @@ def test_an_external_file_at_an_output_path_never_enters_the_store(
     assert _OUTPUT not in again.unsent and not again.failed
 
 
-def test_a_stale_saved_result_still_needs_its_original_private_input(
+def test_a_stale_saved_result_names_its_original_input_no_ssh_reaches(
     analysis: Callable[..., Path], exposure: Path, inline: None, github: GitHub, tmp_path: Path,
 ) -> None:
     root = analysis(_SPEC)
@@ -644,13 +664,15 @@ def test_a_stale_saved_result_still_needs_its_original_private_input(
     assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
     (root / "astra.yaml").write_text(_SPEC.replace(_PATH, "catalog.txt"))
     (root / "catalog.txt").write_text("different input\n")
+    dataset._git(["rm", "-q", "--", _PATH], cwd=root)
     dataset.save(root, [root], "switch to Git-backed input")
     store = tmp_path / "store"
     report = publish.publish(root, "github.com/alice/stale", visibility="private", data=str(store))
-    assert _OUTPUT in report.failed[f"{made}:{_PATH}"]
-    assert not store.exists() and not github.at("alice/stale").exists()
+    assert report.ok and report.sent == {_OUTPUT: "result"}
+    assert any(w.startswith(f"{made}:{_PATH}") for w in report.warnings)
     assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    assert publish.publish(root, "github.com/alice/stale", visibility="private", data=str(store)).ok
+    again = publish.publish(root)
+    assert again.ok and not any("SSH" in w for w in again.warnings)
 
 
 def test_a_native_directory_import_is_read_on_the_mount_without_copying(
@@ -687,7 +709,8 @@ def test_a_current_result_keeps_its_original_archive_dependency_if_the_input_mov
     assert _PATH not in dataset.annexed(root, "HEAD")
     assert materialize.status(root).results[0].state == "ok"
     check = publish.publish(root, check=True)
-    assert _OUTPUT in check.failed[f"{made}:{_PATH}"]
+    assert check.ok
+    assert any(w.startswith(f"{made}:{_PATH}") for w in check.warnings)
 
 
 def test_an_ssh_fetch_can_be_retried_after_access_is_restored(
@@ -733,11 +756,10 @@ def test_ssh_registration_only_advertises_the_directory(
         offline.setenv("GIT_SSH_COMMAND", str(sentinel))
         offline.setenv("PATH", str(sentinel.parent) + os.pathsep + os.environ["PATH"])
         register(root, str(exposure), _PATH, ssh=address)
+        dataset.save(root, [root], "advertise the offline archive")
+        check = publish.publish(root, check=True)
         assert not log.exists()
-    dataset.save(root, [root], "advertise the offline archive")
-    shutil.copytree(exposure.parents[1], server)
-    check = publish.publish(root, check=True)
-    assert check.inputs[_PATH].reachable == {"survey-ssh": (address,)}
+    assert check.ok and not any(w.startswith(_PATH) for w in check.warnings)
 
 
 @pytest.mark.parametrize("trusted", [True, False])
@@ -771,7 +793,7 @@ def test_a_url_first_pin_gains_a_native_archive_and_keeps_its_url(
     assert (clone / _PATH).read_bytes() == exposure.read_bytes()
 
 
-def test_native_web_presence_is_enough_for_release_and_get_checks_the_bytes(
+def test_a_web_address_is_enough_for_release_and_get_checks_the_bytes(
     analysis: Callable[..., Path], exposure: Path, web_archive: tuple[str, list[str]],
     tmp_path: Path,
 ) -> None:
@@ -784,52 +806,17 @@ def test_native_web_presence_is_enough_for_release_and_get_checks_the_bytes(
     assert not requests
     dataset.save(root, [root], "web addresses for the pinned exposure")
     key = dataset.annexed(root)[_PATH]
-    assert _PATH in publish.publish(root, check=True).failed
-    (tmp_path / "web/raw.fits").write_bytes(b"forgery!\n")
+    # A URL is its own read address: a release neither asks for it nor warns.
     report = publish.publish(root, check=True)
-    assert report.ok and set(report.inputs[_PATH].reachable["web"]) == {url, url + "/absent"}
-    assert "GET" not in requests
+    assert report.ok and not any(w.startswith(_PATH) for w in report.warnings)
+    assert not requests
+    (tmp_path / "web/raw.fits").write_bytes(b"forgery!\n")
     attempt = dataset._run(["-c", "annex.verify=true", "annex", "get", "--from=web",
                             "--", _PATH], cwd=root)
     assert attempt.returncode != 0 and not dataset.locations(root, [key])
     (tmp_path / "web/raw.fits").write_bytes(exposure.read_bytes())
     dataset._git(["annex", "get", "--from=web", "--", _PATH], cwd=root)
     assert (root / _PATH).read_bytes() == exposure.read_bytes()
-
-
-def test_release_checks_distinct_file_urls_in_one_web_batch(
-    analysis: Callable[..., Path], web_archive: tuple[str, list[str]], tmp_path: Path,
-) -> None:
-    root = analysis("""
-        spec_version: "0.1.0"
-        inputs:
-          raw: {path: data/raw.fits}
-          flat: {path: data/flat.fits}
-        outputs:
-          spectrum:
-            type: data
-            format: txt
-            inputs: [raw, flat]
-            recipe:
-              command: cat {inputs.raw} {inputs.flat} > {output}
-    """)
-    raw_url, _ = web_archive
-    flat_url = raw_url.rsplit("/", 1)[0] + "/flat.fits"
-    dataset._git(["config", "annex.security.allowed-ip-addresses", "127.0.0.1"], cwd=root)
-    register(root, raw_url, "data/raw.fits", sha256=hashlib.sha256(b"raw").hexdigest())
-    register(root, flat_url, "data/flat.fits", sha256=hashlib.sha256(b"flat").hexdigest())
-    dataset.save(root, [root], "pin both web inputs")
-    (tmp_path / "web/raw.fits").write_bytes(b"raw")
-
-    with patch.object(dataset, "held_by", wraps=dataset.held_by) as batch:
-        report = publish.publish(root, check=True)
-
-    batch.assert_called_once()
-    _, remote, keys = batch.call_args.args
-    assert remote == "web" and set(keys) == {item.key for item in report.inputs.values()}
-    assert report.inputs["data/raw.fits"].reachable == {"web": (raw_url,)}
-    assert set(report.failed) == {"data/flat.fits"}
-    assert flat_url in report.inputs["data/flat.fits"].errors
 
 
 def test_a_fresh_clone_can_extend_an_archive_and_distinguish_two_raw_directories(
@@ -886,7 +873,7 @@ def test_a_release_reads_the_commit_a_run_started_from_without_a_checkout_of_it(
     assert materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID).ok
     with patch.object(staging, "take", wraps=staging.take) as taken:
         release = publish.publish(root, check=True)
-    assert taken.call_count == 1 and _PATH in release.inputs
+    assert taken.call_count == 1 and release.ok
 
 
 def test_a_pin_of_another_hash_is_registered_against_its_archive_and_kept(

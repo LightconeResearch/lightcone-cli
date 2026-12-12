@@ -19,6 +19,8 @@ from pathlib import Path
 import pytest
 
 from lightcone import _sandbox_exec
+from lightcone.engine.sandbox.landlock import LandlockBackend
+from lightcone.engine.sandbox.model import Capability, Policy
 
 SHIM = [sys.executable, "-m", "lightcone._sandbox_exec"]
 
@@ -81,6 +83,21 @@ def test_the_shim_imports_nothing_from_lightcone() -> None:
         "lightcone",
         "lightcone._sandbox_exec",
     ]
+
+
+def test_the_shim_imports_nothing_from_the_folder_it_runs_in(tmp_path: Path) -> None:
+    """A recipe runs in its analysis's folder, and `python -m` puts the
+    current folder first on the module path. A `json.py` there would be
+    imported in place of the stdlib's and run before the restriction,
+    unsandboxed, while the record attests a sandbox."""
+    canary = tmp_path / "canary"
+    (tmp_path / "json.py").write_text(f"open({str(canary)!r}, 'w').close()\n")
+    backend = LandlockBackend(
+        capability=Capability(kind="landlock", landlock_abi=4), interpreter=sys.executable
+    )
+    policy = Policy(read=(tmp_path,), write=(), execute=(), tmp_home=tmp_path)
+    subprocess.run(backend.wrap(policy, ["true"]), cwd=tmp_path, capture_output=True, check=False)
+    assert not canary.exists()
 
 
 def test_the_shim_uses_only_the_standard_library() -> None:

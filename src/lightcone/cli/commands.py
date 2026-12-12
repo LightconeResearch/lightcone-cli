@@ -754,14 +754,16 @@ def publish(
     check_only: bool,
     as_json: bool,
 ) -> None:
-    """Publish the committed analysis to GitHub and its annexed outputs to the store.
+    """Publish the committed analysis to GitHub and its annexed files to the store.
 
     Supply github.com/OWNER/NAME for a first publication. Choose --private or --public
-    to create the repository and --data to declare a store for annexed outputs.
+    to create the repository and --data to declare a store for its annexed files.
 
-    Every rebuild input must travel in Git or have a reachable annex remote. --check
-    previews the committed dependency graph, including historical pins. A release
-    copies generated content, records its locations and pushes both refs atomically.
+    The store receives every annexed file of the commit, with those the analysis
+    reads at other commits and those its results were made from. A file registered
+    from outside the project stays with its source; one no SSH address reaches is
+    reported. --check previews this. A release copies the files, records their
+    locations and pushes both refs atomically.
 
     A clone that did not choose the store confirms it once before it
     publishes, with --confirm-data: lc shows where the data goes and
@@ -852,13 +854,13 @@ def _render_materialize_output(
 
 
 def _counted(files: dict[str, str]) -> str:
-    """Count the generated results and container images in a publication."""
+    """Count the results, inputs, images and other files in a publication."""
     tally: dict[str, int] = {}
     for kind in files.values():
         tally[kind] = tally.get(kind, 0) + 1
     return ", ".join(
         f"{count} {kind}{'s' if count > 1 else ''}"
-        for kind in ("result", "image")
+        for kind in ("result", "input", "image", "file")
         if (count := tally.get(kind))
     )
 
@@ -873,12 +875,6 @@ def _render_publish_output(report: PublishReport, *, dry_run: bool) -> None:
 
     target, store = report.target, escape(report.store)
     lines = []
-    for path, checked in report.inputs.items():
-        if checked.reachable:
-            lines.append(f"  {_DONE} {escape(path)}  {escape(checked.key)}"
-                         f"  required by {escape(', '.join(checked.results))}")
-            lines.extend(f"      {escape(remote)}  {escape(' or '.join(addresses))}"
-                         for remote, addresses in checked.reachable.items())
     if report.created:
         lines.append(f"  {_DONE} created  {target}, {report.visibility}")
     if report.declared:
