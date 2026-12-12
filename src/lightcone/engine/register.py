@@ -149,7 +149,8 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         expected = archive.settings()
         assert expected is not None  # checked as an archive in a folder above
         dataset.confirm(root, remote, expected)
-    # Directory imports use the preferred-content expression to select files.
+    # Directory imports use the preferred-content expression to select files;
+    # the project's .gitignore says nothing about an archive's paths.
     # git-annex reuses unchanged imports and keeps each file's native version ID.
     pattern = "include=" + escape(relative).replace(" ", "[[:space:]]")
     wanted = dataset._git(["annex", "wanted", remote], cwd=root).strip()
@@ -175,7 +176,7 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         dataset._git(
             ["-c", "annex.largefiles=anything", "-c", "annex.dotfiles=true",
              "annex", "import", "imports", "--from", remote, "--no-content",
-             f"--backend={backend}"],
+             "--no-check-gitignore", f"--backend={backend}"],
             cwd=root,
         )
         key = dataset.keys(root, [ref]).get(ref, "")
