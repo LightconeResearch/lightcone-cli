@@ -810,8 +810,9 @@ def _machine_preflight(root: Path) -> None:
     try:
         machine = json.loads(proc.stdout)[0]
         state = str(machine.get("State", ""))
-        mounts = [str(m.get("Source", "")) for m in machine.get("Mounts", [])]
-    except (json.JSONDecodeError, IndexError, KeyError, TypeError):
+        listed = machine.get("Mounts")
+        mounts = None if listed is None else [str(m.get("Source", "")) for m in listed]
+    except (json.JSONDecodeError, IndexError, KeyError, AttributeError, TypeError):
         return  # an unreadable inspect is not a refusal; the mount will speak
     if state and state != "running":
         # `inspect` succeeds on a stopped machine, so without this the
@@ -821,6 +822,11 @@ def _machine_preflight(root: Path) -> None:
             f"the podman machine is {state}, not running — start it:\n"
             "  podman machine start"
         )
+    if mounts is None:
+        # podman 6 does not list the machine's shares in `inspect`. An
+        # absent list is "can't tell", like an unreadable inspect, not
+        # "nothing is shared", which would refuse every run on such a machine.
+        return
     shared = [m for m in mounts if m]
     if not any(str(root) == m or str(root).startswith(m.rstrip("/") + "/") for m in shared):
         # An empty share list refuses too: a bind whose source the VM
@@ -830,6 +836,9 @@ def _machine_preflight(root: Path) -> None:
         raise ProjectError(
             f"{root} is outside the podman machine's shared directories "
             f"({', '.join(shared) or 'none'}), so its bind mount would arrive "
-            f"empty. Share it:\n  podman machine stop\n"
-            f"  podman machine set --volume {root}\n  podman machine start"
+            f"empty. Move the project under a shared directory, or recreate the "
+            f"machine with it shared (this deletes the machine's images):\n"
+            f"  podman machine rm\n"
+            f"  podman machine init --volume $HOME:$HOME --volume {root}:{root}\n"
+            f"  podman machine start"
         )

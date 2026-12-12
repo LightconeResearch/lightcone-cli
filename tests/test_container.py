@@ -577,16 +577,39 @@ def test_a_project_outside_the_machine_shares_is_a_refusal(
         )
 
     machine(["/Users"])
-    with pytest.raises(ProjectError, match="podman machine set"):
+    with pytest.raises(ProjectError, match="podman machine init --volume"):
         container.runtime_name(root)
 
     # A machine sharing nothing at all is the same refusal, not a pass.
     machine([])
-    with pytest.raises(ProjectError, match="podman machine set"):
+    with pytest.raises(ProjectError, match="podman machine init --volume"):
         container.runtime_name(root)
 
     machine([str(root.parent)])
     assert container.runtime_name(root) == "podman"
+
+
+def test_a_machine_that_lists_no_mounts_is_not_a_refusal(
+    root: Path, fake: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """podman 6's `machine inspect` has no Mounts key at all. Absent is
+    "can't tell", not "nothing shared"; the state check still holds."""
+    _darwin(monkeypatch)
+
+    def machine(state: str) -> None:
+        inspect = json.dumps([{"State": state, "Rootful": False}])
+        monkeypatch.setattr(
+            project,
+            "_run",
+            lambda argv, *, cwd, **_: MagicMock(returncode=0, stdout=inspect, stderr=""),
+        )
+
+    machine("running")
+    assert container.runtime_name(root) == "podman"
+
+    machine("stopped")
+    with pytest.raises(ProjectError, match="podman machine start"):
+        container.runtime_name(root)
 
 
 def test_a_stopped_machine_is_a_refusal_naming_start(
