@@ -348,6 +348,7 @@ def materialize(
         running,
         {found.task.id for found in classified if found.certain()},
     )
+    report.warnings.extend(dataset.check_out(root, plan.elsewhere(files))[1].values())
     dsid = dataset.dataset_id(root)
     with cluster_for_run(cluster_id) as scheduler:
         requirements = scheduler.validate(running)

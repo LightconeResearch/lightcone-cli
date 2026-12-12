@@ -348,15 +348,33 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
     analysis = plan.resolved(root)
     ids: dict[str, list[str]] = {}
     historical: set[str] = set()
-    for name, (_, file) in plan.named_inputs(analysis).items():
+    named = plan.named_inputs(analysis)
+    for name, (_, file) in named.items():
+        if file.commit and file.commit.repository:
+            continue
         ids.setdefault(file.qualified, []).append(name)
         if file.commit:
             historical.add(file.qualified)
+    made = {r.id: plan.SourceFile(r.places[0].file_path, r.commit) for r in analysis.results}
     for result in analysis.results:
-        path = plan.SourceFile(result.places[0].file_path, result.commit).qualified
-        ids.setdefault(path, []).append(result.id)
+        if result.commit and result.commit.repository:
+            continue
+        ids.setdefault(made[result.id].qualified, []).append(result.id)
         if result.commit:
-            historical.add(path)
+            historical.add(made[result.id].qualified)
+    # Of another repository, each named input, and what this analysis reads
+    # there, by the ids it reads it as.
+    inputs = {ref: (name, file) for name, (ref, file) in named.items()}
+    theirs: dict[str, tuple[plan.SourceFile, set[str]]] = {}
+    for name, file in inputs.values():
+        if file.commit and file.commit.repository:
+            theirs.setdefault(file.qualified, (file, set()))[1].add(name)
+    for result in analysis.results:
+        for source in result.inputs if not result.commit else ():
+            name, file = ((source.result, made[source.result]) if source.result
+                          else inputs[str(source.input)])
+            if file.commit and file.commit.repository:
+                theirs.setdefault(file.qualified, (file, set()))[1].add(name)
     if paths:
         historical.intersection_update(paths)
     annex: dict[str, str] = {}
@@ -443,4 +461,32 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
                 "verification": verification,
             }
         )
+    for name, (file, readers) in sorted(theirs.items()):
+        if not paths or name in paths:
+            facts.append(_theirs(root, name, file, sorted(readers)))
     return facts
+
+
+def _theirs(root: Path, name: str, file: plan.SourceFile, ids: list[str]) -> dict[str, object]:
+    """Describe a file of another repository as lc's checkout of it holds it, offline."""
+    assert file.commit and file.commit.repository
+    clone = dataset.clone_at(root, file.commit.repository, file.commit.id)
+    there, key, blob = clone / file.path, "", ""
+    if (clone / ".git").is_dir():
+        key = (dataset.keys(clone, [name]).get(name, "") if dataset.is_annexed(clone)
+               else content.annex_key(there) or "")
+        blob = "" if key else (dataset._ask(["rev-parse", "-q", "--verify", name], cwd=clone)
+                               or "").strip()
+    held = there.is_file() and not content.standin(there)
+    return {
+        "path": name,
+        "ids": ids,
+        "key": key or None,
+        "git_blob": blob or None,
+        "sources": [file.commit.repository],
+        "mounts": [],
+        "routes": [],
+        "route_verification": None,
+        "availability": "available locally" if held else "fetch needed",
+        "verification": ("annex object" if key else "git blob") if held else "unverified",
+    }

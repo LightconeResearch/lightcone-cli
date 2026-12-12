@@ -594,6 +594,10 @@ def main(argv: list[str]) -> int:
         runtime = container.runtime_for_run(
             root, build=False, use_gpus=TaskResources.parse(task.resources).gpus > 0,
         )
+        # What it reads of another repository, as a run checks it out.
+        elsewhere = plan.elsewhere(file for _, file in task.sources)
+        for warning in dataset.check_out(root, elsewhere)[1].values():
+            print(f"warning: {warning}", file=sys.stderr)
         with staging.take(root, dataset.head(root)) as stage:
             task = task.at(stage.root)
             environment = identity.environment(stage.root)

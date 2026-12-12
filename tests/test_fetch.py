@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import CLUSTER_ID, DISTINCT_RESULTS, clone_of, remote_origin
+from conftest import (
+    CLUSTER_ID,
+    DISTINCT_RESULTS,
+    UPSTREAM,
+    GitHub,
+    clone_of,
+    remote_origin,
+    upstream,
+)
 
 from lightcone.engine import content, dataset, materialize
 from lightcone.engine.fetch import fetch
@@ -194,3 +203,41 @@ def test_a_remote_that_cannot_be_reached_is_left_as_the_log_has_it(
     assert not report.ok
     first = materialize.status(clone).results[0]
     assert (first.state, first.unfetched, first.remotes) == ("ok", True, ["origin"])
+
+
+#: Two inputs of another repository's analysis, both its one file.
+_CATALOGS = ('spec_version: "0.1.0"\ninputs:\n  catalog: {path: catalog.txt}\n'
+             '  stars: {path: catalog.txt}\n')
+
+def test_an_input_of_another_repository_is_checked_out_when_named(
+    github: GitHub, analysis: Callable[..., Path], inline: None
+) -> None:
+    """In lc's checkout of that repository, as a named input is fetched at
+    its declared revision; with no target, nothing of it is."""
+    producer, reads = upstream(github, analysis, _CATALOGS, {"catalog.txt": "stars\n"})
+    root = analysis(reads.replace("[upstream.fit]", "[upstream.catalog]"))
+
+    assert fetch(root, []).ok and not (root / dataset.CLONES).exists()
+    report = fetch(root, ["upstream.catalog", "upstream.stars"])
+
+    assert report.ok, report.failed
+    assert report.fetched == report.inputs == ["upstream.catalog", "upstream.stars"]
+    checkout = dataset.clone_at(root, UPSTREAM, dataset.head(producer))
+    assert (checkout / "catalog.txt").read_text() == "stars\n"
+    assert fetch(root, ["upstream.catalog"]).present == ["upstream.catalog"]
+
+
+def test_an_input_git_keeps_in_another_repository_needs_no_committer(
+    github: GitHub, analysis: Callable[..., Path], inline: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing is committed in lc's checkout for it."""
+    _, reads = upstream(github, analysis, _CATALOGS, {"catalog.txt": "stars\n"})
+    root = analysis(reads.replace("[upstream.fit]", "[upstream.catalog]"))
+    for key in ("user.email", "user.name"):
+        dataset._git(["config", "--unset", key], cwd=root)
+    config = Path(os.environ["GIT_CONFIG_GLOBAL"])
+    config.write_text(config.read_text().replace("\tname = Test\n\temail = t@example.com\n",
+                                                 "\tuseConfigOnly = true\n"))
+    assert not dataset._git_ok(["var", "GIT_COMMITTER_IDENT"], cwd=root)
+
+    assert fetch(root, ["upstream.catalog"]).fetched == ["upstream.catalog"]

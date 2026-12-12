@@ -18,10 +18,12 @@ to: the project's or a sub-analysis it declares by path. Each such
 analysis is inside the project's folder, so whatever a run reads or
 writes of the working tree is there, and nowhere else. A result from a
 commit is no task: it is read, never built, as its record at that commit
-gives it. Whatever a recipe reads at another commit of the project's own
-history, a run places under :data:`COMMITS`, and ASTRA's command names it
-there. ASTRA enforces the repository boundary and read-only commits; lc
-refuses remote repositories, whose storage is outside this project.
+gives it. Whatever a recipe reads at another commit, of the project's own
+history or of another repository, a run places under :data:`COMMITS`, and
+ASTRA's command names it there. ASTRA enforces the repository boundary and
+read-only commits. What a recipe reads of another repository's commit, a
+verb that may transfer content checks out beside the project, and a run
+reads it from there.
 
 Nothing here schedules anything. ASTRA lists each result after every
 result it reads, and the graph keeps that order, which is all ``--check``
@@ -30,8 +32,9 @@ needs; at execution time ordering is Dask's job.
 
 from __future__ import annotations
 
+import os
 import posixpath
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
@@ -54,9 +57,6 @@ ResultId = str
 #: run's project root: ASTRA names it at ``<COMMITS>/<commit id>/<path>``,
 #: its path in that commit.
 COMMITS = ".lightcone/commits"
-
-_FOREIGN = ("the analysis `{}` is declared from another repository, and lc reads other "
-            "commits from the project's own history only.")
 
 #: Of what ASTRA notes for an author, the two a run would silently live
 #: with: an output nothing plans, and a command that runs code from outside
@@ -307,33 +307,57 @@ def inspect(
         dataset.populate(root)
         if enable_remotes:
             dataset.enable_store(root)
-    graph = build(root)
+    graph = build(root, online=enable_remotes)
     warnings.extend(graph.notes)
     if targets:
         graph = graph.closure(graph.resolve(list(targets)))
     return graph, environment
 
 
-def resolved(root: Path) -> ResolvedAnalysis:
-    """Resolve local and historical declarations without contacting a remote."""
+def elsewhere(files: Iterable[SourceFile]) -> dict[tuple[str, str], set[str]]:
+    """Of *files*, another repository's: its URL and commit → their paths."""
+    found: dict[tuple[str, str], set[str]] = {}
+    for file in files:
+        if file.commit and file.commit.repository:
+            found.setdefault((file.commit.repository, file.commit.id), set()).add(file.path)
+    return found
+
+
+def resolved(root: Path, *, online: bool = False) -> ResolvedAnalysis:
+    """Resolve the analysis offline, reading another repository's commits as fetched before.
+
+    ASTRA reads such a commit from its cache. *online*, ASTRA fetches one
+    its cache lacks.
+
+    Args:
+        root: The project root.
+        online: Fetch another repository's commits ASTRA's cache lacks, for
+            a verb that may transfer content.
+    """
     from astra import api
 
-    with asking_astra(root):
-        analysis = api.resolve(root, commits=COMMITS, offline=True)
-    if elsewhere := sorted(
-        each.key for each in analysis.analyses if each.commit and each.commit.repository
-    ):
-        raise ProjectError(_FOREIGN.format(elsewhere[0]))
+    with asking_astra(root, online=online):
+        try:
+            analysis = api.resolve(root, commits=COMMITS, offline=True)
+        except api.InvalidAnalysisError as e:
+            if not online or all(d.code != "REMOTE_UNREACHABLE" for d in e.report.diagnostics):
+                raise
+            analysis = api.resolve(root, commits=COMMITS, offline=False)
     return analysis
 
 
-def checked(root: Path) -> tuple[ResolvedAnalysis, StatusReport]:
-    """Resolve the analysis and ask ASTRA's checker about the same commit, offline."""
+def checked(root: Path, *, online: bool = False) -> tuple[ResolvedAnalysis, StatusReport]:
+    """Resolve the analysis and ask ASTRA's checker about the same commit, offline.
+
+    *online*, the checker fetches the records of another repository it reads.
+    """
     from astra import api
 
-    analysis = resolved(root)
-    with asking_astra(root):
-        report = api.status(root, offline=True)
+    analysis = resolved(root, online=online)
+    elsewhere = online and any(each.commit and each.commit.repository
+                               for each in analysis.analyses)
+    with asking_astra(root, online=elsewhere):
+        report = api.status(root, offline=not elsewhere)
     if report.head != analysis.head:
         # The statuses are of another commit's results than the ones resolved.
         raise ProjectError(
@@ -352,11 +376,13 @@ def named_inputs(analysis: ResolvedAnalysis) -> dict[str, tuple[str, SourceFile]
     }
 
 
-def build(root: Path) -> Graph:
+def build(root: Path, *, online: bool = False) -> Graph:
     """Read a project's analysis into a graph of tasks.
 
     Args:
         root: The project root.
+        online: Fetch what another repository's commits lack here
+            (:func:`resolved`).
 
     Returns:
         One task per result of the working tree, each after the tasks it
@@ -364,10 +390,11 @@ def build(root: Path) -> Graph:
 
     Raises:
         ProjectError: If there is no analysis, ASTRA finds it invalid, an
-            analysis is declared from another repository, or the repository
-            moved between ASTRA's two answers.
+            analysis is declared from another repository at a commit this
+            clone has not fetched, or the repository moved between ASTRA's
+            two answers.
     """
-    analysis, report = checked(root)
+    analysis, report = checked(root, online=online)
     outputs = {
         output.ref: (each.folder, output) for each in analysis.analyses for output in each.outputs
     }
@@ -418,7 +445,7 @@ def build(root: Path) -> Graph:
 
 
 @contextmanager
-def asking_astra(root: Path) -> Iterator[None]:
+def asking_astra(root: Path, *, online: bool = False) -> Iterator[None]:
     """Turn what ASTRA raises about a project into a ``ProjectError``.
 
     One place, because every question lc puts to ASTRA can fail the same
@@ -427,6 +454,10 @@ def asking_astra(root: Path) -> Iterator[None]:
 
     Args:
         root: The project root, for naming a missing analysis.
+        online: ASTRA is let fetch, so a commit it could not get is
+            unreachable, not merely unfetched. It runs git in lc's
+            environment, which then reaches a remote as everything lc runs
+            does, waiting on no one (:func:`dataset.reaching_environment`).
 
     Raises:
         ProjectError: If there is no analysis, ASTRA finds it invalid, or
@@ -436,20 +467,25 @@ def asking_astra(root: Path) -> Iterator[None]:
 
     if not (root / SPEC_FILENAME).is_file():
         raise ProjectError(f"{root}: no {SPEC_FILENAME} — there is no analysis to materialize.")
+    before = dict(os.environ)
+    if online:
+        os.environ.update(dataset.reaching_environment(root))
     try:
         yield
     except api.InvalidAnalysisError as e:
         for diagnostic in e.report.diagnostics:
             # Offline, ASTRA reports this on the project's own declaration that
             # a URL is on the way through: of that analysis, or of one it leads
-            # to. A commit of the project's own history this clone lacks is
-            # `COMMIT_NOT_FOUND`, in ASTRA's own words below.
+            # to. Online, the commit could not be fetched, in ASTRA's own words
+            # below, as is a commit of the project's own history this clone
+            # lacks (`COMMIT_NOT_FOUND`).
             parent, _, name = (diagnostic.location.pointer or "").rpartition("/")
-            if diagnostic.code == "REMOTE_UNREACHABLE" and parent == "/analyses":
+            if (not online and diagnostic.code == "REMOTE_UNREACHABLE"
+                    and parent == "/analyses"):
                 raise ProjectError(
                     f"the analysis `{name}` is declared from another repository, or "
-                    "leads to one that is, and lc reads other commits from the project's own "
-                    "history only."
+                    "leads to one that is, at a commit this clone has not fetched. "
+                    "`lc fetch` fetches it."
                 ) from e
         # In ASTRA's own words: one line per broken rule, placed in its file.
         listed = "\n".join(
@@ -464,6 +500,10 @@ def asking_astra(root: Path) -> Iterator[None]:
         ) from e
     except (api.NoAnalysisError, api.GitError, api.CacheError, OSError) as e:
         raise ProjectError(str(e)) from e
+    finally:
+        if online:
+            os.environ.clear()
+            os.environ.update(before)
 
 
 def declared_path(root: Path, path: Path) -> str:

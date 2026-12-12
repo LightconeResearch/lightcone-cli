@@ -638,7 +638,9 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     fetched: what a remote holds of it is not what the analysis asks for,
     and `lc materialize` makes it again. A target is a result's id
     (`fit#baseline`), an output's id (`fit`) for its result in every
-    universe, or an input's id (`catalog`); with none, every result.
+    universe, or an input's id (`catalog`); with none, every result. A
+    named input of another repository is fetched into lc's own checkout
+    of that repository.
 
     Nothing is made or committed, and no cluster is used. Exits 1 if
     something named could not be fetched. A result that no remote holds
