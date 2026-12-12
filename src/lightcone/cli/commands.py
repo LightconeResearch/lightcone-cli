@@ -525,9 +525,11 @@ def status(as_json: bool, files: bool, paths: tuple[str, ...]) -> None:
     `lc publish` that puts it there. Once it is, what of it is published
     is `lc publish --check`'s to say.
 
-    Reads only. It runs nothing, fetches nothing, commits nothing, does not
-    mind an unclean tree, and always exits 0 — a state is not a failure.
-    Use `lc materialize --check` for a gate that exits nonzero.
+    Reads only. It runs nothing, fetches nothing, commits nothing, and does
+    not mind an unclean tree. A state is not a failure: it exits 0 whatever
+    state the results are in, and 1 only where it cannot read the project,
+    such as an analysis that does not validate. Use `lc materialize --check`
+    for a gate that exits nonzero.
     """
     from lightcone.engine import materialize as engine
     from lightcone.engine.project import current_project, declared_project
