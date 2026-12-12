@@ -1251,6 +1251,7 @@ def test_checking_a_publication_refuses_a_reader_declared_otherwise(
     declares()
     dataset.confirm_readers(repo, check=True)
     assert "annex-verified" not in dataset._configured(repo)["archive"]
+    assert dataset._ask(["config", "remote.archive.annex-readonly"], cwd=repo) is None
     dataset.confirm_readers(repo)
     assert [reader.verified for reader in dataset.readers(repo)] == [True]
 
