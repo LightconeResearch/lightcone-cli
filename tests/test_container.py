@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import shutil
 import tarfile
 from pathlib import Path
@@ -562,8 +563,9 @@ def test_a_project_outside_the_machine_shares_is_a_refusal(
 ) -> None:
     """A bind mount from outside the VM's shared directories arrives
     *empty* — no error, just a project with nothing in it — so the
-    preflight names the exact `podman machine set`. The mutation check:
-    a share that covers the project passes."""
+    preflight names the exact `podman machine init --volume`, keeping the
+    machine's own shares. The mutation check: a share that covers the
+    project passes."""
     _darwin(monkeypatch)
 
     def machine(shares: list[str]) -> None:
@@ -577,8 +579,16 @@ def test_a_project_outside_the_machine_shares_is_a_refusal(
         )
 
     machine(["/Users"])
-    with pytest.raises(ProjectError, match="podman machine init --volume"):
+    with pytest.raises(ProjectError, match="podman machine init --volume") as refused:
         container.runtime_name(root)
+    assert "--volume /Users:/Users" in str(refused.value)
+    assert f"--volume {shlex.quote(f'{root}:{root}')}" in str(refused.value)
+    assert "podman machine stop\n  podman machine rm\n" in str(refused.value)
+
+    # A path with a space stays one argument when the remedy is pasted.
+    with pytest.raises(ProjectError) as refused:
+        container._machine_preflight(Path("/Volumes/My Work/proj"))
+    assert "--volume '/Volumes/My Work/proj:/Volumes/My Work/proj'" in str(refused.value)
 
     # A machine sharing nothing at all is the same refusal, not a pass.
     machine([])

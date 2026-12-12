@@ -25,6 +25,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import sys
 import tarfile
@@ -811,7 +812,14 @@ def _machine_preflight(root: Path) -> None:
         machine = json.loads(proc.stdout)[0]
         state = str(machine.get("State", ""))
         listed = machine.get("Mounts")
-        mounts = None if listed is None else [str(m.get("Source", "")) for m in listed]
+        mounts = (
+            None
+            if listed is None
+            else [
+                (str(m.get("Source", "")), str(m.get("Target") or m.get("Source", "")))
+                for m in listed
+            ]
+        )
     except (json.JSONDecodeError, IndexError, KeyError, AttributeError, TypeError):
         return  # an unreadable inspect is not a refusal; the mount will speak
     if state and state != "running":
@@ -827,18 +835,22 @@ def _machine_preflight(root: Path) -> None:
         # absent list is "can't tell", like an unreadable inspect, not
         # "nothing is shared", which would refuse every run on such a machine.
         return
-    shared = [m for m in mounts if m]
+    shared = [m for m, _ in mounts if m]
     if not any(str(root) == m or str(root).startswith(m.rstrip("/") + "/") for m in shared):
         # An empty share list refuses too: a bind whose source the VM
         # does not share arrives *empty*, no error — a project with
         # nothing in it. (Declared inputs outside the tree are not
         # checked here; their mounts carry the same risk, recorded.)
+        # The remedy keeps the machine's own shares and adds the project's,
+        # rather than widening what the VM sees.
+        volumes = [(m, t) for m, t in mounts if m] + [(str(root), str(root))]
+        init = " ".join(f"--volume {shlex.quote(f'{m}:{t}')}" for m, t in volumes)
         raise ProjectError(
             f"{root} is outside the podman machine's shared directories "
             f"({', '.join(shared) or 'none'}), so its bind mount would arrive "
-            f"empty. Move the project under a shared directory, or recreate the "
-            f"machine with it shared (this deletes the machine's images):\n"
-            f"  podman machine rm\n"
-            f"  podman machine init --volume $HOME:$HOME --volume {root}:{root}\n"
-            f"  podman machine start"
+            "empty. Move the project under a shared directory, or recreate the "
+            "machine sharing it too. Recreating deletes everything inside the "
+            "machine (images, containers, volumes), so save what you need first:\n"
+            "  podman machine stop\n  podman machine rm\n"
+            f"  podman machine init {init}\n  podman machine start"
         )
