@@ -337,9 +337,11 @@ def publish(
         # Neither the log nor the commits: a commit whose bytes are not in
         # the store would reach clones as results to make again.
         return report
-    _push(root, report, target, heads or {})
-    # A push GitHub refused takes in its log, which may declare the store anew.
-    dataset.settle(root)
+    try:
+        _push(root, report, target, heads or {})
+    finally:
+        # A push GitHub refused takes in its log, which may declare the store anew.
+        dataset.settle(root)
     report.commits = _commits(root, theirs, report.commit)
     if going_public and not creating:
         assert token is not None
@@ -700,17 +702,25 @@ def _still_confirmed(
     root: Path, confirmed: dataset.Store, target: github.Repository
 ) -> dataset.Store:
     """The store as the log just fetched from GitHub declares it, which has
-    to be the one this clone confirmed: a newer declaration of the remote
-    it sends through would otherwise be sent to unconfirmed, since an older
+    to be the one this clone confirmed, through a remote it confirmed: the
+    one the send goes through, as chosen from this declaration. A newer
+    declaration would otherwise be sent to unconfirmed, since an older
     git-annex goes by the newest declaration and gates nothing.
 
     Raises:
         ProjectError: If GitHub's log declares the store anew, before
             anything is sent; DataLad is no longer told to send there.
     """
-    now = _store(root)
-    name = confirmed.remote(ssh=target.ssh)
-    if now is None or now.uuid != confirmed.uuid or not now.remotes.get(name, ("", False))[1]:
+    try:
+        now = _store(root)
+    except ProjectError:
+        dataset.settle(root)
+        raise
+    if (
+        now is None
+        or now.uuid != confirmed.uuid
+        or not now.remotes[now.remote(ssh=target.ssh)][1]
+    ):
         dataset.settle(root)
         raise ProjectError(
             f"{target.slug} declares this project's data store anew since this clone "

@@ -494,6 +494,28 @@ def test_a_store_declared_anew_on_github_is_not_sent_to(
         publish.publish(published, confirm=store)
 
 
+def test_the_remote_checked_after_fetching_is_the_one_sent_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GitHub's log may declare the store at a second address, the one this
+    clone's `origin` is reached by: that address is what the send would
+    take, so it is what has to be confirmed."""
+    https, ssh = "https://github.com/alice/analysis.git", "git@github.com:alice/analysis.git"
+    confirmed = dataset.Store("github-lfs", https, "u", {dataset.STORE: (https, True)})
+    now = dataset.Store(
+        "github-lfs", https, "u", {dataset.STORE: (https, True), dataset.STORE_SSH: (ssh, False)}
+    )
+    settled: list[Path] = []
+    monkeypatch.setattr(publish, "_store", lambda _root: now)
+    monkeypatch.setattr(dataset, "settle", settled.append)
+    target = engine_github.parse(ssh)
+    assert target is not None and confirmed.remote(ssh=True) == dataset.STORE
+
+    with pytest.raises(ProjectError, match="declares this project's data store anew"):
+        publish._still_confirmed(tmp_path, confirmed, target)
+    assert settled == [tmp_path]
+
+
 def _declared_by_hand(root: Path, name: str, directory: Path) -> None:
     """Declare a store in *directory* as someone does with git-annex, under *name*."""
     dataset._git(["init", "-q", "--bare", "--shared=group", str(directory)], cwd=root)
