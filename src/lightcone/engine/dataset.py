@@ -913,7 +913,10 @@ class Reader:
     active: str
     #: Whether git-annex enables it by itself in a clone.
     autoenable: bool
-    #: Whether this clone confirmed it as it is declared now.
+    #: Whether this clone confirmed it. Nothing is sent to it, and the
+    #: address confirmed stays in effect in this clone however the project
+    #: declares it later, so a confirmation is not bound to a declaration
+    #: as a store's is.
     verified: bool
 
     def settings(self) -> dict[str, str] | None:
@@ -956,7 +959,7 @@ def readers(directory: Path) -> list[Reader]:
             local.get({"directory": "annex-directory", "rsync": "annex-rsyncurl"}.get(kind, "url"),
                       ""),
             settings.get("autoenable") == "true",
-            _confirmed(local, declared, name),
+            local.get("annex-verified") == "verified",
         ))
     return found
 
