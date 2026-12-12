@@ -1046,7 +1046,6 @@ def test_a_store_is_read_from_its_declaration_under_whatever_name(
     )
     for key, value in (
         ("remote.github-lfs.annex-verified", "verified"),
-        ("remote.lfs-ssh.annex-verified", "automatic"),
         ("remote.mine.url", "/mine"),
         ("remote.backup.url", "/elsewhere"),
     ):
@@ -1268,6 +1267,8 @@ def test_a_declared_store_is_enabled_only_where_one_waits(
     dataset._git(["remote", "remove", "shared"], cwd=repo)
     dataset.enable_store(repo)
     assert forced == [["git", "annex", "init", "--autoenable", "--force"]]
+    marker = dataset._git(["config", "remote.shared.annex-verified"], cwd=repo).strip()
+    assert marker == "automatic"
     assert dataset.remote_url(repo, "shared") == str(tmp_path / "store")
 
     dataset._git(["annex", "dead", "shared"], cwd=repo)

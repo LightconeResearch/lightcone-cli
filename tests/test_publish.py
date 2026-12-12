@@ -714,20 +714,25 @@ def test_a_clone_git_annex_was_never_set_up_in_is_sent_to_lc_init(
         publish.publish(clone)
 
 
-def test_an_older_git_annex_which_would_send_unconfirmed_is_refused(
-    published: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_clone_confirms_a_store_without_verifyremote(
+    published: Path, store: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    clone = _join(tmp_path)
+    _remake(clone)
     real = project._run
+    commands: list[list[str]] = []
 
-    def older(argv: list[str], **kwargs: object) -> object:
-        if argv == ["git", "annex", "version", "--raw"]:
-            return MagicMock(returncode=0, stdout="10.20260717-g698698a3c")
+    def without_verifyremote(argv: list[str], **kwargs: object) -> object:
+        commands.append(argv)
+        assert "verifyremote" not in argv
         return real(argv, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(project, "_run", older)
+    monkeypatch.setattr(project, "_run", without_verifyremote)
 
-    with pytest.raises(ProjectError, match="10.20261026 or later"):
-        publish.publish(published)
+    report = publish.publish(clone, confirm=store)
+
+    assert report.ok and report.confirmed
+    assert not any("verifyremote" in argv for argv in commands)
 
 
 # =============================================================================

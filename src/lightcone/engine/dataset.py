@@ -610,24 +610,25 @@ def enable_store(directory: Path) -> None:
     clone, and what it holds reads as held nowhere. In a clone already set
     up, git-annex enables it only when forced, since it cannot tell
     whether another of its processes is running (measured). Forced, the
-    store comes up exactly as in a fresh clone: read from freely, and
-    written to by nothing until this clone confirms it
-    (``annex-verified = automatic``, measured), which only ``lc publish``
-    does, and only when told to. A store the clone already has is left as
-    it stands, confirmed or not (measured).
+    store comes up exactly as in a fresh clone: it can be read freely.
+    lc records it locally as unconfirmed until ``lc publish`` is told to
+    use it. A store the clone already has is left as it stands, confirmed
+    or not.
 
     Forced only where a declaration waits, under whatever name. A store
     marked dead stays declared and is enabled by nothing (measured), so
     it is not waited for.
 
-    Naming the store to ``git annex enableremote`` instead leaves it
-    unreadable until confirmed (measured).
+    A remote enabled manually is unconfirmed to lc until this clone accepts it.
 
     Args:
         directory: The repository root, where git-annex is set up.
     """
-    if _waiting(directory, _configured(directory), _declared(directory)):
+    waiting = _waiting(directory, _configured(directory), _declared(directory))
+    if waiting:
         project._run(["git", "annex", "init", "--autoenable", "--force"], cwd=directory)
+        for name in waiting:
+            _git(["config", f"remote.{name}.annex-verified", "automatic"], cwd=directory)
 
 
 def _waiting(
@@ -793,10 +794,6 @@ STORE = "origin-storage"
 #: repository's Git LFS: the same store, at the repository's ssh address.
 STORE_SSH = "origin-storage-ssh"
 
-#: What git-annex records of a store it enabled that this clone has not
-#: confirmed: enabled by itself, or by name. It sends nothing to either.
-_UNCONFIRMED = ("automatic", "manual")
-
 #: The stores lc publishes a project's data to, by git-annex's type for
 #: each → what lc calls it.
 _KINDS: dict[str, Literal["github-lfs", "directory"]] = {
@@ -820,8 +817,8 @@ class Store:
     #: git-annex's id for it, which its log places bytes by.
     uuid: str
     #: Each remote that reaches it from this clone, the one it was
-    #: declared as first → its address there, and whether this clone may
-    #: send to it: it declared the store, or confirmed it since.
+    #: declared as first → its address there, and whether this clone has
+    #: confirmed it for publication.
     remotes: dict[str, tuple[str, bool]]
 
     def remote(self, *, ssh: bool) -> str:
@@ -858,10 +855,9 @@ def stores(directory: Path) -> list[Store]:
     project is meant to declare one; what to make of several, or of a
     kind lc publishes nothing to, is the caller's.
 
-    Where a store is, and whether this clone may send to it, come from
-    the clone's own configuration, which is what git-annex acts on: a
-    change to a declaration that a pull brings takes effect only once
-    confirmed.
+    Where a store is and whether this clone has confirmed it come from
+    its local configuration. A declaration brought in by a pull remains
+    unconfirmed to lc until this clone accepts it.
 
     Args:
         directory: The repository root.
@@ -883,7 +879,7 @@ def stores(directory: Path) -> list[Store]:
         kinds.setdefault(settings["uuid"], _KINDS.get(settings.get("type", "")))
         reached.setdefault(settings["uuid"], {})[name] = (
             here[name].get("url", ""),
-            here[name].get("annex-verified") not in _UNCONFIRMED,
+            here[name].get("annex-verified") == "verified",
         )
     return [
         Store(kinds[uuid], next(iter(remotes.values()))[0], uuid, remotes)
@@ -954,18 +950,16 @@ def readers(directory: Path) -> list[Reader]:
             local.get({"directory": "annex-directory", "rsync": "annex-rsyncurl"}.get(kind, "url"),
                       ""),
             settings.get("autoenable") == "true",
-            local.get("annex-verified") not in _UNCONFIRMED,
+            local.get("annex-verified") == "verified",
         ))
     return found
 
 
 def confirm_readers(directory: Path, *, check: bool = False) -> None:
-    """Let git publish the log of an inherited source while keeping that source read-only.
+    """Keep inherited sources read-only and record their accepted addresses.
 
-    git-annex's pre-push hook requires verification even for a remote used only for
-    reads. Keep that hook and verify only the exact import or producer declaration.
     A changed address still needs the clone's explicit acceptance. With *check*, refuse
-    as a publication would, and confirm nothing.
+    as a publication would, and write nothing.
     """
     for reader in readers(directory):
         expected = reader.settings()
@@ -1025,42 +1019,29 @@ def settle(directory: Path) -> None:
         _git(["config", key, value], cwd=directory)
 
 
-def confirm(directory: Path, remote: str, declared: dict[str, str]) -> None:
-    """Record that this clone may send to a store someone else declared.
+def confirm(directory: Path, remote: str, expected: dict[str, str]) -> None:
+    """Record the user's confirmation after checking the committed declaration.
 
-    A store's declaration is data from whoever can push to the
-    repository, and git-annex sends nothing to one this clone has not
-    confirmed. It shows the declaration and takes the code it gives with
-    it as the confirmation, so what is confirmed is what was shown. lc
-    confirms only a declaration that is, setting for setting, the one it
-    would write for the place the user named: anything more is not lc's
-    to vouch for.
+    Older git-annex releases do not implement ``verifyremote``, so lc
+    checks the relevant settings from ``remote.log`` itself before writing
+    the local confirmation marker.
 
     Args:
         directory: The repository root.
         remote: The remote to confirm.
-        declared: The settings lc declares for the place the user named.
+        expected: The settings lc expects for the accepted destination.
 
     Raises:
-        ProjectError: If git-annex shows another declaration, with
-            nothing confirmed.
+        ProjectError: If the declaration does not match the accepted destination.
     """
-    shown = _git(["annex", "verifyremote", remote], cwd=directory)
-    code = re.search(r"--safe (\S+)", shown)
-    if code is None:
-        # Nothing left to confirm: git-annex shows a code only with a
-        # declaration this clone has not confirmed.
-        return
-    settings = next((line.strip() for line in shown.splitlines() if line.startswith("\t")), "")
-    # verifyremote prints values literally, including spaces in an archive path.
-    # Split only at a new setting and reject extra or repeated fields.
-    fields = [pair.partition("=") for pair in re.split(r" (?=[^\s=]+=)", settings)]
-    if len(fields) != len(declared) or {k: v for k, _, v in fields} != declared:
+    settings = _declared(directory, automatic=False).get(remote, {})
+    if any(settings.get(key) != value for key, value in expected.items()):
+        shown = " ".join(f"{key}={value}" for key, value in settings.items())
         raise project.ProjectError(
             f"what the project declares for `{remote}` is not what lc declares for that "
-            f"place, so lc does not confirm it:\n  {settings}\nNothing was sent."
+            f"place:\n  {shown}\nNothing was confirmed."
         )
-    _git(["annex", "verifyremote", remote, "--safe", code[1]], cwd=directory)
+    _git(["config", f"remote.{remote}.annex-verified", "verified"], cwd=directory)
 
 
 def annexed(directory: Path, commit: str | None = None) -> dict[str, str]:
