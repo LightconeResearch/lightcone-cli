@@ -1026,24 +1026,53 @@ def _declares_git_lfs(
         dataset._git(["config", f"remote.{remote}.url", url], cwd=repo)
 
 
-def test_confirmation_resolves_sameas_parent_settings(
+_OVER_SSH = {
+    "type": "git-lfs",
+    "url": "git@github.com:alice/analysis.git",
+    "autoenable": "true",
+    "encryption": "none",
+}
+
+
+def _redeclared(monkeypatch: pytest.MonkeyPatch, store: str, alias: str = "") -> None:
+    """Have the Git LFS store of :func:`_declares_git_lfs` declared again,
+    with *store* and *alias* added to its two lines, as a pull would bring."""
+    lines = (
+        f"{_LFS} autoenable=true encryption=none name=github-lfs type=git-lfs"
+        f" url=https://github.com/alice/analysis.git {store}",
+        f"{_ALIAS} autoenable=true sameas-name=lfs-ssh sameas-uuid={_LFS} type=git-lfs"
+        f" url=git@github.com:alice/analysis.git {alias}",
+    )
+    declared = {line.split()[0]: line.split()[1:] for line in lines}
+    monkeypatch.setattr(
+        dataset, "_annex_log", lambda _directory, log: declared if log == "remote.log" else {}
+    )
+
+
+def test_a_confirmation_holds_to_exactly_what_is_declared(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Another address of a store shares the store's settings, so what is
+    confirmed there is both lines together, and nothing more: a setting lc
+    does not declare is refused, on either line, and a declaration that
+    changes after it was confirmed is unconfirmed again."""
     _declares_git_lfs(monkeypatch, repo, "github-lfs", "lfs-ssh")
-    accepted = {
-        "type": "git-lfs",
-        "url": "git@github.com:alice/analysis.git",
-        "autoenable": "true",
-        "encryption": "none",
-    }
-    altered = {**accepted, "encryption": "gpg"}
 
     with pytest.raises(project.ProjectError, match="not what lc declares"):
-        dataset.confirm(repo, "lfs-ssh", altered)
+        dataset.confirm(repo, "lfs-ssh", {**_OVER_SSH, "encryption": "shared"})
+    for store, alias in (("cipher=abc", ""), ("", "cipher=abc"), ("", "encryption=shared")):
+        _redeclared(monkeypatch, store, alias)
+        with pytest.raises(project.ProjectError, match="not what lc declares"):
+            dataset.confirm(repo, "lfs-ssh", _OVER_SSH)
+    assert not dataset._configured(repo)["lfs-ssh"].get("annex-verified")
 
-    dataset.confirm(repo, "lfs-ssh", accepted)
+    _redeclared(monkeypatch, "")
+    dataset.confirm(repo, "lfs-ssh", _OVER_SSH)
+    assert dataset.stores(repo)[0].remotes["lfs-ssh"] == (_OVER_SSH["url"], True)
 
-    assert dataset._git(["config", "remote.lfs-ssh.annex-verified"], cwd=repo).strip() == "verified"
+    _redeclared(monkeypatch, "cipher=abc")
+    assert dataset._configured(repo)["lfs-ssh"]["annex-verified"] == "verified"
+    assert dataset.stores(repo)[0].remotes["lfs-ssh"] == (_OVER_SSH["url"], False)
 
 
 def test_a_store_is_read_from_its_declaration_under_whatever_name(
@@ -1065,11 +1094,15 @@ def test_a_store_is_read_from_its_declaration_under_whatever_name(
         "3333 autoenable=true name=away type=git location=/away",
     )
     for key, value in (
-        ("remote.github-lfs.annex-verified", "verified"),
         ("remote.mine.url", "/mine"),
         ("remote.backup.url", "/elsewhere"),
+        # git-annex's own word is not lc's confirmation.
+        ("remote.lfs-ssh.annex-verified", "verified"),
     ):
         dataset._git(["config", key, value], cwd=repo)
+    dataset.confirm(
+        repo, "github-lfs", {**_OVER_SSH, "url": "https://github.com/alice/analysis.git"}
+    )
 
     [store] = dataset.stores(repo)
 
@@ -1144,8 +1177,9 @@ def test_a_clone_notes_for_itself_what_no_clone_gets_from_another(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """For an `origin` on GitHub: git-annex leaves it alone, and DataLad
-    sends bytes to the store first. Over ssh, the store is the one reached
-    over ssh."""
+    sends bytes to the store first, once this clone confirmed the store as
+    it is declared. Over ssh, the store is the one reached over ssh."""
+    depends = "remote.origin.datalad-publish-depends"
     assert dataset.unsettled(repo) == {}  # no origin, nothing to note
 
     dataset._git(["remote", "add", "origin", "git@github.com:alice/analysis.git"], cwd=repo)
@@ -1153,10 +1187,29 @@ def test_a_clone_notes_for_itself_what_no_clone_gets_from_another(
 
     _declares_git_lfs(monkeypatch, repo, dataset.STORE, dataset.STORE_SSH)
     dataset.settle(repo)
-
     assert dataset.unsettled(repo) == {}
-    depends = dataset._git(["config", "remote.origin.datalad-publish-depends"], cwd=repo)
-    assert depends.strip() == "origin-storage-ssh"
+    assert dataset._ask(["config", depends], cwd=repo) is None  # not confirmed
+
+    dataset.confirm(repo, dataset.STORE_SSH, _OVER_SSH)
+    assert dataset.unsettled(repo) == {depends: "origin-storage-ssh"}
+    dataset.settle(repo)
+    assert dataset.unsettled(repo) == {}
+    assert dataset._git(["config", depends], cwd=repo).strip() == "origin-storage-ssh"
+
+    # A pull changes what the store is: DataLad is no longer told to send
+    # there, by whichever verb next enables stores.
+    monkeypatch.setattr(
+        dataset, "_annex_log", lambda _directory, log: {
+            _LFS: f"autoenable=true encryption=none name={dataset.STORE} type=git-lfs"
+                  " url=https://github.com/alice/analysis.git".split(),
+            _ALIAS: f"autoenable=true sameas-name={dataset.STORE_SSH} sameas-uuid={_LFS}"
+                    " type=git-lfs url=git@github.com:mallory/loot.git".split(),
+        } if log == "remote.log" else {},
+    )
+    assert dataset.unsettled(repo) == {depends: None}
+    dataset.enable_store(repo)
+    assert dataset.unsettled(repo) == {}
+    assert dataset._ask(["config", depends], cwd=repo) is None
 
 
 def test_an_origin_that_is_not_on_github_is_left_as_it_is(repo: Path, tmp_path: Path) -> None:
@@ -1287,9 +1340,9 @@ def test_a_declared_store_is_enabled_only_where_one_waits(
     dataset._git(["remote", "remove", "shared"], cwd=repo)
     dataset.enable_store(repo)
     assert forced == [["git", "annex", "init", "--autoenable", "--force"]]
-    marker = dataset._git(["config", "remote.shared.annex-verified"], cwd=repo).strip()
-    assert marker == "automatic"
-    assert dataset.remote_url(repo, "shared") == str(tmp_path / "store")
+    # Enabled to read from, and not confirmed to send to.
+    [store] = dataset.stores(repo)
+    assert store.remotes == {"shared": (str(tmp_path / "store"), False)}
 
     dataset._git(["annex", "dead", "shared"], cwd=repo)
     dataset._git(["remote", "remove", "shared"], cwd=repo)

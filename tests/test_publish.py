@@ -310,7 +310,7 @@ def test_a_clone_from_github_learns_the_store_and_fetches_from_it(
 ) -> None:
     """Nothing is configured in a clone: `lc init` sets up git-annex, which
     enables the store the project declares, and reading needs no
-    confirmation."""
+    confirmation. Sending does, DataLad's included."""
     clone = _join(tmp_path)
 
     found = materialize.status(clone).results
@@ -322,7 +322,7 @@ def test_a_clone_from_github_learns_the_store_and_fetches_from_it(
     assert fetched.present == ["catalog"] and fetched.fetched == ["fit"] and fetched.ok
     assert (clone / _FIT).read_text() == "catalog v1\nfit\n"
     assert (clone / _CATALOG).read_text() == "catalog v1\n"
-    assert _config(clone, "remote.origin.datalad-publish-depends") == dataset.STORE
+    assert _config(clone, "remote.origin.datalad-publish-depends") == ""
 
 
 def test_the_projects_own_data_goes_to_the_store_and_a_clone_fetches_it(
@@ -403,7 +403,7 @@ def test_a_clone_does_not_publish_to_a_store_it_has_not_confirmed(
         publish.publish(clone, confirm="/somewhere/else")
 
     assert _heads(github) == before
-    assert _config(clone, f"remote.{dataset.STORE}.annex-verified") == "automatic"
+    assert not dataset.stores(clone)[0].remotes[dataset.STORE][1]
     assert not publish.publish(clone, check=True).published
 
 
@@ -442,7 +442,7 @@ def test_lc_confirms_no_declaration_but_the_one_it_writes_for_that_place(
     with pytest.raises(ProjectError, match="is not what lc declares for that place"):
         publish.publish(clone, confirm="/somewhere/else")
 
-    assert _config(clone, f"remote.{dataset.STORE}.annex-verified") == "automatic"
+    assert not dataset.stores(clone)[0].remotes[dataset.STORE][1]
 
 
 def _declared_by_hand(root: Path, name: str, directory: Path) -> None:
@@ -459,13 +459,17 @@ def test_a_store_declared_by_hand_under_another_name_is_the_projects_store(
     made: Path, store: str, tmp_path: Path
 ) -> None:
     """A store is what git-annex's branch declares, not what it is called:
-    lc asks for no `--data`, declares nothing more, and sends there. A
-    clone reads from it, and confirms it as it would one lc declared."""
+    lc asks for no `--data`, declares nothing more, and sends there once
+    confirmed, since lc vouches only for what it declares itself. A clone
+    reads from it, and confirms it the same way."""
     _declared_by_hand(made, "shared", Path(store))
 
-    report = publish.publish(made, _URL, visibility="private")
+    with pytest.raises(ProjectError) as refused:
+        publish.publish(made, _URL, visibility="private")
+    assert f"lc publish --confirm-data {store}" in str(refused.value)
+    report = publish.publish(made, _URL, visibility="private", confirm=store)
 
-    assert report.ok and report.published and not report.declared
+    assert report.ok and report.published and report.confirmed and not report.declared
     assert (report.store, report.sent[_FIT]) == (store, "result")
     assert [list(each.remotes) for each in dataset.stores(made)] == [["shared"]]
     assert _config(made, "remote.origin.datalad-publish-depends") == "shared"
@@ -539,7 +543,7 @@ def test_status_names_a_new_store_offline_and_fetch_enables_it(
     assert remotes == [["origin", dataset.STORE]] * 2
     assert not dataset.stores(colleague)
     assert fetch(colleague, []).ok
-    assert _config(colleague, f"remote.{dataset.STORE}.annex-verified") == "automatic"
+    assert not dataset.stores(colleague)[0].remotes[dataset.STORE][1]
 
 
 # =============================================================================

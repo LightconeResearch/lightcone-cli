@@ -296,13 +296,15 @@ def publish(
     if declared is None and wanted is not None:
         _declare(root, wanted, target)
         declared, report.declared = _store(root), True
-        dataset.settle(root)
     if declared is not None:
         for remote, (address, sure) in declared.remotes.items():
             if not sure:
+                # What this run just declared is confirmed as declared, not by the user.
                 dataset.confirm(root, remote, _settings(declared, address))
-                report.confirmed = True
+                report.confirmed = not report.declared
         report.store = _described(declared, target)
+        # Once confirmed, so that DataLad is told to send there too.
+        dataset.settle(root)
     elif wanted or files:
         raise ProjectError("git-annex did not enable the output store; nothing was sent")
     # GitHub's copy of git-annex's log says what others already sent, unless
