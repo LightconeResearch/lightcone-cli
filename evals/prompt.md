@@ -21,9 +21,11 @@ This project is driven by two CLIs — use them rather than improvising:
       spec now defines differently, or one whose declared inputs changed.
     - `lc status` reports each result as `ok`, `stale`, `missing` or
       `behind`, with the commit it was made at; `lc status --json` is the
-      machine-readable form. It always exits 0. The pass/fail gate is
-      `lc materialize --check`, which exits 1 while anything still needs
-      making. `--check` needs no cluster.
+      machine-readable form. It exits 0 whatever state the results are in,
+      and 1 only where it cannot read the project, such as an analysis that
+      does not validate. The pass/fail gate is `lc materialize --check`,
+      which exits 1 while anything still needs making. `--check` needs no
+      cluster.
     - In a clone, a result made elsewhere is a small stand-in until its
       bytes are fetched: `lc status` marks a current one `unfetched`, and
       `lc fetch [<output_id>...]` brings it, with no cluster; naming an
