@@ -11,6 +11,7 @@ cluster then does.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -310,7 +311,7 @@ def test_a_clone_from_github_learns_the_store_and_fetches_from_it(
 ) -> None:
     """Nothing is configured in a clone: `lc init` sets up git-annex, which
     enables the store the project declares, and reading needs no
-    confirmation."""
+    confirmation. Sending does, DataLad's included."""
     clone = _join(tmp_path)
 
     found = materialize.status(clone).results
@@ -322,7 +323,7 @@ def test_a_clone_from_github_learns_the_store_and_fetches_from_it(
     assert fetched.present == ["catalog"] and fetched.fetched == ["fit"] and fetched.ok
     assert (clone / _FIT).read_text() == "catalog v1\nfit\n"
     assert (clone / _CATALOG).read_text() == "catalog v1\n"
-    assert _config(clone, "remote.origin.datalad-publish-depends") == dataset.STORE
+    assert _config(clone, "remote.origin.datalad-publish-depends") == ""
 
 
 def test_the_projects_own_data_goes_to_the_store_and_a_clone_fetches_it(
@@ -403,7 +404,7 @@ def test_a_clone_does_not_publish_to_a_store_it_has_not_confirmed(
         publish.publish(clone, confirm="/somewhere/else")
 
     assert _heads(github) == before
-    assert _config(clone, f"remote.{dataset.STORE}.annex-verified") == "automatic"
+    assert not dataset.stores(clone)[0].remotes[dataset.STORE][1]
     assert not publish.publish(clone, check=True).published
 
 
@@ -442,7 +443,77 @@ def test_lc_confirms_no_declaration_but_the_one_it_writes_for_that_place(
     with pytest.raises(ProjectError, match="is not what lc declares for that place"):
         publish.publish(clone, confirm="/somewhere/else")
 
-    assert _config(clone, f"remote.{dataset.STORE}.annex-verified") == "automatic"
+    assert not dataset.stores(clone)[0].remotes[dataset.STORE][1]
+
+
+def _redeclare_on_github(clone: Path, uuid: str, setting: str) -> None:
+    """Add *setting* to the store's declaration and push git-annex's log
+    alone, as anyone with write access to the repository can."""
+    log = dataset._git(["show", "git-annex:remote.log"], cwd=clone)
+    lines = []
+    for line in log.splitlines():
+        if line.startswith(uuid):
+            *fields, stamp = line.split()
+            when = float(stamp.removeprefix("timestamp=").rstrip("s")) + 1
+            line = " ".join([*fields, setting, f"timestamp={when}s"])
+        lines.append(line)
+    blob = dataset._git(["hash-object", "-w", "--stdin"], cwd=clone,
+                        stdin="\n".join(lines) + "\n").strip()
+    index = clone / ".git" / "redeclared-index"
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    for argv in (["read-tree", "git-annex"],
+                 ["update-index", "--cacheinfo", f"100644,{blob},remote.log"]):
+        subprocess.run(["git", *argv], cwd=clone, env=env, check=True)
+    tree = subprocess.run(["git", "write-tree"], cwd=clone, env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+    commit = dataset._git(["commit-tree", tree, "-p", "git-annex", "-m", "redeclared"],
+                          cwd=clone).strip()
+    dataset._git(["update-ref", "refs/heads/git-annex", commit], cwd=clone)
+    # Past git-annex's own hook, which binds no one but who runs it.
+    dataset._git(["push", "-q", "--no-verify", "origin", "git-annex"], cwd=clone)
+
+
+def test_a_store_declared_anew_on_github_is_not_sent_to(
+    published: Path, store: str, tmp_path: Path, github: GitHub
+) -> None:
+    """What the publication fetches from GitHub may declare the store anew,
+    a cipher added say: nothing is sent to it, DataLad is no longer told to
+    send there, and the store has to be confirmed again."""
+    depends = "remote.origin.datalad-publish-depends"
+    uuid = dataset.stores(published)[0].uuid
+    _redeclare_on_github(_join(tmp_path), uuid, "cipher=abc")
+    _remake(published)
+    before = _heads(github)
+
+    with pytest.raises(ProjectError, match="declares this project's data store anew"):
+        publish.publish(published)
+
+    assert _heads(github) == before
+    assert _config(published, depends) == ""
+    with pytest.raises(ProjectError, match="not what lc declares for that place"):
+        publish.publish(published, confirm=store)
+
+
+def test_the_remote_checked_after_fetching_is_the_one_sent_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GitHub's log may declare the store at a second address, the one this
+    clone's `origin` is reached by: that address is what the send would
+    take, so it is what has to be confirmed."""
+    https, ssh = "https://github.com/alice/analysis.git", "git@github.com:alice/analysis.git"
+    confirmed = dataset.Store("github-lfs", https, "u", {dataset.STORE: (https, True)})
+    now = dataset.Store(
+        "github-lfs", https, "u", {dataset.STORE: (https, True), dataset.STORE_SSH: (ssh, False)}
+    )
+    settled: list[Path] = []
+    monkeypatch.setattr(publish, "_store", lambda _root: now)
+    monkeypatch.setattr(dataset, "settle", settled.append)
+    target = engine_github.parse(ssh)
+    assert target is not None and confirmed.remote(ssh=True) == dataset.STORE
+
+    with pytest.raises(ProjectError, match="declares this project's data store anew"):
+        publish._still_confirmed(tmp_path, confirmed, target)
+    assert settled == [tmp_path]
 
 
 def _declared_by_hand(root: Path, name: str, directory: Path) -> None:
@@ -459,13 +530,17 @@ def test_a_store_declared_by_hand_under_another_name_is_the_projects_store(
     made: Path, store: str, tmp_path: Path
 ) -> None:
     """A store is what git-annex's branch declares, not what it is called:
-    lc asks for no `--data`, declares nothing more, and sends there. A
-    clone reads from it, and confirms it as it would one lc declared."""
+    lc asks for no `--data`, declares nothing more, and sends there once
+    confirmed, since lc vouches only for what it declares itself. A clone
+    reads from it, and confirms it the same way."""
     _declared_by_hand(made, "shared", Path(store))
 
-    report = publish.publish(made, _URL, visibility="private")
+    with pytest.raises(ProjectError) as refused:
+        publish.publish(made, _URL, visibility="private")
+    assert f"lc publish --confirm-data {store}" in str(refused.value)
+    report = publish.publish(made, _URL, visibility="private", confirm=store)
 
-    assert report.ok and report.published and not report.declared
+    assert report.ok and report.published and report.confirmed and not report.declared
     assert (report.store, report.sent[_FIT]) == (store, "result")
     assert [list(each.remotes) for each in dataset.stores(made)] == [["shared"]]
     assert _config(made, "remote.origin.datalad-publish-depends") == "shared"
@@ -539,7 +614,7 @@ def test_status_names_a_new_store_offline_and_fetch_enables_it(
     assert remotes == [["origin", dataset.STORE]] * 2
     assert not dataset.stores(colleague)
     assert fetch(colleague, []).ok
-    assert _config(colleague, f"remote.{dataset.STORE}.annex-verified") == "automatic"
+    assert not dataset.stores(colleague)[0].remotes[dataset.STORE][1]
 
 
 # =============================================================================
@@ -714,20 +789,25 @@ def test_a_clone_git_annex_was_never_set_up_in_is_sent_to_lc_init(
         publish.publish(clone)
 
 
-def test_an_older_git_annex_which_would_send_unconfirmed_is_refused(
-    published: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_clone_confirms_a_store_without_verifyremote(
+    published: Path, store: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    clone = _join(tmp_path)
+    _remake(clone)
     real = project._run
+    commands: list[list[str]] = []
 
-    def older(argv: list[str], **kwargs: object) -> object:
-        if argv == ["git", "annex", "version", "--raw"]:
-            return MagicMock(returncode=0, stdout="10.20260717-g698698a3c")
+    def without_verifyremote(argv: list[str], **kwargs: object) -> object:
+        commands.append(argv)
+        assert "verifyremote" not in argv
         return real(argv, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(project, "_run", older)
+    monkeypatch.setattr(project, "_run", without_verifyremote)
 
-    with pytest.raises(ProjectError, match="10.20261026 or later"):
-        publish.publish(published)
+    report = publish.publish(clone, confirm=store)
+
+    assert report.ok and report.confirmed
+    assert not any("verifyremote" in argv for argv in commands)
 
 
 # =============================================================================

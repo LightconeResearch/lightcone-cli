@@ -13,14 +13,14 @@ git-annex enables by itself, so every clone learns it with nothing to
 configure, and DataLad reads it as it reads any dataset's. That
 declaration is what makes it the project's store, under whatever name: one
 declared by hand, or by another tool, is published to like one lc declared.
-Nothing about a publication is kept in a file or a setting of lc's own.
+The confirmation marker is local to this clone's git configuration
+and does not travel with the project.
 
 Two things are never decided here. Who may read the project: a repository
 is created private or public as asked, with no default, and made public
 only when asked to. And whether a store someone else declared is where
-this clone's bytes should go: git-annex sends nothing to a store a clone
-has not confirmed, and lc confirms one only where the user names it
-(``--confirm-data``).
+this clone's bytes should go: lc requires the user to name it before
+publishing to it (``--confirm-data``).
 
 One publication sends, in this order, the bytes, git-annex's log of where
 they are, then the commits, so a commit never reaches a clone before the
@@ -61,11 +61,6 @@ from lightcone.engine.project import ProjectError
 
 if TYPE_CHECKING:
     from astra import api
-
-#: The first git-annex that sends nothing to a store a clone has not
-#: confirmed. With an older one, a clone would publish to wherever the
-#: repository's history says.
-_ANNEX = (10, 20261026)
 
 #: What GitHub's Git LFS takes in one file on its largest plan. A smaller
 #: plan's limit is GitHub's to say, in its own words.
@@ -188,7 +183,6 @@ def publish(
     """
     project.require_git()
     project.require_git_annex()
-    require_annex()
     if not dataset.is_annexed(root):
         raise ProjectError("git-annex is not set up in this clone — `lc init` sets it up.")
     report = PublishReport()
@@ -302,13 +296,15 @@ def publish(
     if declared is None and wanted is not None:
         _declare(root, wanted, target)
         declared, report.declared = _store(root), True
-        dataset.settle(root)
     if declared is not None:
         for remote, (address, sure) in declared.remotes.items():
             if not sure:
+                # What this run just declared is confirmed as declared, not by the user.
                 dataset.confirm(root, remote, _settings(declared, address))
-                report.confirmed = True
+                report.confirmed = not report.declared
         report.store = _described(declared, target)
+        # Once confirmed, so that DataLad is told to send there too.
+        dataset.settle(root)
     elif wanted or files:
         raise ProjectError("git-annex did not enable the output store; nothing was sent")
     # GitHub's copy of git-annex's log says what others already sent, unless
@@ -317,6 +313,8 @@ def publish(
     fetched = dataset._ask(["rev-parse", "-q", "--verify", "origin/git-annex"], cwd=root) or ""
     if heads and heads.get("git-annex", "") != fetched.strip():
         dataset._git([*dataset.reaching(root), "fetch", "-q", "origin"], cwd=root)
+        if declared is not None:
+            declared = _still_confirmed(root, declared, target)
         unsent, report.nowhere = _lacking(root, declared, files, kinds)
 
     for path in report.nowhere:
@@ -339,7 +337,11 @@ def publish(
         # Neither the log nor the commits: a commit whose bytes are not in
         # the store would reach clones as results to make again.
         return report
-    _push(root, report, target, heads or {})
+    try:
+        _push(root, report, target, heads or {})
+    finally:
+        # A push GitHub refused takes in its log, which may declare the store anew.
+        dataset.settle(root)
     report.commits = _commits(root, theirs, report.commit)
     if going_public and not creating:
         assert token is not None
@@ -696,17 +698,53 @@ def _require_same_store(
     )
 
 
-def _described(store: dataset.Store, target: github.Repository) -> str:
-    """The store, as people read it."""
-    return f"GitHub LFS of {target.slug}" if store.kind == "github-lfs" else store.location
+def _still_confirmed(
+    root: Path, confirmed: dataset.Store, target: github.Repository
+) -> dataset.Store:
+    """The store as the log just fetched from GitHub declares it, which has
+    to be the one this clone confirmed, through a remote it confirmed: the
+    one the send goes through, as chosen from this declaration. A newer
+    declaration would otherwise be sent to unconfirmed, since an older
+    git-annex goes by the newest declaration and gates nothing.
+
+    Raises:
+        ProjectError: If GitHub's log declares the store anew, before
+            anything is sent; DataLad is no longer told to send there.
+    """
+    try:
+        now = _store(root)
+    except ProjectError:
+        dataset.settle(root)
+        raise
+    if (
+        now is None
+        or now.uuid != confirmed.uuid
+        or not now.remotes[now.remote(ssh=target.ssh)][1]
+    ):
+        dataset.settle(root)
+        raise ProjectError(
+            f"{target.slug} declares this project's data store anew since this clone "
+            "confirmed it, so nothing was sent. Publish again to see where it goes now, and "
+            "confirm it there if that is where the data belongs."
+        )
+    return now
 
 
 def _settings(store: dataset.Store, address: str) -> dict[str, str]:
-    """What lc declares for a store at *address*, setting for setting: what
-    git-annex has to show for lc to confirm it."""
+    """The settings lc declares for a store at this address."""
     if store.kind == "github-lfs":
-        return {"type": "git-lfs", "url": address, "autoenable": "true", "encryption": "none"}
+        return {
+            "type": "git-lfs",
+            "url": address,
+            "autoenable": "true",
+            "encryption": "none",
+        }
     return {"type": "git", "location": address, "autoenable": "true"}
+
+
+def _described(store: dataset.Store, target: github.Repository) -> str:
+    """The store, as people read it."""
+    return f"GitHub LFS of {target.slug}" if store.kind == "github-lfs" else store.location
 
 
 #: Makes the store a directory holds: a bare git-annex repository, shared
@@ -1063,21 +1101,3 @@ def _require_lfs_takes(unsent: dict[str, str], files: dict[str, str]) -> None:
 def _size(key: str) -> int:
     """The size git-annex's key gives for its bytes, or 0 where it gives none."""
     return content.key_fields(key)[1] or 0
-
-
-def require_annex() -> None:
-    """Refuse a git-annex that would send to a store nobody confirmed.
-
-    Raises:
-        ProjectError: If the git-annex on ``PATH`` is older than the first
-            that keeps that gate.
-    """
-    raw = project._run(["git", "annex", "version", "--raw"], cwd=Path.cwd()).stdout or ""
-    found = re.match(r"(\d+)\.(\d+)", raw.strip())
-    if found is None or (int(found[1]), int(found[2])) < _ANNEX:
-        raise ProjectError(
-            f"lc publishes with git-annex {_ANNEX[0]}.{_ANNEX[1]} or later, the first that "
-            f"sends nothing to a store a clone has not confirmed, and found {raw.strip() or 'none'}"
-            ". It installs with lc itself: `uv tool install --force lightcone-cli` repairs "
-            "the install."
-        )
