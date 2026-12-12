@@ -978,12 +978,13 @@ def confirm_readers(directory: Path, *, check: bool = False) -> None:
                 f"the advertised read address for {reader.name} has changed"
             )
         if check:
+            _require_declared(_declared(directory, automatic=False), reader.name, expected)
             continue
         _git(["config", f"remote.{reader.name}.annex-readonly", "true"], cwd=directory)
         confirm(directory, reader.name, expected)
 
 
-def unsettled(directory: Path) -> dict[str, str]:
+def unsettled(directory: Path) -> dict[str, str | None]:
     """Name what this clone has yet to note of where the project is published.
 
     Two settings a clone keeps, for an ``origin`` that is a repository on
@@ -1001,17 +1002,18 @@ def unsettled(directory: Path) -> dict[str, str]:
 
     Returns:
         Each setting this clone has wrong → the value it takes, None for
-        one it must not have; empty where ``origin`` is not on GitHub.
+        one it must not have. Where ``origin`` is not on GitHub, only a
+        dependency left from when it was, to withdraw.
     """
+    wanted: dict[str, str | None] = {_DEPENDS: None}
     published_to = target(directory)
-    if published_to is None:
-        return {}
-    wanted: dict[str, str | None] = {"remote.origin.annex-ignore": "true", _DEPENDS: None}
-    declared = stores(directory)
-    if len(declared) == 1:
-        name = declared[0].remote(ssh=published_to.ssh)
-        if declared[0].remotes[name][1]:
-            wanted[_DEPENDS] = name
+    if published_to is not None:
+        wanted["remote.origin.annex-ignore"] = "true"
+        declared = stores(directory)
+        if len(declared) == 1:
+            name = declared[0].remote(ssh=published_to.ssh)
+            if declared[0].remotes[name][1]:
+                wanted[_DEPENDS] = name
     return {
         key: value
         for key, value in wanted.items()
@@ -1051,6 +1053,20 @@ def confirm(directory: Path, remote: str, expected: dict[str, str]) -> None:
         ProjectError: If the declaration is not exactly that.
     """
     declared = _declared(directory, automatic=False)
+    _require_declared(declared, remote, expected)
+    _git(["config", f"remote.{remote}.annex-verified", "verified"], cwd=directory)
+    _git(["config", f"remote.{remote}.lc-confirmed", _approval(declared, remote)],
+         cwd=directory)
+
+
+def _require_declared(
+    declared: Mapping[str, dict[str, str]], remote: str, expected: dict[str, str],
+) -> None:
+    """Refuse a declaration of *remote* that is not exactly *expected*.
+
+    Raises:
+        ProjectError: If it is not.
+    """
     settings = _effective(declared, remote)
     if settings != expected:
         shown = " ".join(f"{key}={value}" for key, value in settings.items())
@@ -1058,9 +1074,6 @@ def confirm(directory: Path, remote: str, expected: dict[str, str]) -> None:
             f"what the project declares for `{remote}` is not what lc declares for that "
             f"place:\n  {shown}\nNothing was confirmed."
         )
-    _git(["config", f"remote.{remote}.annex-verified", "verified"], cwd=directory)
-    _git(["config", f"remote.{remote}.lc-confirmed", _approval(declared, remote)],
-         cwd=directory)
 
 
 #: Where DataLad is told to send bytes before it pushes to ``origin``.

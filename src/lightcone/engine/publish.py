@@ -313,6 +313,8 @@ def publish(
     fetched = dataset._ask(["rev-parse", "-q", "--verify", "origin/git-annex"], cwd=root) or ""
     if heads and heads.get("git-annex", "") != fetched.strip():
         dataset._git([*dataset.reaching(root), "fetch", "-q", "origin"], cwd=root)
+        if declared is not None:
+            declared = _still_confirmed(root, declared, target)
         unsent, report.nowhere = _lacking(root, declared, files, kinds)
 
     for path in report.nowhere:
@@ -336,6 +338,8 @@ def publish(
         # the store would reach clones as results to make again.
         return report
     _push(root, report, target, heads or {})
+    # A push GitHub refused takes in its log, which may declare the store anew.
+    dataset.settle(root)
     report.commits = _commits(root, theirs, report.commit)
     if going_public and not creating:
         assert token is not None
@@ -690,6 +694,30 @@ def _require_same_store(
         "Publishing writes your results there. If that is where they belong, confirm it "
         f"once for this clone:\n    lc publish --confirm-data {place}"
     )
+
+
+def _still_confirmed(
+    root: Path, confirmed: dataset.Store, target: github.Repository
+) -> dataset.Store:
+    """The store as the log just fetched from GitHub declares it, which has
+    to be the one this clone confirmed: a newer declaration of the remote
+    it sends through would otherwise be sent to unconfirmed, since an older
+    git-annex goes by the newest declaration and gates nothing.
+
+    Raises:
+        ProjectError: If GitHub's log declares the store anew, before
+            anything is sent; DataLad is no longer told to send there.
+    """
+    now = _store(root)
+    name = confirmed.remote(ssh=target.ssh)
+    if now is None or now.uuid != confirmed.uuid or not now.remotes.get(name, ("", False))[1]:
+        dataset.settle(root)
+        raise ProjectError(
+            f"{target.slug} declares this project's data store anew since this clone "
+            "confirmed it, so nothing was sent. Publish again to see where it goes now, and "
+            "confirm it there if that is where the data belongs."
+        )
+    return now
 
 
 def _settings(store: dataset.Store, address: str) -> dict[str, str]:

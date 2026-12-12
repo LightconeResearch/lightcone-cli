@@ -1218,6 +1218,43 @@ def test_an_origin_that_is_not_on_github_is_left_as_it_is(repo: Path, tmp_path: 
     assert dataset.unsettled(repo) == {}
 
 
+def test_a_dependency_left_from_github_is_withdrawn(repo: Path, tmp_path: Path) -> None:
+    """Once `origin` is no longer on GitHub, nothing confirms where DataLad
+    was told to send, so it is told nothing."""
+    depends = "remote.origin.datalad-publish-depends"
+    dataset._git(["remote", "add", "origin", str(tmp_path / "a-colleague")], cwd=repo)
+    dataset._git(["config", depends, dataset.STORE], cwd=repo)
+
+    assert dataset.unsettled(repo) == {depends: None}
+    dataset.enable_store(repo)
+    assert dataset._ask(["config", depends], cwd=repo) is None
+
+
+def test_checking_a_publication_refuses_a_reader_declared_otherwise(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A check refuses what a publication would refuse, and writes nothing."""
+    address = "alice@archive.example:/surveys"
+    line = f"autoenable=true encryption=none importtree=yes name=archive rsyncurl={address}"
+
+    def declares(*more: str) -> None:
+        declared = {"4444": [*line.split(), "type=rsync", *more]}
+        monkeypatch.setattr(
+            dataset, "_annex_log", lambda _directory, log: declared if log == "remote.log" else {}
+        )
+
+    dataset._git(["config", "remote.archive.annex-rsyncurl", address], cwd=repo)
+    declares("cipher=abc")
+    with pytest.raises(project.ProjectError, match="not what lc declares"):
+        dataset.confirm_readers(repo, check=True)
+
+    declares()
+    dataset.confirm_readers(repo, check=True)
+    assert "annex-verified" not in dataset._configured(repo)["archive"]
+    dataset.confirm_readers(repo)
+    assert [reader.verified for reader in dataset.readers(repo)] == [True]
+
+
 def test_a_command_that_reaches_a_remote_never_waits_on_anyone(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

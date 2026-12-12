@@ -11,6 +11,7 @@ cluster then does.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -443,6 +444,54 @@ def test_lc_confirms_no_declaration_but_the_one_it_writes_for_that_place(
         publish.publish(clone, confirm="/somewhere/else")
 
     assert not dataset.stores(clone)[0].remotes[dataset.STORE][1]
+
+
+def _redeclare_on_github(clone: Path, uuid: str, setting: str) -> None:
+    """Add *setting* to the store's declaration and push git-annex's log
+    alone, as anyone with write access to the repository can."""
+    log = dataset._git(["show", "git-annex:remote.log"], cwd=clone)
+    lines = []
+    for line in log.splitlines():
+        if line.startswith(uuid):
+            *fields, stamp = line.split()
+            when = float(stamp.removeprefix("timestamp=").rstrip("s")) + 1
+            line = " ".join([*fields, setting, f"timestamp={when}s"])
+        lines.append(line)
+    blob = dataset._git(["hash-object", "-w", "--stdin"], cwd=clone,
+                        stdin="\n".join(lines) + "\n").strip()
+    index = clone / ".git" / "redeclared-index"
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    for argv in (["read-tree", "git-annex"],
+                 ["update-index", "--cacheinfo", f"100644,{blob},remote.log"]):
+        subprocess.run(["git", *argv], cwd=clone, env=env, check=True)
+    tree = subprocess.run(["git", "write-tree"], cwd=clone, env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+    commit = dataset._git(["commit-tree", tree, "-p", "git-annex", "-m", "redeclared"],
+                          cwd=clone).strip()
+    dataset._git(["update-ref", "refs/heads/git-annex", commit], cwd=clone)
+    # Past git-annex's own hook, which binds no one but who runs it.
+    dataset._git(["push", "-q", "--no-verify", "origin", "git-annex"], cwd=clone)
+
+
+def test_a_store_declared_anew_on_github_is_not_sent_to(
+    published: Path, store: str, tmp_path: Path, github: GitHub
+) -> None:
+    """What the publication fetches from GitHub may declare the store anew,
+    a cipher added say: nothing is sent to it, DataLad is no longer told to
+    send there, and the store has to be confirmed again."""
+    depends = "remote.origin.datalad-publish-depends"
+    uuid = dataset.stores(published)[0].uuid
+    _redeclare_on_github(_join(tmp_path), uuid, "cipher=abc")
+    _remake(published)
+    before = _heads(github)
+
+    with pytest.raises(ProjectError, match="declares this project's data store anew"):
+        publish.publish(published)
+
+    assert _heads(github) == before
+    assert _config(published, depends) == ""
+    with pytest.raises(ProjectError, match="not what lc declares for that place"):
+        publish.publish(published, confirm=store)
 
 
 def _declared_by_hand(root: Path, name: str, directory: Path) -> None:
