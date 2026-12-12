@@ -1026,6 +1026,26 @@ def _declares_git_lfs(
         dataset._git(["config", f"remote.{remote}.url", url], cwd=repo)
 
 
+def test_confirmation_resolves_sameas_parent_settings(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _declares_git_lfs(monkeypatch, repo, "github-lfs", "lfs-ssh")
+    accepted = {
+        "type": "git-lfs",
+        "url": "git@github.com:alice/analysis.git",
+        "autoenable": "true",
+        "encryption": "none",
+    }
+    altered = {**accepted, "encryption": "gpg"}
+
+    with pytest.raises(project.ProjectError, match="not what lc declares"):
+        dataset.confirm(repo, "lfs-ssh", altered)
+
+    dataset.confirm(repo, "lfs-ssh", accepted)
+
+    assert dataset._git(["config", "remote.lfs-ssh.annex-verified"], cwd=repo).strip() == "verified"
+
+
 def test_a_store_is_read_from_its_declaration_under_whatever_name(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

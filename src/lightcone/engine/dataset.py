@@ -1034,7 +1034,19 @@ def confirm(directory: Path, remote: str, expected: dict[str, str]) -> None:
     Raises:
         ProjectError: If the declaration does not match the accepted destination.
     """
-    settings = _declared(directory, automatic=False).get(remote, {})
+    declared = _declared(directory, automatic=False)
+    settings = declared.get(remote, {})
+    if parent_uuid := settings.get("sameas-uuid"):
+        # A sameas alias stores only overrides; compare its effective settings.
+        parent = next(
+            (
+                candidate
+                for candidate in declared.values()
+                if candidate.get("uuid") == parent_uuid and "sameas-uuid" not in candidate
+            ),
+            {},
+        )
+        settings = {**parent, **settings}
     if any(settings.get(key) != value for key, value in expected.items()):
         shown = " ".join(f"{key}={value}" for key, value in settings.items())
         raise project.ProjectError(
