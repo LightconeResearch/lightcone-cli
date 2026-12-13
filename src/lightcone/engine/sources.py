@@ -16,7 +16,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -348,33 +348,26 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
     analysis = plan.resolved(root)
     ids: dict[str, list[str]] = {}
     historical: set[str] = set()
-    named = plan.named_inputs(analysis)
-    for name, (_, file) in named.items():
+    # Of another repository, each named input, and each result this analysis
+    # reads there, by the ids it reads it as.
+    theirs: dict[plan.SourceFile, set[str]] = {}
+    read = {source.result for r in analysis.results if not r.commit for source in r.inputs}
+    for name, (_, file) in plan.named_inputs(analysis).items():
         if file.commit and file.commit.repository:
+            theirs.setdefault(file, set()).add(name)
             continue
         ids.setdefault(file.qualified, []).append(name)
         if file.commit:
             historical.add(file.qualified)
-    made = {r.id: plan.SourceFile(r.places[0].file_path, r.commit) for r in analysis.results}
     for result in analysis.results:
+        file = plan.SourceFile(result.places[0].file_path, result.commit)
         if result.commit and result.commit.repository:
+            if result.id in read:
+                theirs.setdefault(file, set()).add(result.id)
             continue
-        ids.setdefault(made[result.id].qualified, []).append(result.id)
+        ids.setdefault(file.qualified, []).append(result.id)
         if result.commit:
-            historical.add(made[result.id].qualified)
-    # Of another repository, each named input, and what this analysis reads
-    # there, by the ids it reads it as.
-    inputs = {ref: (name, file) for name, (ref, file) in named.items()}
-    theirs: dict[str, tuple[plan.SourceFile, set[str]]] = {}
-    for name, file in inputs.values():
-        if file.commit and file.commit.repository:
-            theirs.setdefault(file.qualified, (file, set()))[1].add(name)
-    for result in analysis.results:
-        for source in result.inputs if not result.commit else ():
-            name, file = ((source.result, made[source.result]) if source.result
-                          else inputs[str(source.input)])
-            if file.commit and file.commit.repository:
-                theirs.setdefault(file.qualified, (file, set()))[1].add(name)
+            historical.add(file.qualified)
     if paths:
         historical.intersection_update(paths)
     annex: dict[str, str] = {}
@@ -461,32 +454,48 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
                 "verification": verification,
             }
         )
-    for name, (file, readers) in sorted(theirs.items()):
-        if not paths or name in paths:
-            facts.append(_theirs(root, name, file, sorted(readers)))
+    return facts + _theirs(
+        root, {file: ids for file, ids in theirs.items() if not paths or file.qualified in paths}
+    )
+
+
+def _theirs(root: Path, theirs: Mapping[plan.SourceFile, set[str]]) -> list[dict[str, object]]:
+    """Describe files of other repositories as lc's clones of them hold them, offline."""
+    names: dict[str, list[str]] = {}
+    for file in theirs:
+        assert file.commit and file.commit.repository
+        names.setdefault(file.commit.repository, []).append(file.qualified)
+    blobs: dict[str, str] = {}
+    keys: dict[str, str] = {}
+    objects: set[str] = set()
+    for url, listed in names.items():
+        clone = dataset.clone_of(root, url)
+        if not (clone / ".git").is_dir():
+            continue
+        found = dataset._git(["cat-file", "--batch-check=%(objectname)"], cwd=clone,
+                             stdin="".join(name + "\n" for name in listed))
+        blobs.update((name, blob) for name, blob in zip(listed, found.splitlines(), strict=True)
+                     if not blob.endswith(" missing"))
+        # A clone that holds a commit has git-annex set up.
+        here = dataset.keys(clone, [name for name in listed if name in blobs])
+        keys.update(here)
+        objects.update(dataset.locations(clone, sorted(set(here.values()))))
+    facts: list[dict[str, object]] = []
+    for file, ids in sorted(theirs.items(), key=lambda each: each[0].qualified):
+        assert file.commit
+        name = file.qualified
+        key = keys.get(name)
+        held = key in objects if key else name in blobs
+        facts.append({
+            "path": name,
+            "ids": sorted(ids),
+            "key": key,
+            "git_blob": None if key else blobs.get(name),
+            "sources": [file.commit.repository],
+            "mounts": [],
+            "routes": [],
+            "route_verification": None,
+            "availability": "available locally" if held else "fetch needed",
+            "verification": ("annex object" if key else "git blob") if held else "unverified",
+        })
     return facts
-
-
-def _theirs(root: Path, name: str, file: plan.SourceFile, ids: list[str]) -> dict[str, object]:
-    """Describe a file of another repository as lc's checkout of it holds it, offline."""
-    assert file.commit and file.commit.repository
-    clone = dataset.clone_at(root, file.commit.repository, file.commit.id)
-    there, key, blob = clone / file.path, "", ""
-    if (clone / ".git").is_dir():
-        key = (dataset.keys(clone, [name]).get(name, "") if dataset.is_annexed(clone)
-               else content.annex_key(there) or "")
-        blob = "" if key else (dataset._ask(["rev-parse", "-q", "--verify", name], cwd=clone)
-                               or "").strip()
-    held = there.is_file() and not content.standin(there)
-    return {
-        "path": name,
-        "ids": ids,
-        "key": key or None,
-        "git_blob": blob or None,
-        "sources": [file.commit.repository],
-        "mounts": [],
-        "routes": [],
-        "route_verification": None,
-        "availability": "available locally" if held else "fetch needed",
-        "verification": ("annex object" if key else "git blob") if held else "unverified",
-    }

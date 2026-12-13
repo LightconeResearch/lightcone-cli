@@ -641,7 +641,7 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     and `lc materialize` makes it again. A target is a result's id
     (`fit#baseline`), an output's id (`fit`) for its result in every
     universe, or an input's id (`catalog`); with none, every result. A
-    named input of another repository is fetched into lc's own checkout
+    named input of another repository is fetched into lc's own clone
     of that repository.
 
     Nothing is made or committed, and no cluster is used. Exits 1 if

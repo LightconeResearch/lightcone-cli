@@ -374,8 +374,8 @@ _CATALOG = 'spec_version: "0.1.0"\ninputs:\n  catalog: {path: catalog.txt}\n'
 def test_a_result_git_keeps_at_another_repositorys_commit_is_read(
     github: GitHub, analysis: Callable[..., Path], inline: None
 ) -> None:
-    """A run reads it from lc's checkout of that repository at that commit,
-    which a run makes; the project's repository gains nothing of it."""
+    """A run gives it from lc's clone of that repository, which a run makes
+    and which holds that commit; the project's repository gains nothing of it."""
     _, spec = upstream(github, analysis, _REPORT)
     at = re.findall(r'commit: "(\w+)"', spec)[0]
     root = analysis(spec)
@@ -395,7 +395,7 @@ def test_a_result_git_keeps_at_another_repositorys_commit_is_read(
 def test_an_input_of_another_repository_is_read_as_its_results_are(
     github: GitHub, analysis: Callable[..., Path], inline: None
 ) -> None:
-    """From lc's checkout of that repository, by its address."""
+    """From lc's clone of that repository, by its address."""
     _, spec = upstream(github, analysis, _CATALOG, {"catalog.txt": "stars\n"})
     root = analysis(spec.replace("[upstream.fit]", "[upstream.catalog]"))
 
@@ -449,15 +449,15 @@ def test_another_repository_out_of_reach_blocks_only_what_reads_it(
     github: GitHub, analysis: Callable[..., Path], inline: None
 ) -> None:
     """ASTRA's cache holds its commit and lc nothing of it: a run makes what
-    reads nothing of it, and names each file it could not fetch, with what
-    git said."""
+    reads nothing of it, and names the repository and the commit it could
+    not fetch, with what git said."""
     _, spec = upstream(github, analysis, _REPORT)
     at = re.findall(r'commit: "(\w+)"', spec)[0]
     root = analysis(spec + "  own:\n    type: data\n    format: txt\n    recipe:\n"
                            "      command: echo own > {output}\n")
     plan.inspect(root, [], enable_remotes=True)
     shutil.rmtree(github.at("alice/upstream"))
-    said = f"results/fit.txt at {at[:12]} of {UPSTREAM} could not be fetched: "
+    said = f"{UPSTREAM} at {at[:12]}: `git "
 
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
@@ -466,10 +466,11 @@ def test_another_repository_out_of_reach_blocks_only_what_reads_it(
     assert not [note for note in report.warnings if "was not fetched" in note]
 
 
-def test_a_link_another_repository_committed_out_of_it_is_not_given(
+def test_a_link_another_repository_committed_is_not_given(
     github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
-    """A run reads nothing of this machine through it."""
+    """A run reads nothing of this machine through it: git writes the link
+    as it writes one of the project's own history, and it is taken away."""
     producer, spec = upstream(github, analysis, _CATALOG, {"catalog.txt": "stars\n"})
     secret = tmp_path / "secret.txt"
     secret.write_text("private\n")
@@ -480,19 +481,20 @@ def test_a_link_another_repository_committed_out_of_it_is_not_given(
     dataset._git(["push", "-q", "origin", "HEAD"], cwd=producer)
     linked, url = dataset.head(producer), UPSTREAM
     root = analysis(spec)
-    dataset.check_out(root, {(url, linked): ["catalog.txt"]})
     stage = staging.take(root, dataset.head(root))
 
     missing, _ = staging.give(stage, linked, ["catalog.txt"], repository=url)
 
-    assert missing == [f"catalog.txt at {linked[:12]} of {url} is a link out of that repository"]
+    assert missing == [f"{url} at {linked[:12]}: catalog.txt is a link, and none of another "
+                       "repository is given"]
     assert not (stage.root / plan.COMMITS / linked / "catalog.txt").is_symlink()
 
 
-def test_the_rerun_entry_point_checks_out_what_it_reads_of_another_repository(
+def test_the_rerun_entry_point_fetches_what_it_reads_of_another_repository(
     github: GitHub, analysis: Callable[..., Path], inline: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """As a run does: a fresh clone has no checkout of it."""
+    """As a run does, in the same place: a fresh clone of the project has
+    no clone of that repository."""
     root = analysis(upstream(github, analysis, _REPORT)[1])
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     shutil.rmtree(root / dataset.CLONES)
@@ -508,8 +510,8 @@ def test_a_result_git_annex_keeps_at_another_repositorys_commit_is_fetched_from_
     github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Into lc's checkout of that repository, once, with that repository's
-    `git-annex` branch: a second run fetches neither."""
+    """Into lc's clone of that repository, by key and once, with that
+    repository's `git-annex` branch: a second run fetches neither."""
     root = analysis(upstream(github, analysis, FIRST, store=str(tmp_path / "store"))[1])
     real, ran = project._run, []
 
@@ -535,12 +537,12 @@ def test_a_result_no_store_holds_at_another_repositorys_commit_is_named(
     github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
     """With git-annex's reason: a run makes nothing from it, until that
-    repository is published with a store, which lc's checkout, set up
+    repository is published with a store, which lc's clone, set up
     before, enables as a clone does once a pull brings it."""
     producer, spec = upstream(github, analysis, FIRST)
     at = re.findall(r'commit: "(\w+)"', spec)[0]
     root = analysis(spec)
-    said = f"results/fit.txt at {at[:12]} of {UPSTREAM} could not be fetched: "
+    said = f"{UPSTREAM} at {at[:12]}: could not fetch historical content SHA256E-"
 
     report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
@@ -557,32 +559,38 @@ def test_a_result_no_store_holds_at_another_repositorys_commit_is_named(
 def test_a_locked_file_of_another_repository_is_given_as_its_object(
     github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
-    """A run links the file itself, as it links one of the project's own
-    commits: a container is shown a link's target alone, at its real path,
-    and a locked file in lc's checkout is a link too."""
+    """A run links its object, as it links one of the project's own
+    commits: a container is shown a link's target alone, at its real path.
+    Two commits of that repository are held by one clone, and a file they
+    share is one object there, fetched once."""
     producer, spec = upstream(github, analysis, FIRST, store=str(tmp_path / "store"))
+    unlocked = re.findall(r'commit: "(\w+)"', spec)[0]
     dataset._git(["annex", "lock", "-q", "results/fit.txt"], cwd=producer)
     dataset._git(["commit", "-q", "-m", "lock fit"], cwd=producer)
     assert publish.publish(producer).ok
     locked = dataset.head(producer)
     root = analysis(spec)
-    assert not dataset.check_out(root, {(UPSTREAM, locked): ["results/fit.txt"]})[1]
-    assert (dataset.clone_at(root, UPSTREAM, locked) / "results" / "fit.txt").is_symlink()
-
     stage = staging.take(root, dataset.head(root))
-    staging.give(stage, locked, ["results/fit.txt"], repository=UPSTREAM)
+
+    for commit in (locked, unlocked):
+        assert staging.give(stage, commit, ["results/fit.txt"], repository=UPSTREAM) == ([], {})
 
     target = (stage.root / plan.COMMITS / locked / "results" / "fit.txt").readlink()
     assert target.is_absolute() and not target.is_symlink()
     assert target.read_text() == "first\n"
+    assert target == (stage.root / plan.COMMITS / unlocked / "results" / "fit.txt").readlink()
+    clone = dataset.clone_of(root, UPSTREAM)
+    assert target.is_relative_to(clone)
+    # Set up as convergence sets up a clone of a project on GitHub.
+    assert dataset._git(["config", "remote.origin.annex-ignore"], cwd=clone).strip() == "true"
 
 
-def test_status_lists_what_is_read_of_another_repository_as_lcs_checkout_holds_it(
+def test_status_lists_what_is_read_of_another_repository_as_lcs_clone_holds_it(
     github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path
 ) -> None:
     """As it lists a file at another commit of the project's own history:
     by the id it is read as, a named input of it whether read or not, with
-    that repository as its source, to fetch until lc's checkout holds it."""
+    that repository as its source, to fetch until lc's clone holds it."""
     spec = upstream(github, analysis, FIRST + "inputs:\n  catalog: {path: catalog.txt}\n",
                     {"catalog.txt": "stars\n"}, store=str(tmp_path / "store"))[1]
     at = re.findall(r'commit: "(\w+)"', spec)[0]

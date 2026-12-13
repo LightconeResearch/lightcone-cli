@@ -254,8 +254,10 @@ def give(
     Under :data:`plan.COMMITS` in the checkout, and only those files: a file
     git-annex keeps is a symlink to its object, fetched by key into the
     project's annex, and one git keeps is written from the commit, the
-    project's index untouched. One of another repository is linked from
-    lc's checkout of it (:func:`dataset.check_out`).
+    project's index untouched. A commit of another repository is given
+    the same way from lc's clone of that repository, which holds it
+    (:func:`dataset.holding`), and one that cannot be fetched holds back
+    only what reads it.
 
     Args:
         stage: The run's checkout.
@@ -265,36 +267,28 @@ def give(
 
     Returns:
         Fetch failures, for the driver to report while independent tasks
-        run, and each registered file read in place, by path.
+        run, each naming the other repository and its commit, and each
+        registered file read in place, by path.
 
     Raises:
         ProjectError: If git cannot write a file of it. ASTRA has read the
             commit and found each declared file there before a run starts.
     """
     tree = stage.root / plan.COMMITS / commit
+    home, of = stage.project, ""
     if repository:
-        clone = dataset.clone_at(stage.project, repository, commit)
-        missing = []
-        for path in paths:
-            # To the file itself: a container is shown the target alone, and
-            # a locked file is a link to its object.
-            there = (clone / path).resolve()
-            if not there.is_relative_to(clone.resolve()):
-                # A link someone else committed is no grant of a file of this machine.
-                missing.append(
-                    f"{path} at {commit[:12]} of {repository} is a link out of that repository")
-            elif there.is_file() and not content.standin(there):
-                (tree / path).parent.mkdir(parents=True, exist_ok=True)
-                (tree / path).symlink_to(there)
-            # One not fetched, `dataset.check_out` has said why.
-        return missing, {}
+        of = f"{repository} at {commit[:12]}: "
+        try:
+            home = dataset.holding(stage.project, repository, commit, paths)
+        except ProjectError as error:
+            return [of + str(error)], {}
     named = (
-        dataset.keys(stage.project, [f"{commit}:{path}" for path in paths])
-        if dataset.is_annexed(stage.project) else {}
+        dataset.keys(home, [f"{commit}:{path}" for path in paths])
+        if dataset.is_annexed(home) else {}
     )
     annexed = {path: key for path in paths if (key := named.get(f"{commit}:{path}"))}
     # By key: a path at another commit may name another key in the working tree.
-    locations, warnings, in_place = _objects(stage.project, annexed, by_key=True)
+    locations, warnings, in_place = _objects(home, annexed, by_key=True)
     for path, key in annexed.items():
         if key in locations:
             (tree / path).parent.mkdir(parents=True, exist_ok=True)
@@ -305,11 +299,16 @@ def give(
         written = dataset._run(
             [*dataset.PLAIN, "--literal-pathspecs", f"--work-tree={tree}", "restore",
              f"--source={commit}", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            cwd=stage.project, stdin="".join(f"{path}\0" for path in kept),
+            cwd=home, stdin="".join(f"{path}\0" for path in kept),
         )  # fmt: skip
         if written.returncode != 0:
             raise ProjectError(f"git could not give {commit}'s files: {written.stderr.strip()}")
-    return warnings, in_place
+        for path in kept if repository else ():
+            if (tree / path).is_symlink():
+                # A link someone else committed is no grant of a file of this machine.
+                (tree / path).unlink()
+                warnings.append(f"{path} is a link, and none of another repository is given")
+    return [of + warning for warning in warnings], in_place
 
 
 def _objects(

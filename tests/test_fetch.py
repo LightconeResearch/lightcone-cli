@@ -209,11 +209,12 @@ def test_a_remote_that_cannot_be_reached_is_left_as_the_log_has_it(
 _CATALOGS = ('spec_version: "0.1.0"\ninputs:\n  catalog: {path: catalog.txt}\n'
              '  stars: {path: catalog.txt}\n')
 
-def test_an_input_of_another_repository_is_checked_out_when_named(
+def test_an_input_of_another_repository_is_fetched_when_named(
     github: GitHub, analysis: Callable[..., Path], inline: None
 ) -> None:
-    """In lc's checkout of that repository, as a named input is fetched at
-    its declared revision; with no target, nothing of it is."""
+    """Into lc's clone of that repository, and reported as a named input
+    at a commit of the project's own is: one git keeps is there once its
+    commit is. With no target, nothing of it is fetched."""
     producer, reads = upstream(github, analysis, _CATALOGS, {"catalog.txt": "stars\n"})
     root = analysis(reads.replace("[upstream.fit]", "[upstream.catalog]"))
 
@@ -221,16 +222,18 @@ def test_an_input_of_another_repository_is_checked_out_when_named(
     report = fetch(root, ["upstream.catalog", "upstream.stars"])
 
     assert report.ok, report.failed
-    assert report.fetched == report.inputs == ["upstream.catalog", "upstream.stars"]
-    checkout = dataset.clone_at(root, UPSTREAM, dataset.head(producer))
-    assert (checkout / "catalog.txt").read_text() == "stars\n"
+    assert report.present == report.inputs == ["upstream.catalog", "upstream.stars"]
+    held = dataset._git(["show", f"{dataset.head(producer)}:catalog.txt"],
+                        cwd=dataset.clone_of(root, UPSTREAM))
+    assert held == "stars\n"
     assert fetch(root, ["upstream.catalog"]).present == ["upstream.catalog"]
 
 
-def test_an_input_git_keeps_in_another_repository_needs_no_committer(
+def test_an_input_of_another_repository_needs_no_committer(
     github: GitHub, analysis: Callable[..., Path], inline: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Nothing is committed in lc's checkout for it."""
+    """git-annex is set up in lc's clone, where its log goes nowhere, under
+    a name of lc's own."""
     _, reads = upstream(github, analysis, _CATALOGS, {"catalog.txt": "stars\n"})
     root = analysis(reads.replace("[upstream.fit]", "[upstream.catalog]"))
     for key in ("user.email", "user.name"):
@@ -240,4 +243,6 @@ def test_an_input_git_keeps_in_another_repository_needs_no_committer(
                                                  "\tuseConfigOnly = true\n"))
     assert not dataset._git_ok(["var", "GIT_COMMITTER_IDENT"], cwd=root)
 
-    assert fetch(root, ["upstream.catalog"]).fetched == ["upstream.catalog"]
+    report = fetch(root, ["upstream.catalog"])
+
+    assert report.present == ["upstream.catalog"], report.failed

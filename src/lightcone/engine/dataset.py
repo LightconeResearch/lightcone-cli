@@ -1316,20 +1316,6 @@ def reaching(directory: Path) -> list[str]:
     return options
 
 
-def reaching_environment(directory: Path) -> dict[str, str]:
-    """:func:`reaching`, for git that another program runs in lc's process,
-    as ASTRA does: its options as configuration in the environment, after
-    any already there, and no program asked for a password
-    (:func:`~lightcone.engine.project.child_env`)."""
-    options = reaching(directory)[1::2]
-    count = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
-    environment = {"GIT_ASKPASS": "", "GIT_TERMINAL_PROMPT": "0",
-                   "GIT_CONFIG_COUNT": str(count + len(options))}
-    for at, option in enumerate(options, count):
-        key, _, value = option.partition("=")
-        environment[f"GIT_CONFIG_KEY_{at}"], environment[f"GIT_CONFIG_VALUE_{at}"] = key, value
-    return environment
-
 def _remotes(directory: Path) -> dict[str, str]:
     """Each repository this clone can fetch from, by git-annex's id for it
     → the remote's name. One reached at two addresses is named by the
@@ -1421,7 +1407,9 @@ def _annex_log(directory: Path, log: str) -> dict[str, list[str]]:
 
 #: How long a git command waits for another to let go of the index. A
 #: plain ``git add`` of a file of a few gigabytes holds it for ten
-#: seconds and more while the annex filter hashes it (measured).
+#: seconds and more while the annex filter hashes it (measured). The same
+#: wait is for ``shallow.lock``, which a fetch one commit deep holds: two
+#: runs may fetch two commits into one clone of another repository.
 _PATIENCE = 60.0
 
 
@@ -1440,7 +1428,7 @@ def _run(
         proc = project._run(["git", *argv], cwd=cwd, stdin=stdin)
         if (
             proc.returncode == 0
-            or "index.lock" not in (proc.stderr or "")
+            or not any(lock in (proc.stderr or "") for lock in ("index.lock", "shallow.lock"))
             or time.monotonic() > deadline
         ):
             return proc
@@ -1511,25 +1499,27 @@ PLAIN = [
 ]  # fmt: skip
 
 
-def plain_env(ambient: Mapping[str, str]) -> dict[str, str]:
-    """Give :data:`PLAIN` as environment, for every git a command runs by itself.
+def plain_env(ambient: Mapping[str, str], options: Sequence[str] = PLAIN) -> dict[str, str]:
+    """Give git options as environment, for every git a command runs by itself.
 
     Numbered after whatever configuration *ambient* already gives git that
     way: a CI's ``safe.directory``, or the address its credentials are for.
 
     Args:
         ambient: The environment the command would otherwise run in.
+        options: The options, as git takes them between ``git`` and its
+            command: :data:`PLAIN` unless given, or :func:`reaching`'s.
 
     Returns:
         The variables to add to it.
     """
     given = ambient.get("GIT_CONFIG_COUNT", "")
     first = int(given) if given.isdigit() else 0
-    options = [option.split("=", 1) for option in PLAIN[1::2]]
+    pairs = [option.split("=", 1) for option in options[1::2]]
     return {
-        "GIT_CONFIG_COUNT": str(first + len(options)),
-        **{f"GIT_CONFIG_KEY_{first + n}": key for n, (key, _) in enumerate(options)},
-        **{f"GIT_CONFIG_VALUE_{first + n}": value for n, (_, value) in enumerate(options)},
+        "GIT_CONFIG_COUNT": str(first + len(pairs)),
+        **{f"GIT_CONFIG_KEY_{first + n}": key for n, (key, _) in enumerate(pairs)},
+        **{f"GIT_CONFIG_VALUE_{first + n}": value for n, (_, value) in enumerate(pairs)},
     }
 
 
@@ -1588,87 +1578,66 @@ def locations(directory: Path, keys: Sequence[str]) -> dict[str, Path]:
     }
 
 
-#: Where lc keeps its checkouts of other repositories, in the project's
+#: Where lc keeps its clones of other repositories, in the project's
 #: ignored ``.lightcone/``: nothing of them enters the project's repository.
 #: A cache: deleted, the next run that reads one makes it again. git-annex
 #: leaves its objects read-only: ``chmod -R u+w`` first.
 CLONES = ".lightcone/clones"
 
 
-def clone_at(directory: Path, url: str, commit: str) -> Path:
-    """Where lc keeps its checkout of the repository at *url*, at *commit*."""
-    return directory / CLONES / hashlib.sha256(url.encode()).hexdigest()[:12] / commit
+def clone_of(directory: Path, url: str) -> Path:
+    """Where lc keeps its clone of the repository at *url*."""
+    return directory / CLONES / hashlib.sha256(url.encode()).hexdigest()[:12]
 
 
-def check_out(
-    directory: Path, wanted: Mapping[tuple[str, str], Iterable[str]],
-) -> tuple[list[str], dict[str, str]]:
-    """Check out each other repository at each commit read, for the files read there.
+def holding(directory: Path, url: str, commit: str, paths: Sequence[str]) -> Path:
+    """Give lc's clone of the repository at *url*, ready to give *paths* at *commit*.
 
-    The whole commit, one commit deep, in a clone of that repository of
-    lc's own (:func:`clone_at`), made once. What git-annex keeps among the
-    files read is fetched from that repository's stores, which the clone
-    enables as any clone does. One repository that cannot be reached holds
-    back only the files read there.
+    A repository of lc's own (:func:`clone_of`) with nothing checked out,
+    one for every commit read of that repository. The commit is fetched
+    there once, one commit deep, and kept by a ref of its own: nothing
+    else names it, and ``git gc`` removes a commit no ref names (measured).
+    git-annex is set up there as in any clone of that repository, so a
+    file at that commit is looked up, fetched and given exactly as one at
+    a commit of the project's own history is, with this clone in the
+    project's place. What that repository says of its stores is fetched
+    again only while the clone lacks the bytes of one of *paths*: a store
+    it declared since is enabled then, as a pull brings one to a clone.
 
     Args:
         directory: The project root.
-        wanted: Each repository's URL and commit → the files read there.
+        url: The other repository's address.
+        commit: The commit read there.
+        paths: The files read at that commit, from the top of its tree.
 
     Returns:
-        Each file it fetched, as ``<commit>:<path>``; and each it could
-        not → why, naming it and its repository.
+        The clone, which holds the commit.
+
+    Raises:
+        ProjectError: If the commit is not in the clone and git cannot
+            fetch it.
     """
-    from lightcone.engine import content
-
-    def here(path: Path) -> bool:
-        return path.is_file() and not content.standin(path)
-
-    fetched: list[str] = []
-    failed: dict[str, str] = {}
-    for (url, commit), read in sorted(wanted.items()):
-        clone, paths = clone_at(directory, url, commit), sorted(set(read))
-        held = {path for path in paths if here(clone / path)}
-        why: dict[str, str] = {}
-        try:
-            _checked_out(directory, clone, url, commit)
-            annexed = [path for path in paths
-                       if not here(clone / path) and content.annex_key(clone / path)]
-            if annexed:
-                _annexed(clone)
-                why = get(clone, annexed)
-        except project.ProjectError as error:
-            why = dict.fromkeys(paths, str(error))
-        for path in paths:
-            name = f"{commit}:{path}"
-            if here(clone / path):
-                if path not in held:
-                    fetched.append(name)
-                continue
-            kept = content.standin(clone / path)
-            reason = why.get(path) or (f"its bytes are kept by {kept}, not git-annex"
-                                       if kept not in (None, "git-annex") else
-                                       "lc has no copy of its bytes")
-            failed[name] = f"{path} at {commit[:12]} of {url} could not be fetched: {reason}"
-    return fetched, failed
-
-
-def _checked_out(directory: Path, clone: Path, url: str, commit: str) -> None:
-    """Make *clone* a checkout of *commit* of the repository at *url*, one
-    commit deep, where it is not one yet. git-annex commits there as the
-    project's committer, where git names one: a file git keeps needs none."""
-    if (_ask(["rev-parse", "-q", "--verify", "HEAD"], cwd=clone) or "").strip() == commit:
-        return
-    clone.mkdir(parents=True, exist_ok=True)
-    if not (clone / ".git").is_dir():
-        ident = re.match(r"(.*) <(.*)>", _ask(["var", "GIT_COMMITTER_IDENT"], cwd=directory) or "")
+    clone = clone_of(directory, url)
+    held = _git_ok([f"--git-dir={clone / '.git'}", "cat-file", "-e", f"{commit}^{{commit}}"],
+                   cwd=directory)
+    if held:
+        named = set(keys(clone, [f"{commit}:{path}" for path in paths]).values())
+        if not named - locations(clone, sorted(named)).keys():
+            return clone
+    elif not (clone / ".git").is_dir():
+        clone.mkdir(parents=True, exist_ok=True)
         _git(["init", "-q"], cwd=clone)
         _git(["remote", "add", "origin", url], cwd=clone)
-        if ident:
-            _git(["config", "user.name", ident[1]], cwd=clone)
-            _git(["config", "user.email", ident[2]], cwd=clone)
-    _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin", commit], cwd=clone)
-    _git(["checkout", "-q", "--detach", commit], cwd=clone)
+        # git-annex commits its log there, which goes nowhere: under a name of
+        # lc's own, so that reading another repository asks for no committer.
+        _git(["config", "user.name", "lc"], cwd=clone)
+        _git(["config", "user.email", "lc@localhost"], cwd=clone)
+    # Before the commit, so that a clone that holds one has git-annex set up.
+    _annexed(clone)
+    if not held:
+        _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin",
+              f"{commit}:refs/commits/{commit}"], cwd=clone)
+    return clone
 
 
 def _annexed(clone: Path) -> None:
@@ -1681,10 +1650,7 @@ def _annexed(clone: Path) -> None:
     if is_annexed(clone):
         enable_store(clone)
         return
-    if target(clone) is not None:
-        # As in a clone of a project on GitHub, which holds no annexed bytes.
-        _git(["config", "remote.origin.annex-ignore", "true"], cwd=clone)
-    # A fetched file is its object, hard-linked: nothing writes there.
-    _git(["config", "annex.thin", "true"], cwd=clone)
+    # What a clone keeps of where its origin is, as convergence writes it.
+    settle(clone)
     # It enables each store that repository declares, which may reach it.
     _git([*reaching(clone), "annex", "init", "-q"], cwd=clone)

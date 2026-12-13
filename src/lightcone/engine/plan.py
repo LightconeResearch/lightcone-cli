@@ -21,9 +21,9 @@ commit is no task: it is read, never built, as its record at that commit
 gives it. Whatever a recipe reads at another commit, of the project's own
 history or of another repository, a run places under :data:`COMMITS`, and
 ASTRA's command names it there. ASTRA enforces the repository boundary and
-read-only commits. What a recipe reads of another repository's commit, a
-verb that may transfer content checks out beside the project, and a run
-reads it from there.
+read-only commits. Another repository's commit, a verb that may transfer
+content fetches into a clone of lc's own beside the project, and a run
+gives its files from there as it gives those of the project's history.
 
 Nothing here schedules anything. ASTRA lists each result after every
 result it reads, and the graph keeps that order, which is all ``--check``
@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import os
 import posixpath
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
@@ -314,15 +314,6 @@ def inspect(
     return graph, environment
 
 
-def elsewhere(files: Iterable[SourceFile]) -> dict[tuple[str, str], set[str]]:
-    """Of *files*, another repository's: its URL and commit → their paths."""
-    found: dict[tuple[str, str], set[str]] = {}
-    for file in files:
-        if file.commit and file.commit.repository:
-            found.setdefault((file.commit.repository, file.commit.id), set()).add(file.path)
-    return found
-
-
 def resolved(root: Path, *, online: bool = False) -> ResolvedAnalysis:
     """Resolve the analysis offline, reading another repository's commits as fetched before.
 
@@ -457,7 +448,8 @@ def asking_astra(root: Path, *, online: bool = False) -> Iterator[None]:
         online: ASTRA is let fetch, so a commit it could not get is
             unreachable, not merely unfetched. It runs git in lc's
             environment, which then reaches a remote as everything lc runs
-            does, waiting on no one (:func:`dataset.reaching_environment`).
+            does, waiting on no one (:func:`dataset.reaching`,
+            :func:`~lightcone.engine.project.child_env`).
 
     Raises:
         ProjectError: If there is no analysis, ASTRA finds it invalid, or
@@ -469,7 +461,8 @@ def asking_astra(root: Path, *, online: bool = False) -> Iterator[None]:
         raise ProjectError(f"{root}: no {SPEC_FILENAME} — there is no analysis to materialize.")
     before = dict(os.environ)
     if online:
-        os.environ.update(dataset.reaching_environment(root))
+        os.environ.update({"GIT_ASKPASS": "", "GIT_TERMINAL_PROMPT": "0",
+                           **dataset.plain_env(os.environ, dataset.reaching(root))})
     try:
         yield
     except api.InvalidAnalysisError as e:
