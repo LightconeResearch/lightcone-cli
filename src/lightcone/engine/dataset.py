@@ -264,25 +264,6 @@ def head(directory: Path) -> str:
     return _git(["rev-parse", "HEAD"], cwd=directory).strip()
 
 
-def dataset_id(directory: Path) -> str:
-    """Read the dataset's UUID out of ``.datalad/config``.
-
-    Through ``git config`` rather than by parsing: lc writes that file and
-    otherwise leaves ``.datalad/`` to datalad.
-
-    Args:
-        directory: The project root.
-
-    Returns:
-        The UUID, or empty for a project assembled without ``lc init``.
-    """
-    found = project._run(
-        ["git", "config", "-f", ".datalad/config", "--get", "datalad.dataset.id"],
-        cwd=directory,
-    )
-    return found.stdout.strip() if found.returncode == 0 else ""
-
-
 def not_in_git(directory: Path, paths: Iterable[str]) -> list[str]:
     """Find which of *paths* git does not hold as the bytes in the tree.
 

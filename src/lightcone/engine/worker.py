@@ -1,22 +1,7 @@
 """Making one result — the unit of work, and the only thing that runs a recipe.
 
-Also an entry point:
-
-    python -m lightcone.engine.worker <task>
-
-which is what the ``[DATALAD RUNCMD]`` record in every materialization
-commit names, behind an engine-pinning ``uv run --no-project --with …`` —
-by version for a released engine, by source commit for a dev build. That
-is why it is a module rather than an ``lc`` verb: it makes the result
-unconditionally, commits nothing, and leaves the tree dirty by design —
-precisely the state ``lc materialize`` refuses to start from — so
-advertising it in ``lc --help`` would hand people a footgun.
-:func:`main` converges the project environment from the rerun commit's
-own lock before anything executes, so the record holds on a clone that
-has never built one.
-
-Keep this module cheap to import: no click, no rich. It is on the
-``python -m`` path of every rerun, and of every task in every run.
+Keep this module cheap to import: no click, no rich. It is imported on
+every Dask worker for every task in a run.
 
 Nothing here writes to git, and nothing here raises. A task that fails
 returns a result saying so, because Dask propagates an exception to every
@@ -29,8 +14,7 @@ from __future__ import annotations
 
 import functools
 import json
-import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +23,6 @@ from typing import TYPE_CHECKING, Literal
 from lightcone.engine import (
     container,
     content,
-    dataset,
     identity,
     plan,
     sandbox,
@@ -50,7 +33,6 @@ from lightcone.engine.execution_resources import TaskResources
 from lightcone.engine.plan import ResultId, Task
 from lightcone.engine.project import (
     ProjectError,
-    declared_project,
     uv_prefix,
 )
 
@@ -108,11 +90,10 @@ class TaskOutcome:
 class RunContext:
     """The driver-resolved facts of one run, handed to every task.
 
-    Each field is read or resolved exactly once, by whoever owns the run
-    — the driver, or the rerun entry point — because a per-task read
-    could answer differently mid-run: HEAD moves as the driver commits,
-    and a runtime resolved twice could disagree. Frozen and picklable, so
-    it crosses to workers by value.
+    Each field is read or resolved exactly once, by the driver, because a
+    per-task read could answer differently mid-run: HEAD moves as the
+    driver commits, and a runtime resolved twice could disagree. Frozen
+    and picklable, so it crosses to workers by value.
     """
 
     #: The IRI of the run's environment, checked either side of each recipe.
@@ -132,44 +113,6 @@ class RunContext:
     hashed: Mapping[Path, tuple[tuple[int, int, int], content.Digest]] = field(
         default_factory=dict
     )
-
-
-def require_in_commit(root: Path, specs: Sequence[str]) -> None:
-    """Refuse a run whose commit would not hold what its records name it for.
-
-    A record names a commit, and two things are read back from it: the
-    analysis, and each it declares from the working tree, which ASTRA's
-    checker compares the result with, and the files lc recreates the
-    environment from, which its IRI names. A clean
-    tree does not say either is there: an ignored file is clean, a symlink
-    is committed as the path it points to, and an annexed file as a
-    pointer, not as the bytes read through either. Asked by whoever owns a
-    run, before it writes a record: the driver, and the rerun entry point.
-
-    Args:
-        root: The project root.
-        specs: The file of each analysis read from the working tree, from
-            the project root (`Graph.specs`).
-
-    Raises:
-        ProjectError: Naming each file the commit would not hold.
-    """
-    environment = identity.files(root)
-    missing = dataset.not_in_git(root, [*specs, *environment])
-    if analyses := [path for path in missing if path in specs]:
-        raise ProjectError(
-            f"{', '.join(analyses)} — not in git as files of their own (untracked, a "
-            "symlink or annexed), so the commit a record names would hold no analysis to "
-            "check its results against. Commit each file itself, in git, and remove "
-            "whatever .gitignore rule keeps it out."
-        )
-    if missing:
-        raise ProjectError(
-            f"{', '.join(missing)} — not in git as files of their own (untracked, a "
-            "symlink or annexed), so the commit a record names could not recreate the "
-            "environment its recipe ran in (UNRECREATABLE_ENVIRONMENT). Commit each file "
-            "itself, in git, and remove whatever .gitignore rule keeps it out."
-        )
 
 
 # =============================================================================
@@ -371,7 +314,7 @@ def execute(
 
     # Never the parent directory: siblings share it, and under Dask they
     # are being written concurrently. What this result owns there is its
-    # file and its records (`Task.owns`).
+    # file and its record.
     task.path.parent.mkdir(parents=True, exist_ok=True)
     policy = container.policy_for(
         context.runtime,
@@ -514,13 +457,9 @@ def _gate(root: Path, environment: str) -> str:
 def lc_version() -> str:
     """Report the running engine's version, empty for a bare source tree.
 
-    The one lookup behind both places the engine attests itself: the
-    record's ``runner`` and the run record's version pin. One function,
-    so the two cannot disagree about which engine ran.
-
-    Cached: the metadata scan walks ``sys.path``, both callers are once
-    per result, and an installed version cannot change under a running
-    process.
+    Cached: the metadata scan walks ``sys.path``, this is called once per
+    result for the record's ``runner``, and an installed version cannot
+    change under a running process.
     """
     from importlib.metadata import PackageNotFoundError, version
 
@@ -528,142 +467,6 @@ def lc_version() -> str:
         return version("lightcone-cli")
     except PackageNotFoundError:  # pragma: no cover - only in a source tree
         return ""
-
-
-# =============================================================================
-# The entry point the run record names
-# =============================================================================
-
-
-def main(argv: list[str]) -> int:
-    """Run one task from the command line, unconditionally.
-
-    ``python -m lightcone.engine.worker <task>`` — what the
-    ``[DATALAD RUNCMD]`` record in every materialization commit names. A
-    thin wrapper over :func:`execute`, so this is an entry point rather
-    than a second implementation. Nothing is classified: a rerun is a rerun.
-
-    The environment is converged here, not assumed: a rerun checks out the
-    lock but never the ``.venv``, and the recipe's own ``uv run --no-sync``
-    would silently hand it an *empty* environment while the record named
-    the lock's. The sync also carries
-    ``--locked``, so a lock that no longer matches ``pyproject.toml`` is a
-    loud refusal rather than a quiet relock.
-
-    The image, by contrast, is *found*, never built: the run record lists
-    the committed archive in ``extra_inputs``, so ``datalad rerun`` has
-    fetched the exact bytes before this runs — and a build would be a
-    commit, which nothing here makes.
-
-    Args:
-        argv: One argument, the task as lc names it (``fit#baseline``).
-
-    Returns:
-        0 on success, 1 if the task failed, 2 on a bad argument or an
-        unreadable project.
-    """
-    if len(argv) != 1:
-        print("usage: python -m lightcone.engine.worker <task>", file=sys.stderr)
-        return 2
-
-    try:
-        root = declared_project()
-        # The graph — and with it the task lookup — before any converge:
-        # a typo'd target must cost nothing and mask nothing, and a
-        # failing sync must not bury "no result `x`" under its own error.
-        graph = plan.build(root)
-        if (task := graph.tasks.get(argv[0])) is None:
-            print(f"no result `{argv[0]}` in this project", file=sys.stderr)
-            return 2
-        # The record names HEAD, so the tree has to be HEAD's: all a rerun
-        # has changed by now is this result's own files, which it removed.
-        if edited := sorted(
-            path
-            for _, path in dataset.status(root, untracked_files=True)
-            if not task.owns(root / path)
-        ):
-            print(
-                f"error: uncommitted changes — {', '.join(edited)} — so the commit a "
-                "record names would not say what its recipe ran on (UNCOMMITTED_CHANGES). "
-                "Commit them first.",
-                file=sys.stderr,
-            )
-            return 2
-        require_in_commit(root, graph.specs)
-        original = task
-        runtime = container.runtime_for_run(
-            root, build=False, use_gpus=TaskResources.parse(task.resources).gpus > 0,
-        )
-        # What it reads of another repository, as a run checks it out.
-        elsewhere = plan.elsewhere(file for _, file in task.sources)
-        for warning in dataset.check_out(root, elsewhere)[1].values():
-            print(f"warning: {warning}", file=sys.stderr)
-        with staging.take(root, dataset.head(root)) as stage:
-            task = task.at(stage.root)
-            environment = identity.environment(stage.root)
-            runtime, warnings, external = staging.prepare(
-                stage, runtime, environment, [file for _, file in task.sources]
-            )
-            for warning in warnings:
-                print(f"warning: {warning}", file=sys.stderr)
-            upstream = _from_disk(stage.root, graph, task)
-            # This entry point is a one-task driver; DataLad owns the final commit.
-            stage.busy = True
-            made = execute(
-                stage.root, task, upstream,
-                RunContext(environment, stage.commit, runtime, external),
-            )
-            if made.status == "made":
-                # DataLad removed/unlocked this task's destinations before calling us.
-                # Its earlier dirty-tree check deliberately allowed exactly those paths.
-                with staging.collect(task, original):
-                    pass
-            stage.busy = False
-    except ProjectError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-
-    for note in made.notes:
-        print(note, file=sys.stderr)
-    if made.status != "made":
-        print(f"error: {made.reason}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def _from_disk(root: Path, graph: plan.Graph, task: Task) -> dict[ResultId, TaskOutcome]:
-    """What *task* reads of other results, from the tree as it stands.
-
-    There is no graph in flight to take them from. Each upstream has to
-    have a record of its own, and its bytes are hashed where they lie:
-    this run reads what is in the tree, and its record must say so even
-    where that is not what the upstream's record gives. A result from a
-    commit is read as a run reads it (:func:`from_commit`).
-    """
-    upstream = {}
-    for entry, key in task.produced_by.items():
-        path = task.inputs[entry]
-        if key not in graph.tasks:
-            upstream[key] = from_commit(key, graph.checked.statuses[key], path)
-            if not upstream[key].usable:
-                raise ProjectError(f"`{key}`, which `{task.id}` reads, {upstream[key].reason}")
-            continue
-        if graph.checked.statuses[key].record is None:
-            raise ProjectError(
-                f"`{key}`, which `{task.id}` reads, has no valid record. "
-                "Run `lc materialize <cluster>` instead."
-            )
-        try:
-            content.require_fetched(path)
-            upstream[key] = TaskOutcome(
-                key, "ok", *content.digest_file(path), stamp=content.stamp(path)
-            )
-        except OSError as e:
-            # This is the entry point a `datalad rerun` lands on, so it
-            # names what it could not read rather than unwinding a
-            # traceback at whoever reads that.
-            raise ProjectError(f"`{key}`, which `{task.id}` reads, cannot be read: {e}") from e
-    return upstream
 
 
 def unreadable(found: Status) -> str:
@@ -727,7 +530,3 @@ def from_commit(key: ResultId, found: Status, path: Path) -> TaskOutcome:
             "(STALE_INPUT)",
         )
     return TaskOutcome(key, "ok", *digest, stamp=stamp)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))

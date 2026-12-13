@@ -183,19 +183,15 @@ def test_container_probe_on_gpu_cluster_exposes_only_supported_gpus_and_reports_
         assert any("this probe runs without GPUs" in note for note in outcome.notes)
 
 
-def test_gpu_rerun_missing_mask_explains_how_to_select_local_devices(
+def test_gpu_missing_mask_explains_how_to_select_local_devices(
     project: tuple[Path, plan.Task, worker.RunContext], monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    root, _, _ = project
-    (root / "astra.yaml").write_text(_SPEC.replace(
-        "command:", "resources: {gpus: 1}\n      command:",
-    ))
-    # Committed: a rerun's record names HEAD, so it refuses any other edit.
-    dataset.save(root, [root / "astra.yaml"], "ask for a GPU")
-    monkeypatch.chdir(root)
+    root, task, context = project
+    task = replace(task, resources={"gpus": 1})
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert worker.main(["visibility"]) == 2
-    error = capsys.readouterr().err
-    assert "CUDA_VISIBLE_DEVICES=0 datalad rerun" in error
-    assert "Slurm sets it" in error
+    outcome = worker.materialize(
+        root, task, plan.build(root).checked.statuses[task.id], None, context, True,
+    )
+    assert outcome.status == "failed"
+    assert "CUDA_VISIBLE_DEVICES" in outcome.reason
+    assert "Slurm sets it" in outcome.reason

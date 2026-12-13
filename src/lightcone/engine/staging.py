@@ -156,10 +156,6 @@ def prepare(
 ) -> tuple[container.Runtime, list[str], dict[plan.SourceFile, sources.LocalFile]]:
     """Give a run's checkout what its recipes read, and its environment.
 
-    The one sequence for whoever owns a run, the driver and the rerun
-    entry point: both place the same files, and both say which could not
-    be fetched.
-
     Args:
         stage: The run's checkout.
         runtime: The execution world, as resolved in the project.

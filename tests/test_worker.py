@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -25,9 +24,9 @@ from typing import Any
 
 import pytest
 from astra import api
-from conftest import locked_version, with_idna
 
 from lightcone.engine import container, content, dataset, identity, plan, sandbox, worker
+from lightcone.engine.project import ProjectError
 from lightcone.engine.sandbox import Unavailable
 from lightcone.engine.worker import TaskOutcome
 
@@ -769,12 +768,12 @@ def test_that_write_would_have_succeeded_unsandboxed(
     assert (root / "src" / "injected.py").read_text() == "tampered\n"
 
 
-# ---- the entry point the run record names ----------------------------------
+# ---- cheap worker imports --------------------------------------------------
 
 
 def test_the_worker_module_imports_neither_click_nor_rich() -> None:
-    """It is on the `python -m` path of every rerun and every task, so a
-    CLI import here would be paid on all of them."""
+    """Imported on every Dask worker for every task, so a CLI import here
+    would be paid on all of them."""
     proc = subprocess.run(
         [sys.executable, "-c", "import lightcone.engine.worker, sys; print(sorted(sys.modules))"],
         capture_output=True,
@@ -783,159 +782,6 @@ def test_the_worker_module_imports_neither_click_nor_rich() -> None:
     )
     assert "'click'" not in proc.stdout
     assert "'rich'" not in proc.stdout
-
-
-def test_the_module_runs_one_task_and_commits_nothing(root: Path) -> None:
-    """What `datalad rerun` invokes. It leaves the tree dirty by design —
-    which is exactly why it is not an `lc` verb."""
-    proc = subprocess.run(
-        [sys.executable, "-m", "lightcone.engine.worker", "first#baseline"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-    )
-
-    assert proc.returncode == 0, proc.stderr
-    assert (root / _FIRST).read_text() == "one\n"
-    assert _record(root, _FIRST_RECORD)["address"] == "first#baseline"
-    assert dataset.status(root)
-
-
-def test_the_module_reruns_unconditionally(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A rerun is a rerun: the caller has already said what they want, and
-    a staleness check would answer a question nobody asked. The result
-    stands, and its recipe runs again all the same."""
-    monkeypatch.chdir(root)
-    _make(root, "first#baseline")
-    made = _record(root, _FIRST_RECORD)["generated_by"]["started"]
-    assert _make(root, "first#baseline").status == "ok"
-
-    assert worker.main(["first#baseline"]) == 0
-    assert _record(root, _FIRST_RECORD)["generated_by"]["started"] != made
-    assert (root / _FIRST).read_text() == "one\n"
-
-
-_IMPORTS = """
-spec_version: "0.1.0"
-
-outputs:
-  version:
-    type: data
-    format: txt
-    recipe:
-      command: python -c 'import idna; print(idna.__version__)' > {output}
-"""
-
-
-def test_the_module_converges_the_environment(
-    analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A rerun checks out the lock but never `.venv`, and the recipe's own
-    `uv run --no-sync` silently creates an *empty* environment where none
-    exists — so the entry point syncs before anything executes, or a fresh
-    clone's rerun would record the lock's environment over a recipe that
-    ran in a bare venv. The recipe imports what the lock pins, which no
-    empty environment holds."""
-    root = with_idna(analysis(_IMPORTS))
-    monkeypatch.chdir(root)
-    shutil.rmtree(root / ".venv")
-
-    assert worker.main(["version"]) == 0
-    assert (root / "results/version.txt").read_text().strip() == locked_version(root, "idna")
-
-
-def test_the_module_records_the_bytes_its_task_read_in_the_tree(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """There is no graph in flight to take an upstream's result from, so
-    its bytes are hashed where they lie: a run that read a file somebody
-    replaced says so, whatever the upstream's own record gives."""
-    monkeypatch.chdir(root)
-    _make(root, "first#baseline")
-    (root / _FIRST).unlink()
-    (root / _FIRST).write_text("not the bytes the record gives\n")
-    dataset.save(root, [root], "first, then replaced by hand")
-
-    assert worker.main(["second#baseline"]) == 0
-    read = _record(root, _SECOND_RECORD)["generated_by"]["inputs"]
-    assert read == [
-        {"entry": "first", **dict(zip(("content_hash", "size"), _digest(
-            b"not the bytes the record gives\n"), strict=True))}
-    ]
-
-
-def test_the_module_refuses_a_tree_that_is_not_its_commit(
-    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Its record names HEAD. All a rerun has changed by the time it runs
-    is the result's own files; anything else uncommitted would make that
-    record false of the run."""
-    monkeypatch.chdir(root)
-    (root / "notes.md").write_text("in progress\n")
-
-    assert worker.main(["first#baseline"]) == 2
-    assert "UNCOMMITTED_CHANGES" in capsys.readouterr().err
-    assert not (root / _FIRST).exists()
-
-
-def test_the_module_refuses_a_task_whose_upstream_has_no_record(
-    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.chdir(root)
-
-    assert worker.main(["second#baseline"]) == 2
-    assert "no valid record" in capsys.readouterr().err
-    assert not (root / _SECOND).exists()
-
-
-def test_the_module_refuses_anything_but_one_task() -> None:
-    assert worker.main([]) == 2
-    assert worker.main(["first#baseline", "second#baseline"]) == 2
-
-
-def test_the_module_refuses_a_result_that_does_not_exist(
-    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A result's name alone is not a task: a rerun makes exactly one."""
-    monkeypatch.chdir(root)
-
-    assert worker.main(["nothing#baseline"]) == 2
-    assert "no result `nothing#baseline`" in capsys.readouterr().err
-    assert worker.main(["first"]) == 2
-
-
-def test_only_the_lookup_can_blame_the_target(
-    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """This is the entry point every `[DATALAD RUNCMD]` record names, so a
-    rerun failing for an unrelated reason must not misdiagnose itself as
-    "no output <x>"."""
-    monkeypatch.chdir(root)
-
-    def explode(_: Path) -> None:
-        raise KeyError("something inside the resolver")
-
-    monkeypatch.setattr(worker.plan, "build", explode)
-    with pytest.raises(KeyError):
-        worker.main(["first#baseline"])
-    assert "no output" not in capsys.readouterr().err
-
-
-def test_the_module_refuses_an_analysis_astra_rejects(
-    analysis: Callable[..., Path], monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A declared input that is not there is ASTRA's to report, and it
-    reaches whoever is reading a rerun as a refusal, not a traceback."""
-    root = analysis(_READS, files={"data/catalog.txt": "measured\n"})
-    monkeypatch.chdir(root)
-    (root / "data/catalog.txt").unlink()
-
-    assert worker.main(["fit"]) == 2
-    assert "does not validate" in capsys.readouterr().err
-    assert not (root / "results/fit.txt").exists()
 
 
 # ---- what a recipe reads, and what a record cannot say ---------------------
@@ -975,14 +821,11 @@ def test_the_record_is_reset_before_the_recipe_runs(root: Path) -> None:
 
 def test_a_declared_input_that_is_not_there_is_refused_by_name(
     analysis: Callable[..., Path],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """ASTRA refuses an input that names no file before anything is run,
-    in its own words — not a traceback at whoever is reading a rerun."""
+    in its own words."""
     root = analysis(_READS)
-    monkeypatch.chdir(root)
 
-    assert worker.main(["fit"]) == 2
-    err = capsys.readouterr().err
-    assert "MISSING_INPUT_FILE" in err and "catalog" in err
+    with pytest.raises(ProjectError) as exc:
+        plan.build(root)
+    assert "MISSING_INPUT_FILE" in str(exc.value) and "catalog" in str(exc.value)

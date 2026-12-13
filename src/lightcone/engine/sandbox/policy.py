@@ -227,8 +227,8 @@ def exec_policy(
     if use_gpus and not gpu_mask:
         raise ProjectError(
             "GPU execution requires a nonempty CUDA_VISIBLE_DEVICES mask. "
-            "Slurm sets it for GPU jobs; for a local rerun, select your devices explicitly, "
-            "for example: CUDA_VISIBLE_DEVICES=0 datalad rerun"
+            "Slurm sets it for GPU jobs; export CUDA_VISIBLE_DEVICES on the worker host "
+            "when running locally."
         )
     env_dir = env_dir if env_dir is not None else project / ".venv"
     # The containerized HOME lives under the project's own (gitignored)

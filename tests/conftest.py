@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import shutil
-import subprocess
 import textwrap
-import tomllib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -565,29 +563,6 @@ def upstream(
     return made, READS_UPSTREAM % at
 
 
-def with_idna(root: Path) -> Path:
-    """Have the project at *root* depend on idna, locked, synced and committed.
-
-    A recipe that imports it runs only in the environment the lock
-    describes: an empty one, which `uv run --no-sync` creates where there
-    is none, fails the import. Resolving it needs the package index.
-    """
-    pyproject = root / "pyproject.toml"
-    pyproject.write_text(
-        pyproject.read_text().replace("dependencies = []", 'dependencies = ["idna"]')
-    )
-    for argv in (["uv", "lock", "-q"], ["uv", "sync", "-q", "--locked", "--exact"]):
-        _must(project._run([*argv, "--project", str(root)], cwd=root), argv)
-    dataset.save(root, [root], "depend on idna")
-    return root
-
-
-def locked_version(root: Path, name: str) -> str:
-    """The version the lock at *root* pins the package *name* at."""
-    lock = tomllib.loads((root / "uv.lock").read_text())
-    return str(next(package["version"] for package in lock["package"] if package["name"] == name))
-
-
 def _must(proc: object, argv: list[str]) -> None:
     if getattr(proc, "returncode", 1) != 0:
         raise AssertionError(f"{' '.join(argv)} failed:\n{getattr(proc, 'stderr', '')}")
@@ -632,26 +607,3 @@ def uv_calls(calls: list[list[str]]) -> list[list[str]]:
 def probes(calls: list[list[str]]) -> list[list[str]]:
     """Just the read-only ``--check`` probes."""
     return [c for c in uv_calls(calls) if "--check" in c]
-
-
-@pytest.fixture(scope="session")
-def engine_dist(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Build the exact working code for DataLad replay.
-
-    Development records install the engine from a direct git requirement.
-    Here the corresponding direct wheel requirement includes uncommitted
-    code too. uv permits URL dependencies of a direct requirement, whereas
-    an index release cannot carry them.
-
-    Returns:
-        The built wheel, installed by its URI in the rerun.
-    """
-    dist = tmp_path_factory.mktemp("engine-dist")
-    subprocess.run(
-        ["uv", "build", "--wheel", "--out-dir", str(dist)],
-        cwd=Path(__file__).parent.parent,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return next(dist.glob("*.whl"))

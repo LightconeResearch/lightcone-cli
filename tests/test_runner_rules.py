@@ -94,7 +94,7 @@ def test_unrecorded_result(root: Path, inline: None) -> None:
         assert record["content_hash"] == _sha256(root / f"results/baseline/{name}.txt")
         # The commit that made the result carries its record.
         made = dataset._git(["log", "-1", "--format=%H %s", "--", place], cwd=root).split()
-        assert made[1:] == ["[DATALAD", "RUNCMD]", f"{name}#baseline"]
+        assert made[1:] == ["Materialize", f"{name}#baseline"]
         committed = dataset._git(["show", "--name-only", "--format=", made[0]], cwd=root).split()
         assert place in committed and f"results/baseline/{name}.txt" in committed
         # Git holds the record itself, not a pointer to annexed content.
@@ -138,34 +138,6 @@ def test_false_record(root: Path, inline: None) -> None:
         assert not [broken for broken in found.why if broken.level == "error"]
 
 
-def test_a_rerun_refuses_a_tree_its_record_would_not_describe(
-    root: Path,
-    inline: None,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The rerun entry point records the commit it is on, so the tree has
-    to be that commit's: all a rerun may have changed is the result's own
-    files, which `datalad rerun` removes before running it."""
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    made = _record(root, ".astra/records/baseline/fit.txt.json")
-    monkeypatch.chdir(root)
-
-    (root / "notes.md").write_text("not committed\n")
-    assert worker.main(["fit#baseline"]) == 2
-    assert "uncommitted changes" in capsys.readouterr().err
-    assert _record(root, ".astra/records/baseline/fit.txt.json") == made
-    (root / "notes.md").unlink()
-
-    # The result's own files are the rerun's to replace.
-    for own in ("results/baseline/fit.txt", ".astra/records/baseline/fit.txt.json"):
-        (root / own).unlink()
-    assert worker.main(["fit#baseline"]) == 0
-    again = _record(root, ".astra/records/baseline/fit.txt.json")
-    assert again["content_hash"] == made["content_hash"]
-    assert again["generated_by"]["commit"] == dataset.head(root)
-
-
 def test_unrecreatable_environment(root: Path, inline: None) -> None:
     """A record names its environment by the files of its commit, so a run
     is refused while one of them is not in git — which a clean tree does
@@ -195,25 +167,6 @@ def test_an_environment_file_committed_as_a_symlink_is_refused(
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
 
     assert not (root / "results/baseline").exists()
-
-
-def test_a_rerun_answers_for_its_environment_too(
-    root: Path,
-    inline: None,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The rerun entry point writes a record as a run does, naming the
-    commit it is on, so it is refused where a run would be."""
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    made = _record(root, ".astra/records/baseline/fit.txt.json")
-    _ignore_the_lock(root)
-    monkeypatch.chdir(root)
-
-    assert worker.main(["fit#baseline"]) == 2
-
-    assert "UNRECREATABLE_ENVIRONMENT" in capsys.readouterr().err
-    assert _record(root, ".astra/records/baseline/fit.txt.json") == made
 
 
 def test_the_environment_a_record_names_is_in_its_commit(root: Path, inline: None) -> None:
