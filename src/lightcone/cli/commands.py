@@ -525,9 +525,11 @@ def status(as_json: bool, files: bool, paths: tuple[str, ...]) -> None:
     `lc publish` that puts it there. Once it is, what of it is published
     is `lc publish --check`'s to say.
 
-    Reads only. It runs nothing, fetches nothing, commits nothing, does not
-    mind an unclean tree, and always exits 0 — a state is not a failure.
-    Use `lc materialize --check` for a gate that exits nonzero.
+    Reads only. It runs nothing, fetches nothing, commits nothing, and does
+    not mind an unclean tree. A state is not a failure: it exits 0 whatever
+    state the results are in, and 1 only where it cannot read the project,
+    such as an analysis that does not validate. Use `lc materialize --check`
+    for a gate that exits nonzero.
     """
     from lightcone.engine import materialize as engine
     from lightcone.engine.project import current_project, declared_project
@@ -730,7 +732,7 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     metavar="WHERE",
     help=(
         "Confirm, once for this clone, that WHERE is where the project's data goes. "
-        "Asked of a clone that did not choose it."
+        "Used when git-annex requires confirmation."
     ),
 )
 @click.option(
@@ -765,9 +767,9 @@ def publish(
     reported. --check previews this. A release copies the files, records their
     locations and pushes both refs atomically.
 
-    A clone that did not choose the store confirms it once before it
-    publishes, with --confirm-data: lc shows where the data goes and
-    never confirms it by itself. Reading needs no confirmation.
+    When git-annex requires confirmation of an inherited store, lc shows
+    where the data goes. Repeat that address with --confirm-data to publish.
+    Older git-annex releases can send data without asking.
 
     Uncommitted changes are not published. Nothing is ever deleted, no
     tag or other branch is sent, and nothing is merged: where GitHub has

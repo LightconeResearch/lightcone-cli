@@ -15,12 +15,10 @@ declaration is what makes it the project's store, under whatever name: one
 declared by hand, or by another tool, is published to like one lc declared.
 Nothing about a publication is kept in a file or a setting of lc's own.
 
-Two things are never decided here. Who may read the project: a repository
-is created private or public as asked, with no default, and made public
-only when asked to. And whether a store someone else declared is where
-this clone's bytes should go: git-annex sends nothing to a store a clone
-has not confirmed, and lc confirms one only where the user names it
-(``--confirm-data``).
+The publisher chooses whether a new repository is private or public.
+An existing repository is made public only when asked. When git-annex
+requires confirmation of an inherited store, the publisher must repeat
+its address with ``--confirm-data``.
 
 One publication sends, in this order, the bytes, git-annex's log of where
 they are, then the commits, so a commit never reaches a clone before the
@@ -62,11 +60,6 @@ from lightcone.engine.project import ProjectError
 
 if TYPE_CHECKING:
     from astra import api
-
-#: The first git-annex that sends nothing to a store a clone has not
-#: confirmed. With an older one, a clone would publish to wherever the
-#: repository's history says.
-_ANNEX = (10, 20261026)
 
 #: What GitHub's Git LFS takes in one file on its largest plan. A smaller
 #: plan's limit is GitHub's to say, in its own words.
@@ -189,7 +182,6 @@ def publish(
     """
     project.require_git()
     project.require_git_annex()
-    require_annex()
     if not dataset.is_annexed(root):
         raise ProjectError("git-annex is not set up in this clone — `lc init` sets it up.")
     report = PublishReport()
@@ -1070,21 +1062,3 @@ def _require_lfs_takes(unsent: dict[str, str], files: dict[str, str]) -> None:
 def _size(key: str) -> int:
     """The size git-annex's key gives for its bytes, or 0 where it gives none."""
     return content.key_fields(key)[1] or 0
-
-
-def require_annex() -> None:
-    """Refuse a git-annex that would send to a store nobody confirmed.
-
-    Raises:
-        ProjectError: If the git-annex on ``PATH`` is older than the first
-            that keeps that gate.
-    """
-    raw = project._run(["git", "annex", "version", "--raw"], cwd=Path.cwd()).stdout or ""
-    found = re.match(r"(\d+)\.(\d+)", raw.strip())
-    if found is None or (int(found[1]), int(found[2])) < _ANNEX:
-        raise ProjectError(
-            f"lc publishes with git-annex {_ANNEX[0]}.{_ANNEX[1]} or later, the first that "
-            f"sends nothing to a store a clone has not confirmed, and found {raw.strip() or 'none'}"
-            ". It installs with lc itself: `uv tool install --force lightcone-cli` repairs "
-            "the install."
-        )

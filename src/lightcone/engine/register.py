@@ -146,9 +146,10 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         dataset._git(["annex", *setup, f"directory={folder}"], cwd=root)
     if remote in declared:
         (archive,) = (reader for reader in dataset.readers(root) if reader.name == remote)
-        expected = archive.settings()
-        assert expected is not None  # checked as an archive in a folder above
-        dataset.confirm(root, remote, expected)
+        if not archive.verified:
+            expected = archive.settings()
+            assert expected is not None  # checked as an archive in a folder above
+            dataset.confirm(root, remote, expected)
     # Directory imports use the preferred-content expression to select files.
     # git-annex reuses unchanged imports and keeps each file's native version ID.
     pattern = "include=" + escape(relative).replace(" ", "[[:space:]]")
@@ -200,13 +201,18 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
         raise ProjectError(f"{source} changed during registration; try again")
     if address and (advertised.get("rsyncurl") != address
                     or here.get(alias, {}).get("annex-rsyncurl") != address):
+        # The directory import already populated the export tree. Its SSH
+        # alias only needs to retrieve files by those archive-relative names.
         setup = (
             ["enableremote", alias]
             if advertised
             else ["initremote", alias, f"--sameas={remote}", "type=rsync",
-                  "importtree=yes", "autoenable=true"]
+                  "exporttree=yes", "autoenable=true"]
         )
         dataset._git([*dataset.reaching(root), "annex", *setup, f"rsyncurl={address}"], cwd=root)
+    if address:
+        # A clone can inherit the alias without this local setting.
+        dataset._git(["config", f"remote.{alias}.annex-readonly", "true"], cwd=root)
     for route in alternates:
         for url in route.addresses:
             dataset._git(["annex", "registerurl", "--remote=web", key, url], cwd=root)

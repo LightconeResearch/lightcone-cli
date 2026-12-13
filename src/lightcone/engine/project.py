@@ -457,8 +457,9 @@ def _converge_dataset(c: _Converger, directory: Path) -> None:
     # What a clone keeps of where the project is published, which no clone
     # gets from another. After git-annex is set up, which is what enables
     # the store the project declares.
-    if _can_ask_git(directory) and dataset.target(directory) is not None:
-        c.report.online = True
+    if _can_ask_git(directory):
+        c.report.online = dataset.target(directory) is not None
+    if c.report.online or not settled:
         c.item(
             "publication settings",
             settled and not dataset.unsettled(directory),

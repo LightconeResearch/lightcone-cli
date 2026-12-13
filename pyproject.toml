@@ -29,9 +29,8 @@ dependencies = [
     "astra-spec==0.1.0rc3",
     "click>=8.0",
     "rich>=13.0",
-    # 10.20261026 is the first git-annex that sends nothing to a store this
-    # clone did not confirm (`git annex verifyremote`).
-    "git-annex>=10.20261026",
+    # 10.20250721 is the last release with a manylinux_2_17_x86_64 wheel for RHEL 8.
+    "git-annex>=10.20250721",
     "distributed>=2026.7",
     "cryptography>=44",
     "psutil>=6",
