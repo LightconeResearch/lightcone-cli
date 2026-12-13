@@ -78,7 +78,8 @@ def _old_version(root: Path) -> str | None:
         return None
     try:
         spec = yaml.safe_load(path.read_text())
-    except yaml.YAMLError:
+    except (OSError, UnicodeError, yaml.YAMLError):
+        # Best effort: this also only adds a hint to another error.
         return None
     if isinstance(spec, dict) and "version" in spec and "spec_version" not in spec:
         return str(spec["version"])
@@ -228,6 +229,16 @@ def begin(root: Path) -> BeginReport:
     _require_clean(root, "commit or stash them before upgrading")
     base = _git(root, "rev-parse", "HEAD").strip()
     report = BeginReport(base=base)
+    # Before the first change: a begin that fails part-way (uv, git) still
+    # leaves the upgrade marked, to be finished or aborted, never a converted
+    # spec with nothing saying which commit holds the results' manifests.
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(
+        json.dumps(
+            {"base": base, "from": version, "started": datetime.now(UTC).isoformat()}, indent=2
+        )
+        + "\n"
+    )
 
     text = (root / _SPEC).read_text()
     old = yaml.safe_load(text)
@@ -284,13 +295,6 @@ def begin(root: Path) -> BeginReport:
             "checks each quote on the page its location gives; cache the edition the pages "
             "were taken from",
         )
-    )
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(
-        json.dumps(
-            {"base": base, "from": version, "started": datetime.now(UTC).isoformat()}, indent=2
-        )
-        + "\n"
     )
     return report
 
@@ -733,7 +737,7 @@ def finalize(
     outputs = {output.ref: output for output in analysis.outputs}
     paths = {item.ref: item.path for item in analysis.inputs}
     selections = {universe.ref: universe.selection for universe in analysis.universes}
-    changed: dict[str, list[str]] = {}
+    changed: dict[str, list[str] | None] = {}  # code changed since each commit
 
     for result in resolved.results:
         if result.commit is not None:
@@ -784,7 +788,7 @@ def _adopt(
     selections: Mapping[str, Mapping[str, str]],
     manifests: Mapping[str, dict[str, Any]],
     adopted: Mapping[str, _Adoption],
-    changed: dict[str, list[str]],
+    changed: dict[str, list[str] | None],
 ) -> _Adoption | list[str] | None:
     """`result` adopted from its manifest; why it cannot be, as a list; None
     where the old engine never made it."""
@@ -821,6 +825,7 @@ def _adopt(
 
     recorded = dict(manifest.get("input_versions") or {})
     inputs: list[tuple[str, content.Digest]] = []
+    verified: set[str] = set()  # this result's input files whose bytes are the manifest's
     for source in result.inputs:
         was = recorded.pop(source.entry, None)
         digest: content.Digest | None = None
@@ -838,6 +843,8 @@ def _adopt(
         inputs.append((source.entry, digest))
         if was != digest[0]:
             why.append(f"`{source.entry}` is not what it read when it was made")
+        elif source.input is not None:
+            verified.add(paths[source.input])
     if recorded:
         why.append(f"it read {sorted(recorded)} when it was made, which it reads no more")
 
@@ -855,12 +862,20 @@ def _adopt(
         if not made_at or project._run(
             ["git", "cat-file", "-e", f"{made_at}^{{commit}}"], cwd=root
         ).returncode:
-            changed[made_at] = [f"the commit it was made at, `{made_at}`, is not in this clone"]
+            changed[made_at] = None
         else:
-            names = _git(root, "diff", "--name-only", "-z", made_at, head).split("\0")
+            # No rename detection: a script renamed to a README is a script
+            # deleted, which the recipe may still run.
+            names = _git(
+                root, "diff", "--name-only", "--no-renames", "-z", made_at, head
+            ).split("\0")
             changed[made_at] = [n for n in names if n and not _NOT_CODE.match(n)]
-    declared = set(paths.values())
-    code = [name for name in changed[made_at] if name not in declared]
+    since = changed[made_at]
+    # A declared input is exempt only where this result read it and its bytes
+    # are the manifest's: another output's input may be code this one runs.
+    code = [] if since is None else [name for name in since if name not in verified]
+    if since is None:
+        why.append(f"the commit it was made at, `{made_at}`, is not in this clone")
     if code:
         why.append(
             f"code changed since it was made at {made_at[:12]}: {', '.join(code[:10])}"
@@ -940,8 +955,9 @@ def _commit(
     )
     message = (
         "Adopt the results made before ASTRA 0.1\n\n"
-        f"Each record names {head[:12]}, the upgraded analysis, where running its "
-        "recipe is the run that made it: same command, options, inputs and code.\n"
+        f"Each record names {head[:12]}, the upgraded analysis. Its result was adopted "
+        "because its run manifest gives the same command and options, the same bytes "
+        "read and made, and no code changed since; no recipe was run again.\n"
         + (f"\n{trailers}\n" if trailers else "")
     )
     _git(root, "commit", "-q", "--allow-empty", "-m", message)

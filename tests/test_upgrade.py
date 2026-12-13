@@ -237,6 +237,9 @@ def test_begin_lists_what_it_cannot_convert(analysis: Callable[..., Path]) -> No
 
     assert any(item.where == "inputs.catalog.source" for item in report.remaining)
     assert report.diagnostics
+    # Left exactly as written, for the agent to convert.
+    spec = yaml.safe_load((root / "astra.yaml").read_text())
+    assert spec["inputs"]["catalog"]["source"] == "https://example.org/c.txt"
 
 
 def test_an_analysis_of_astra_0_1_is_left_alone(analysis: Callable[..., Path]) -> None:
@@ -254,3 +257,28 @@ def test_init_refuses_an_analysis_before_astra_0_1(old: Path) -> None:
 
     assert report.blocked == ["astra.yaml"]
     assert any("lc upgrade begin" in warning for warning in report.warnings)
+
+
+def test_a_script_renamed_to_prose_is_still_code_that_changed(old: Path) -> None:
+    upgrade.begin(old)
+    dataset._git(["mv", "src/helper.py", "NOTES.md"], cwd=old)
+    _commit_conversion(old)
+
+    report = upgrade.finalize(old)
+
+    assert any("src/helper.py" in why for why in report.refused["fit#baseline"])
+
+
+def test_a_begin_that_fails_part_way_stays_marked(
+    old: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(root: Path) -> None:
+        raise ProjectError("uv lock failed")
+
+    monkeypatch.setattr(project, "converge", fail)
+    with pytest.raises(ProjectError, match="uv lock failed"):
+        upgrade.begin(old)
+
+    assert (old / upgrade.MARKER).exists()
+    with pytest.raises(ProjectError, match="already in progress"):
+        upgrade.begin(old)
