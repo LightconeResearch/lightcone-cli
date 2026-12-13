@@ -730,7 +730,7 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     metavar="WHERE",
     help=(
         "Confirm, once for this clone, that WHERE is where the project's data goes. "
-        "Asked of a clone that did not choose it."
+        "Used when git-annex requires confirmation."
     ),
 )
 @click.option(
@@ -765,9 +765,9 @@ def publish(
     reported. --check previews this. A release copies the files, records their
     locations and pushes both refs atomically.
 
-    A clone that did not choose the store confirms it once before it
-    publishes, with --confirm-data: lc shows where the data goes and
-    never confirms it by itself. Reading needs no confirmation.
+    When git-annex requires confirmation of an inherited store, lc shows
+    where the data goes. Repeat that address with --confirm-data to publish.
+    Older git-annex releases can send data without asking.
 
     Uncommitted changes are not published. Nothing is ever deleted, no
     tag or other branch is sent, and nothing is merged: where GitHub has

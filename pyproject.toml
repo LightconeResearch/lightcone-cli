@@ -29,8 +29,7 @@ dependencies = [
     "astra-spec==0.1.0rc3",
     "click>=8.0",
     "rich>=13.0",
-    # 10.20250721 is the latest PyPI release with manylinux_2_28 wheels.
-    # lc tracks confirmations itself rather than requiring `git annex verifyremote`.
+    # 10.20250721 is the last release with a manylinux_2_17_x86_64 wheel for RHEL 8.
     "git-annex>=10.20250721",
     "distributed>=2026.7",
     "cryptography>=44",

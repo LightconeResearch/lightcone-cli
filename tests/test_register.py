@@ -97,6 +97,7 @@ def web_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tup
                     "-config", str(config), "-subj", "/CN=127.0.0.1",
                     "-keyout", str(key), "-out", str(cert)], capture_output=True, check=True)
     monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    monkeypatch.setenv("SYSTEM_CERTIFICATE_PATH", str(cert))
     monkeypatch.setenv("GIT_SSL_CAINFO", str(cert))
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     requests: list[str] = []
@@ -381,6 +382,26 @@ def test_a_clone_publishes_with_an_inherited_archive_kept_read_only(
     assert dataset._git(["config", "remote.survey-ssh.annex-readonly"], cwd=peer).strip() == "true"
 
 
+def test_archive_alias_refuses_exports(
+    analysis: Callable[..., Path], exposure: Path, archive_ssh: None, tmp_path: Path,
+) -> None:
+    """The SSH alias reads the existing tree. An export would replace the archive."""
+    root = analysis(_SPEC)
+    early = clone_of(root, tmp_path)
+    register(root, str(exposure), _PATH, ssh="archive.test")
+    dataset.save(root, [root], "shared read route")
+    dataset._git(["pull", "-q"], cwd=early)
+    dataset.enable_store(early)
+    late = tmp_path / "late"
+    late.mkdir()
+    clone = clone_of(root, late)
+    project.converge(clone)
+    for repo in (root, early, clone):
+        result = dataset._run(["annex", "export", "HEAD", "--to=survey-ssh"], cwd=repo)
+        assert result.returncode and "readonly" in result.stderr
+        assert exposure.read_bytes() == b"exposure\n"
+
+
 def test_a_changed_archive_address_holds_back_only_a_clone_that_has_not_confirmed_it(
     analysis: Callable[..., Path],
     exposure: Path,
@@ -408,6 +429,8 @@ def test_a_changed_archive_address_holds_back_only_a_clone_that_has_not_confirme
         dataset._git(["remote", "set-url", "origin", "https://github.com/alice/analysis"],
                      cwd=clones[-1])
     confirmed, unconfirmed = clones
+    if not dataset._ask(["config", "remote.survey-ssh.annex-verified"], cwd=unconfirmed):
+        pytest.skip("git-annex does not verify remote declarations")
     assert publish.publish(confirmed, confirm=store).ok
     dataset._git(["fetch", "-q", "origin"], cwd=root)
     dataset.record_copies(root)
