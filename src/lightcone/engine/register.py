@@ -210,6 +210,8 @@ def _mounted(root: Path, source: Path, dest: Path, old: str, ssh: str) -> tuple[
                   "exporttree=yes", "autoenable=true"]
         )
         dataset._git([*dataset.reaching(root), "annex", *setup, f"rsyncurl={address}"], cwd=root)
+    if address:
+        # A clone can inherit the alias without this local setting.
         dataset._git(["config", f"remote.{alias}.annex-readonly", "true"], cwd=root)
     for route in alternates:
         for url in route.addresses:

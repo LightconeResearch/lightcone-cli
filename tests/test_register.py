@@ -369,7 +369,7 @@ def test_a_clone_publishes_with_an_inherited_archive_kept_read_only(
     enabled, an archive's SSH address among them: lc confirms that one,
     read-only, so nothing is ever sent there."""
     root = analysis(_SPEC)
-    server = tmp_path / "mounted survey"
+    server = tmp_path / "mounted survey label=value"
     shutil.copytree(exposure.parents[1], server)
     register(root, str(exposure), _PATH, ssh=f"archive.test:{server}")
     dataset.save(root, [root], "registered input")
@@ -389,6 +389,9 @@ def test_archive_alias_refuses_exports(
     root = analysis(_SPEC)
     early = clone_of(root, tmp_path)
     register(root, str(exposure), _PATH, ssh="archive.test")
+    dataset._git(["config", "--unset", "remote.survey-ssh.annex-readonly"], cwd=root)
+    register(root, str(exposure), _PATH, ssh="archive.test")
+    assert dataset._git(["config", "remote.survey-ssh.annex-readonly"], cwd=root).strip() == "true"
     dataset.save(root, [root], "shared read route")
     dataset._git(["pull", "-q"], cwd=early)
     dataset.enable_store(early)

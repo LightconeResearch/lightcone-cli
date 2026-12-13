@@ -1051,10 +1051,17 @@ def confirm(directory: Path, remote: str, declared: dict[str, str]) -> None:
         # declaration this clone has not confirmed.
         return
     settings = next((line.strip() for line in shown.splitlines() if line.startswith("\t")), "")
-    # verifyremote prints values literally, including spaces in an archive path.
-    # Split only at a new setting and reject extra or repeated fields.
-    fields = [pair.partition("=") for pair in re.split(r" (?=[^\s=]+=)", settings)]
-    if len(fields) != len(declared) or {k: v for k, _, v in fields} != declared:
+    # verifyremote prints paths literally. Match each expected value in full
+    # because even " label=value" can be part of an archive path.
+    pending = declared.copy()
+    rest = settings + " "
+    while rest:
+        key, _, tail = rest.partition("=")
+        expected = pending.pop(key, None)
+        if expected is None or not tail.startswith(expected + " "):
+            break
+        rest = tail[len(expected) + 1:]
+    if rest or pending:
         raise project.ProjectError(
             f"what the project declares for `{remote}` is not what lc declares for that "
             f"place, so lc does not confirm it:\n  {settings}\nNothing was sent."
