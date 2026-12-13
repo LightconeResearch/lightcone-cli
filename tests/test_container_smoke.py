@@ -17,7 +17,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,7 +26,7 @@ from conftest import clone_of
 from lightcone.engine import container, content, dataset, identity, image, publish
 from lightcone.engine import materialize as engine
 from lightcone.engine import run as engine_run
-from lightcone.engine.project import ProjectError, child_env
+from lightcone.engine.project import ProjectError
 from lightcone.engine.register import register
 
 REQUIRED_ENV = "LC_CONTAINER_TESTS_REQUIRED"
@@ -263,13 +262,6 @@ def test_materialize_end_to_end_in_the_image(runtime: str, cproject: Path, clust
     made = json.loads((cproject / ".astra/records/sums.txt.json").read_text())
     assert made["generated_by"]["environment"]["iri"] == identity.environment(cproject)
 
-    # The record lists the archive, so a rerun's `datalad get` fetches
-    # the exact bytes before the worker runs. Parsed rather than matched
-    # as text, because the record is datalad's format, not ours.
-    record = dataset._git(["log", "-1", "--format=%B"], cwd=cproject)
-    body = record.partition("=== Do not change lines below ===")[2].partition("^^^")[0]
-    assert json.loads(body)["extra_inputs"] == [archive.relative_to(cproject).as_posix()]
-
 
 def test_registered_input_is_read_in_place_in_the_image(
     runtime: str, cproject: Path, cluster_id: str, tmp_path: Path,
@@ -306,55 +298,6 @@ def test_registered_input_is_read_in_place_in_the_image(
     assert preview.ok and "data/renamed.fits" not in preview.unsent
     (said,) = [w for w in preview.warnings if w.startswith("data/renamed.fits")]
     assert str(raw) in said and "--ssh" in said
-
-
-def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(
-    runtime: str,
-    cproject: Path,
-    tmp_path: Path,
-    engine_dist: Path,
-    cluster_id: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The record's whole claim, on the machine that matters: a clone with
-    no annex content and no local image. `datalad rerun` fetches the
-    archive through the annex (it is in `extra_inputs`), the worker loads
-    it and syncs `.lightcone/venv` in-image, and the output reproduces."""
-    pytest.importorskip("datalad")
-    if runtime != _RUNTIMES[0]:
-        # The rerun is a subprocess and detects the host's preferred
-        # runtime for itself — a monkeypatch cannot reach it, so running
-        # this under any other parameter would silently retest the first.
-        pytest.skip("the rerun subprocess always uses the host's preferred runtime")
-    monkeypatch.setattr(
-        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
-    )
-    report = engine.materialize(cproject, [], cluster_id=cluster_id)
-    assert report.ok, report.warnings
-    archive = image.archive_path(cproject, image.tag(cproject)).relative_to(cproject)
-    made = json.loads((cproject / ".astra/records/sums.txt.json").read_text())
-
-    clone = tmp_path / "clone"
-    dataset._git(["clone", "-q", str(cproject), str(clone)], cwd=tmp_path)
-    for key, value in (("user.email", "t@example.com"), ("user.name", "Test")):
-        dataset._git(["config", key, value], cwd=clone)
-    dataset._git(["annex", "init", "-q", "clone"], cwd=clone)
-    # No annex content: the archive here is a pointer until rerun gets it.
-    with pytest.raises(content.ContentNotFetchedError):
-        content.require_fetched(clone / archive)
-
-    proc = subprocess.run(
-        [sys.executable, "-c", "from datalad.api import rerun; rerun('HEAD')"],
-        cwd=clone,
-        capture_output=True,
-        text=True,
-        env=child_env(),
-    )
-
-    assert proc.returncode == 0, proc.stderr
-    rerun = json.loads((clone / ".astra/records/sums.txt.json").read_text())
-    assert rerun["content_hash"] == made["content_hash"]
-    assert not dataset.status(clone)
 
 
 # ---- the guard on this file itself -----------------------------------------

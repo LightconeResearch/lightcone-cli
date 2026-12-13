@@ -23,7 +23,6 @@ from lightcone.engine import (
     identity,
     project,
     staging,
-    worker,
 )
 from lightcone.engine import materialize as engine
 
@@ -173,20 +172,6 @@ def test_a_package_gets_an_environment_of_its_own_in_each_run(
     assert ran_in.name == ".venv"
     assert ran_in.parent.parent == (root / staging.RUNS).resolve()
     assert not (root / ".lightcone/envs").exists() or not list(_envs(root).iterdir())
-
-
-def test_the_rerun_entry_point_shares_it_and_leaves_the_researchers_venv(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The rerun gets a private tree and the shared environment by name."""
-    venv = root / ".venv" / "pyvenv.cfg"
-    before = venv.stat().st_mtime_ns
-    monkeypatch.chdir(root)
-
-    assert worker.main(["prefix"]) == 0
-
-    assert _ran_in(root, "prefix").parent == _envs(root)
-    assert venv.stat().st_mtime_ns == before
 
 
 def test_two_runs_that_build_one_environment_at_once_each_finish_theirs(

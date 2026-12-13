@@ -12,8 +12,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -37,11 +35,10 @@ from lightcone.engine import (
     sources,
     staging,
     templates,
-    worker,
 )
 from lightcone.engine import materialize as engine
 from lightcone.engine.fetch import fetch
-from lightcone.engine.project import ProjectError, child_env
+from lightcone.engine.project import ProjectError
 
 #: An analysis another declares: an output per universe, which says where
 #: its recipe ran.
@@ -281,11 +278,11 @@ def test_root_and_sub_analysis_results_each_need_an_annex_rule(
 
 
 def test_a_declared_analysis_git_does_not_hold_is_refused(
-    analysis: Callable[..., Path], inline: None, monkeypatch: pytest.MonkeyPatch
+    analysis: Callable[..., Path], inline: None
 ) -> None:
     """`stage/astra.yaml` is on disk but ignored and untracked: the tree is
     clean, and the commit a record names holds no `stage` to check its
-    results against. A run is refused, and so is a rerun."""
+    results against. A run is refused."""
     root = analysis(_DRIVES, {"stage/astra.yaml": _STAGE})
     (root / ".gitignore").write_text((root / ".gitignore").read_text() + "stage/astra.yaml\n")
     dataset._git(["rm", "-q", "--cached", "stage/astra.yaml"], cwd=root)
@@ -295,8 +292,6 @@ def test_a_declared_analysis_git_does_not_hold_is_refused(
 
     with pytest.raises(ProjectError, match="stage/astra.yaml — not in git"):
         engine.materialize(root, [], cluster_id=CLUSTER_ID)
-    monkeypatch.chdir(root)
-    assert worker.main(["stage.out#u1"]) == 2
 
 
 # ---- analyses declared with a commit ------------------------------------------
@@ -489,21 +484,6 @@ def test_a_link_another_repository_committed_out_of_it_is_not_given(
     assert not (stage.root / plan.COMMITS / linked / "catalog.txt").is_symlink()
 
 
-def test_the_rerun_entry_point_checks_out_what_it_reads_of_another_repository(
-    github: GitHub, analysis: Callable[..., Path], inline: None, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """As a run does: a fresh clone has no checkout of it."""
-    root = analysis(upstream(github, analysis, _REPORT)[1])
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    shutil.rmtree(root / dataset.CLONES)
-    monkeypatch.chdir(root)
-    for own in ("results/copy.txt", ".astra/records/copy.txt.json"):
-        (root / own).unlink()
-
-    assert worker.main(["copy"]) == 0
-    assert (root / "results" / "copy.txt").read_text() == "first\n"
-
-
 def test_a_result_git_annex_keeps_at_another_repositorys_commit_is_fetched_from_its_store(
     github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -601,39 +581,3 @@ def test_status_lists_what_is_read_of_another_repository_as_lcs_checkout_holds_i
     assert (theirs()["availability"], theirs()["verification"]) == ("available locally",
                                                                    "annex object")
     assert str(theirs()["key"]).startswith("SHA256E-")
-
-
-def test_the_recorded_command_gives_a_past_commits_tree_on_a_fresh_clone(
-    analysis: Callable[..., Path],
-    inline: None,
-    tmp_path: Path,
-    engine_dist: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`datalad rerun` knows nothing of another commit's files: it fetches
-    the files of the dataset the run record lists, and runs the worker,
-    which gives what the recipe reads at the past commit as a run does."""
-    pytest.importorskip("datalad")
-    monkeypatch.setattr(
-        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
-    )
-    root = analysis(FIRST)
-    since(root)
-    assert engine.materialize(root, ["compare"], cluster_id=CLUSTER_ID).ok
-    original = json.loads((root / ".astra/records/compare.txt.json").read_text())
-    clone = clone_of(root, tmp_path)
-    assert not (clone / plan.COMMITS).exists()
-
-    proc = subprocess.run(
-        [sys.executable, "-c", "from datalad.api import rerun; rerun('HEAD')"],
-        cwd=clone,
-        capture_output=True,
-        text=True,
-        env=child_env(),
-    )
-
-    assert proc.returncode == 0, proc.stderr
-    assert not (clone / plan.COMMITS).exists()
-    rerun = json.loads((clone / ".astra/records/compare.txt.json").read_text())
-    assert rerun["content_hash"] == original["content_hash"]
-    assert _lines(clone / "results" / "compare.txt") == ["second", "first"]

@@ -14,11 +14,8 @@ conflicts keep it because it holds uncollected work.
 
 from __future__ import annotations
 
-import json
-import re
-import shlex
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -29,6 +26,7 @@ from lightcone.engine import (
     container,
     content,
     dataset,
+    identity,
     plan,
     project,
     staging,
@@ -329,7 +327,7 @@ def materialize(
     # either image preparation or the pinned execution checkout is made.
     if changes := dataset.status(root):
         raise ProjectError(_dirty(root, changes))
-    worker.require_in_commit(root, graph.specs)
+    _require_in_commit(root, graph.specs)
     asked = graph.resolve(list(targets)) if targets else list(graph.tasks)
     classified = plan.classify_tasks(root, graph, environment, refresh=asked if refresh else ())
     running = [found.task for found in classified if found.may_run()]
@@ -349,7 +347,6 @@ def materialize(
         {found.task.id for found in classified if found.certain()},
     )
     report.warnings.extend(dataset.check_out(root, plan.elsewhere(files))[1].values())
-    dsid = dataset.dataset_id(root)
     with cluster_for_run(cluster_id) as scheduler:
         requirements = scheduler.validate(running)
         if dataset.head(root) != graph.checked.head or dataset.status(root):
@@ -468,9 +465,9 @@ def materialize(
                         staging.collecting(stage, [original.path, original.record_path]),
                         staging.collect(prepared.tasks[key], original),
                     ):
-                        _consume(root, original, outcome, dsid, runtime, report, external)
+                        _consume(root, original, outcome, report)
                 else:
-                    _consume(root, original, outcome, dsid, runtime, report, external)
+                    _consume(root, original, outcome, report)
             if report.made:
                 dataset.restage(root)
             if isinstance(stopped, ProjectError):
@@ -534,10 +531,7 @@ def _consume(
     root: Path,
     task: Task,
     outcome: worker.TaskOutcome,
-    dsid: str,
-    runtime: container.Runtime,
     report: MaterializeReport,
-    external: Collection[plan.SourceFile],
 ) -> None:
     """Report one finished task and commit a collected success."""
     name = task.id
@@ -550,7 +544,7 @@ def _consume(
     if outcome.status == "made":
         read = task.output_type in _READ
         dataset.save(
-            root, task.pathspecs, run_record(root, task, dsid, runtime, external=external),
+            root, task.pathspecs, f"Materialize {name}",
             annexed=[] if read else [task.path], in_git=[task.record_path],
             named={task.path: outcome.digest}, all_in_git=read,
         )
@@ -931,120 +925,37 @@ def _require_storable(root: Path, graph: Graph) -> None:
 
 
 # =============================================================================
-# The commit
-# =============================================================================
-
-
-def run_record(
-    root: Path, task: Task, dsid: str, runtime: container.Runtime, *,
-    external: Collection[plan.SourceFile],
-) -> str:
-    """Build the commit message for one result a run made.
-
-    A ``[DATALAD RUNCMD]`` record — datalad's format, not ours, so all of
-    it is written and none of it abbreviated. ``datalad rerun`` reads it
-    with a regex and reports "no command; skipping" on any mismatch.
-
-    ``cmd`` is the worker module, never a console script, behind an
-    ephemeral ``uv run`` pinning the engine that made the result
-    (:func:`_engine_requirement`) — so the rerun executes that engine
-    rather than whatever the host has grown into. The bare recipe would
-    reconstruct nothing lc adds, and ``lc materialize`` cannot be it
-    because a rerun removes the result's files first, dirtying the tree
-    materialize refuses to start from. The worker rebuilds the *project*
-    environment itself from the lock of the commit being rerun.
-
-    Args:
-        root: The project root.
-        task: The result that was made.
-        dsid: The dataset's UUID, which ``rerun`` reads.
-        external: Files the worker reads in place when DataLad replays this task.
-        runtime: The run's execution world. A containerized run lists its
-            committed image archive under ``extra_inputs``, which
-            ``datalad rerun`` fetches before executing — so the worker
-            enters the exact bytes that made the result, on whatever
-            runtime the rerun host has. The ``cmd`` itself stays
-            runtime-neutral for the same reason: the worker is the
-            executor that resolves the container at rerun time.
-
-    Returns:
-        The full commit message, subject and record.
-    """
-    info = {
-        "chain": [],
-        # Single-quoted because datalad hands cmd to a shell and the git
-        # form of the requirement contains spaces.
-        "cmd": (
-            f"uv run --no-project --with '{_engine_requirement()}' -- "
-            f"python -m lightcone.engine.worker {shlex.quote(task.id)}"
-        ),
-        "dsid": dsid,
-        "exit": 0,
-        # What datalad fetches before it reruns: the files of the dataset.
-        # One at another commit is the worker's to give, as a run gives it.
-        "inputs": sorted(
-            file.path for _, file in task.sources
-            if file.commit is None and file not in external
-        ),
-        "outputs": [
-            plan.declared_path(root, path) for path in (task.path, task.record_path)
-        ],
-        "pwd": ".",
-    }
-    if runtime.mode == "containerized":
-        info["extra_inputs"] = [runtime.archive]
-    body = json.dumps(info, indent=1, sort_keys=True, ensure_ascii=False)
-    return (
-        f"[DATALAD RUNCMD] {task.id}\n\n"
-        "=== Do not change lines below ===\n"
-        f"{body}\n"
-        "^^^ Do not change lines above ^^^"
-    )
-
-
-def _engine_requirement() -> str:
-    """Build the requirement that reconstructs the running engine.
-
-    A release pins by version, resolvable from an index. A dev build's
-    version is not published, but hatch-vcs embeds its source commit —
-    so the pin becomes that commit at the engine's own repository, and a
-    rerun during development still reconstructs the engine that ran. An
-    unpushed commit fails a rerun loudly at resolution, which beats
-    silently finding another engine. A dirty tree is the one
-    approximation: the commit names the code as last committed, and the
-    version's own dirty marker is what keeps that visible.
-
-    Returns:
-        A PEP 508 requirement for ``uv run --with``.
-    """
-    v = worker.lc_version()
-    commit = re.search(r"\+g([0-9a-f]+)", v)
-    if "dev" not in v or commit is None:
-        return f"lightcone-cli=={v}"
-    return f"lightcone-cli @ git+{_repository_url()}@{commit.group(1)}"
-
-
-def _repository_url() -> str:
-    """Read the engine's repository URL out of its own metadata.
-
-    From ``[project.urls]`` rather than a constant here, so the one place
-    the URL lives is the package metadata every install carries.
-    """
-    from importlib.metadata import metadata
-
-    for entry in metadata("lightcone-cli").get_all("Project-URL") or []:
-        label, _, url = str(entry).partition(",")
-        if label.strip().lower() == "repository":
-            return url.strip()
-    raise ProjectError(
-        "lightcone-cli's own metadata names no Repository URL, so a dev "
-        "engine cannot be pinned by commit — reinstall the engine."
-    )
-
-
-# =============================================================================
 # Reading the project
 # =============================================================================
+
+
+def _require_in_commit(root: Path, specs: Sequence[str]) -> None:
+    """Refuse a run whose commit would not hold what its records name it for.
+
+    A record names a commit, and two things are read back from it: the
+    analysis, and each it declares from the working tree, which ASTRA's
+    checker compares the result with, and the files lc recreates the
+    environment from, which its IRI names. A clean tree does not say
+    either is there: an ignored file is clean, a symlink is committed as
+    the path it points to, and an annexed file as a pointer, not as the
+    bytes read through either.
+    """
+    environment = identity.files(root)
+    missing = dataset.not_in_git(root, [*specs, *environment])
+    if analyses := [path for path in missing if path in specs]:
+        raise ProjectError(
+            f"{', '.join(analyses)} — not in git as files of their own (untracked, a "
+            "symlink or annexed), so the commit a record names would hold no analysis to "
+            "check its results against. Commit each file itself, in git, and remove "
+            "whatever .gitignore rule keeps it out."
+        )
+    if missing:
+        raise ProjectError(
+            f"{', '.join(missing)} — not in git as files of their own (untracked, a "
+            "symlink or annexed), so the commit a record names could not recreate the "
+            "environment its recipe ran in (UNRECREATABLE_ENVIRONMENT). Commit each file "
+            "itself, in git, and remove whatever .gitignore rule keeps it out."
+        )
 
 
 def _dirty(root: Path, changes: Sequence[tuple[str, str]]) -> str:

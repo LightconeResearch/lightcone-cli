@@ -212,7 +212,7 @@ def test_an_offline_mount_can_gain_a_web_address_without_reading_it(
     assert web.remote == "web" and set(web.addresses) == {url, url + "?alternate"}
 
 
-def test_workers_and_reruns_verify_registered_bytes_without_fetching(
+def test_workers_verify_registered_bytes_without_fetching(
     analysis: Callable[..., Path],
     exposure: Path,
     inline: None,
@@ -227,8 +227,6 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     report = materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID)
     assert report.made == ["spectrum"], report
     assert (root / _OUTPUT).read_text() == "exposure\nprocessed\n"
-    message = dataset._git(["log", "-1", "--format=%B"], cwd=root)
-    assert '"inputs": []' in message  # DataLad lets the worker supply this pin.
     with staging.take(root, dataset.head(root)) as stage:
         warnings, in_place = staging.give(stage, original, [_PATH])
         historical = stage.root / ".lightcone/commits" / original / _PATH
@@ -243,8 +241,6 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     monkeypatch.setattr(worker, "execute", changed)
     refused = materialize.materialize(root, ["spectrum"], cluster_id=CLUSTER_ID, refresh=True)
     assert refused.failed == ["spectrum"] and key in str(refused.warnings)
-    monkeypatch.chdir(root)
-    assert worker.main(["spectrum"]) == 1
     assert (root / _OUTPUT).read_text() == "exposure\nprocessed\n"
     assert not dataset.locations(root, [key])
 

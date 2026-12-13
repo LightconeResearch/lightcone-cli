@@ -2,8 +2,7 @@
 
 Everything here runs against a real project with a real git repository and
 a real annex, because what is being pinned is what ends up committed: one
-commit per output, a run record datalad can read, and a tree exactly as
-clean afterwards as it was before.
+commit per output, and a tree exactly as clean afterwards as it was before.
 
 Most tests replace the Dask cluster with an inline scheduler — the one new
 monkeypatch point — so they cost nothing to start. One does not, because
@@ -14,8 +13,6 @@ from __future__ import annotations
 
 import json
 import pickle
-import subprocess
-import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,13 +26,11 @@ from conftest import (
     DISTINCT_RESULTS,
     _Inline,
     clone_of,
-    locked_version,
-    with_idna,
 )
 
 from lightcone.engine import content, dataset, identity, plan, staging
 from lightcone.engine import materialize as engine
-from lightcone.engine.project import ProjectError, child_env
+from lightcone.engine.project import ProjectError
 from lightcone.engine.worker import TaskOutcome
 
 
@@ -647,7 +642,7 @@ def test_a_failed_commit_says_whether_remote_tasks_may_still_run(
     save = dataset.save
 
     def fail(root: Path, paths: list[Path], message: str, **stored: list[Path]) -> None:
-        if message.startswith(f"[DATALAD RUNCMD] {failing}"):
+        if message == f"Materialize {failing}":
             raise ProjectError("git commit failed")
         save(root, paths, message, **stored)
 
@@ -1262,90 +1257,6 @@ def test_a_result_people_read_whose_text_is_unset_is_not_converted(
 # ---- the commit message ----------------------------------------------------
 
 
-def test_the_run_record_is_what_datalad_reads(
-    root: Path, inline: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Asserted through datalad's own parser rather than against our JSON:
-    it matches with a regex and returns nothing on any mismatch, after
-    which `rerun` reports "no command; skipping" and exits 0 — so a golden
-    test on the text would stay green through a silent break."""
-    from datalad.api import Dataset
-    from datalad.local.rerun import get_run_info
-
-    monkeypatch.setattr(engine.worker, "lc_version", lambda: "1.2.3")
-    engine.materialize(root, ["second"], cluster_id=CLUSTER_ID)
-    message = dataset._git(["log", "-1", "--format=%B"], cwd=root)
-
-    subject, info = get_run_info(Dataset(str(root)), message)
-
-    assert subject == "second#baseline"
-    assert info is not None
-    # Full-string, not endswith: a flag appearing or vanishing here must
-    # fail this test, not slip past a suffix match.
-    assert info["cmd"] == (
-        "uv run --no-project --with 'lightcone-cli==1.2.3' -- "
-        "python -m lightcone.engine.worker 'second#baseline'"
-    )
-    assert info["inputs"] == ["results/baseline/first.txt"]
-    assert info["outputs"] == [
-        "results/baseline/second.txt",
-        ".astra/records/baseline/second.txt.json",
-    ]
-    assert info["dsid"] == "4b7b5c1e-0000-4000-8000-000000000000"
-    assert info["chain"] == [] and info["pwd"] == "."
-
-
-def test_the_engine_pin_follows_the_build(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A release resolves from an index by version; a dev build cannot,
-    but hatch-vcs embeds its source commit, so the pin becomes that commit
-    at the engine's own repository — read from the engine's metadata, not
-    a constant. Dirty or clean, the commit is the last one; the version's
-    dirty marker is what says which."""
-    monkeypatch.setattr(engine.worker, "lc_version", lambda: "1.2.3")
-    assert engine._engine_requirement() == "lightcone-cli==1.2.3"
-
-    url = engine._repository_url()
-    assert url.startswith("https://")
-    monkeypatch.setattr(engine.worker, "lc_version", lambda: "1.3.dev2+g19986bb8")
-    assert engine._engine_requirement() == f"lightcone-cli @ git+{url}@19986bb8"
-
-    monkeypatch.setattr(
-        engine.worker, "lc_version", lambda: "1.3.dev2+g19986bb8.d20260820"
-    )
-    assert engine._engine_requirement() == f"lightcone-cli @ git+{url}@19986bb8"
-
-
-def test_the_record_names_the_declared_input_not_the_annex_object(
-    analysis: Callable[..., Path], inline: None
-) -> None:
-    """Declared inputs are annex symlinks, so a resolved path records
-    `.git/annex/objects/SHA256E-…` — the storage rather than the input, and
-    something no one can `datalad get`."""
-    spec = """
-    spec_version: "0.1.0"
-    inputs:
-      catalog: {path: data/catalog.txt}
-    outputs:
-      fit:
-        type: metric
-        format: txt
-        inputs: [catalog]
-        recipe:
-          command: cat {inputs.catalog} > {output}
-    """
-    root = analysis(spec, files={"data/catalog.txt": "measured\n"})
-    dataset.save(root, [root / "data"], "the catalog")
-
-    engine.materialize(root, [], cluster_id=CLUSTER_ID)
-
-    from datalad.api import Dataset
-    from datalad.local.rerun import get_run_info
-
-    _, info = get_run_info(Dataset(str(root)), dataset._git(["log", "-1", "--format=%B"], cwd=root))
-    assert info is not None
-    assert info["inputs"] == ["data/catalog.txt"]
-
-
 def test_every_record_of_one_run_names_the_commit_it_started_from(
     root: Path, inline: None
 ) -> None:
@@ -1791,32 +1702,6 @@ def test_a_run_finds_out_what_a_remote_lost_and_the_next_makes_it_again(
     assert not dataset.status(clone)
 
 
-def test_a_rerun_says_which_file_it_could_not_fetch(
-    analysis: Callable[..., Path],
-    inline: None,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """What `datalad rerun` invokes prepares its checkout as a run does,
-    and says what that found: without it, all a reader is told is that a
-    file is not there. Nothing ran, so no checkout is kept."""
-    root = analysis(DISTINCT_RESULTS)
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    clone = clone_of(root, tmp_path)
-    key = dataset._git(["annex", "lookupkey", _FIRST], cwd=root).strip()
-    stored = root / dataset._git(["annex", "contentlocation", key], cwd=root).strip()
-    stored.parent.chmod(0o755)
-    stored.unlink()
-    monkeypatch.chdir(clone)
-
-    assert engine.worker.main(["second#baseline"]) == 2
-    err = capsys.readouterr().err
-    assert f"warning: {_FIRST}: could not be fetched" in err
-    assert "`first#baseline`, which `second#baseline` reads, cannot be read" in err
-    assert not [path for path in (clone / staging.RUNS).iterdir() if path.is_dir()]
-
-
 def test_a_result_made_with_the_bytes_of_one_not_fetched_leaves_the_tree_clean(
     root: Path, inline: None, tmp_path: Path
 ) -> None:
@@ -1852,11 +1737,10 @@ def test_a_drifted_environment_is_made_to_match_before_anything_runs(
     root: Path, inline: None
 ) -> None:
     """Workers pass `--no-sync`, so this is the only place on a run's path
-    where the environment is made to match the lock (a rerun's worker
-    entry point syncs for itself). Reported and refused, a lock edited
-    without a sync would leave recipes importing packages the lock does
-    not describe while every record named the new lock's environment;
-    doing it instead is shorter and impossible to ignore."""
+    where the environment is made to match the lock. Reported and refused,
+    a lock edited without a sync would leave recipes importing packages the
+    lock does not describe while every record named the new lock's
+    environment; doing it instead is shorter and impossible to ignore."""
     pyproject = root / "pyproject.toml"
     pyproject.write_text(
         pyproject.read_text().replace("dependencies = []", 'dependencies = ["idna"]')
@@ -1872,101 +1756,6 @@ def test_a_drifted_environment_is_made_to_match_before_anything_runs(
     assert report.ok
     assert not project_mod._env_is_current(root)  # the researcher's environment is untouched
     assert any((root / ".lightcone/envs").iterdir())
-
-
-def test_the_recorded_command_reproduces_the_result(
-    root: Path,
-    inline: None,
-    engine_dist: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The claim the record makes, run literally. `datalad rerun` removes
-    the output, executes the recorded command, and commits what came
-    back — so the record is written again inside the same commit, by the
-    pinned engine resolved into an ephemeral environment."""
-    pytest.importorskip("datalad")
-    # The requirement seam, not `lc_version`: a git pin can only ever
-    # build committed code, so the suite pins the wheel built from the
-    # working tree — the code actually under test.
-    monkeypatch.setattr(
-        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
-    )
-    engine.materialize(root, ["first"], cluster_id=CLUSTER_ID)
-    original = json.loads((root / _FIRST_RECORD).read_text())
-    made_at = dataset.head(root)
-
-    proc = subprocess.run(
-        [sys.executable, "-c", "from datalad.api import rerun; rerun('HEAD')"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        env=child_env(),
-    )
-
-    assert proc.returncode == 0, proc.stderr
-    # The record is among the run record's outputs, so the rerun wrote it
-    # again — naming the commit it ran from — and `datalad rerun`
-    # committed it with the bytes.
-    rerun = json.loads((root / _FIRST_RECORD).read_text())
-    assert rerun["content_hash"] == original["content_hash"]
-    assert (rerun["content_hash"], rerun["size"]) == content.digest_file(
-        root / "results/baseline/first.txt"
-    )
-    assert rerun["generated_by"]["commit"] == made_at
-    assert rerun["generated_by"]["finished"] != original["generated_by"]["finished"]
-    assert dataset.head(root) != made_at
-    assert not dataset.status(root)
-
-
-_IMPORTS = """
-spec_version: "0.1.0"
-
-outputs:
-  version:
-    type: data
-    format: txt
-    recipe:
-      command: python -c 'import idna; print(idna.__version__)' > {output}
-"""
-
-
-def test_the_recorded_command_holds_on_a_fresh_clone(
-    analysis: Callable[..., Path],
-    inline: None,
-    tmp_path: Path,
-    engine_dist: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A clone checks out the lock but never `.venv`, and `uv run --no-sync`
-    against a missing environment silently creates an *empty* one — so the
-    record only reproduces the output because the worker converges the
-    environment for itself. The in-place rerun above cannot catch a missing
-    sync; this is the test that does. The recipe imports what the lock
-    pins and writes its version, which no empty environment holds."""
-    pytest.importorskip("datalad")
-    monkeypatch.setattr(
-        engine, "_engine_requirement", lambda: f"lightcone-cli @ {engine_dist.as_uri()}"
-    )
-    root = with_idna(analysis(_IMPORTS))
-    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
-    original = json.loads((root / ".astra/records/version.txt.json").read_text())
-
-    clone = clone_of(root, tmp_path)
-    assert not (clone / ".venv").exists()
-
-    proc = subprocess.run(
-        [sys.executable, "-c", "from datalad.api import rerun; rerun('HEAD')"],
-        cwd=clone,
-        capture_output=True,
-        text=True,
-        env=child_env(),
-    )
-
-    assert proc.returncode == 0, proc.stderr
-    rerun = json.loads((clone / ".astra/records/version.txt.json").read_text())
-    assert rerun["content_hash"] == original["content_hash"]
-    made = (clone / "results/version.txt").read_text().strip()
-    assert made == locked_version(clone, "idna")
 
 
 # ---- the scheduler seam ----------------------------------------------------

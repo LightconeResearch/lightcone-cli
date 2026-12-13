@@ -5,7 +5,7 @@ is built once, saved as a ``docker-archive`` at
 ``.datalad/environments/<tag>/image``, and committed — annexed bytes that
 travel through ``git annex get`` like any other project content. Every
 machine that runs the project *loads* that archive into whatever runtime
-it has, so the bytes that made an output are the bytes a rerun enters,
+it has, so the bytes that made an output are the bytes every run enters,
 name-pinned apt notwithstanding. A dropped archive never substitutes: a
 rebuild is a new archive under a new id, never the old reference.
 
@@ -45,12 +45,11 @@ _PODMAN_FAMILY = ("podman", "podman-hpc")
 
 @dataclass(frozen=True)
 class Runtime:
-    """The execution world one run enters, resolved once by whoever owns it.
+    """The execution world one run enters, resolved once by the driver.
 
     The driver resolves it and hands it to every task — the same
     discipline as the run's HEAD read — because resolving per task could
-    answer differently mid-run. The rerun entry point resolves its own,
-    because it *is* the driver of its one-task run.
+    answer differently mid-run.
     """
 
     root: Path
@@ -118,9 +117,9 @@ class Runtime:
 
     @property
     def archive(self) -> str:
-        """The committed archive, project-relative — what the run record's
-        ``extra_inputs`` names. Derived through :func:`image.archive_path`
-        so this cannot become a second spelling of the layout."""
+        """The committed archive, project-relative. Derived through
+        :func:`image.archive_path` so this cannot become a second spelling
+        of the layout."""
         return image.archive_path(self.root, self.image_tag).relative_to(self.root).as_posix()
 
 
@@ -132,9 +131,8 @@ def runtime_for_run(root: Path, *, build: bool, use_gpus: bool = False) -> Runti
     annex, by lc itself), loaded into the local store. Only the first
     check's miss differs by caller — *build* is true for ``lc build`` and
     the materialize preflight, which may build and commit on a tree their
-    own dirty check just proved clean; everything else (the probe, the
-    rerun entry point) refuses naming the exact ``lc build``, because
-    ``lc run`` never builds and the worker never commits.
+    own dirty check just proved clean; ``lc run`` passes ``build=False``
+    and refuses naming the exact ``lc build``, because a probe never builds.
 
     Args:
         root: The project root.
@@ -488,7 +486,7 @@ def converge(runtime: Runtime) -> list[str]:
     """Make the environment match the lock, whichever world this is.
 
     The one spelling of the mode dispatch, so the entry points that
-    converge (materialize, probes, the rerun worker) cannot drift apart.
+    converge (materialize and probes) cannot drift apart.
     Cluster execution converges on the driver before submitting tasks;
     workers use the prepared environment without concurrent sync writes.
 

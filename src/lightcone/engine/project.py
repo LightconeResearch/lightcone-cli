@@ -402,7 +402,7 @@ def _converge_dataset(c: _Converger, directory: Path) -> None:
     git-annex repository lacks to *be* a DataLad dataset, so a project is
     one from birth rather than by later adoption. The id is generated
     once and never regenerated, because ``file`` writes only what is
-    missing; the run record reads it back through ``dataset.dataset_id``.
+    missing.
     """
     c.item(".git", (directory / ".git").exists(), lambda: dataset.init_git(directory))
     # After the item above, so a fresh project has a repository to annex.

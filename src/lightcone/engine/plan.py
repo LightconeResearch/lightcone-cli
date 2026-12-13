@@ -159,25 +159,9 @@ class Task:
         """The tasks that must be made first, deduplicated, in order."""
         return tuple(dict.fromkeys(self.produced_by.values()))
 
-    def owns(self, path: Path) -> bool:
-        """Whether *path* is one of this result's own files: its file, or
-        its record.
-
-        Nothing else a recipe writes beside its result is the result's:
-        no output declares it, and no record names it.
-
-        Args:
-            path: A file, from the filesystem root.
-
-        Returns:
-            True for a file this result's run writes or replaces.
-        """
-        return path in (self.path, self.record_path)
-
     @property
     def pathspecs(self) -> list[str]:
-        """Every file this result owns (:meth:`owns`), as git pathspecs
-        taken to the letter.
+        """Every file this result owns, as git pathspecs taken to the letter.
 
         Never the parent directory: siblings share it, and under Dask they
         are in flight — ``git clean`` on it would delete a running task's

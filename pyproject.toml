@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Scientific/Engineering",
 ]
 
-# Pin the runner API and matching specification for wheel installs and DataLad reruns.
+# Pin the runner API and matching specification for wheel installs.
 dependencies = [
     "astra-tools==0.3.0rc5",
     "astra-spec==0.1.0rc3",
