@@ -282,3 +282,74 @@ def test_a_begin_that_fails_part_way_stays_marked(
     assert (old / upgrade.MARKER).exists()
     with pytest.raises(ProjectError, match="already in progress"):
         upgrade.begin(old)
+
+
+def test_finalize_removes_only_what_the_old_engine_left(old: Path) -> None:
+    upgrade.begin(old)
+    (old / "results" / "notes.txt").write_text("kept by hand\n")
+    dataset._git(["add", "results/notes.txt"], cwd=old)
+    _commit_conversion(old)
+
+    upgrade.finalize(old)
+
+    assert (old / "results" / "notes.txt").read_text() == "kept by hand\n"
+    assert "results/notes.txt" in dataset._git(["ls-files", "results"], cwd=old)
+
+
+def test_finalize_refuses_once_records_exist(old: Path) -> None:
+    upgrade.begin(old)
+    _commit_conversion(old)
+    upgrade.finalize(old)
+    # As if the marker had outlived a finalize that committed.
+    (old / upgrade.MARKER).parent.mkdir(exist_ok=True)
+    (old / upgrade.MARKER).write_text(json.dumps({"base": "0" * 40}))
+
+    with pytest.raises(ProjectError, match="records already exist"):
+        upgrade.finalize(old)
+
+
+def test_a_failed_finalize_changes_nothing(
+    old: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from astra import api
+
+    upgrade.begin(old)
+    _commit_conversion(old)
+    head = dataset._git(["rev-parse", "HEAD"], cwd=old).strip()
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(api, "write_records", fail)
+    with pytest.raises(ProjectError, match="changed nothing: disk full"):
+        upgrade.finalize(old)
+
+    assert dataset._git(["rev-parse", "HEAD"], cwd=old).strip() == head
+    assert dataset._git(["status", "--porcelain", "--untracked-files=no"], cwd=old) == ""
+    assert (old / "results" / "baseline" / "count.txt").read_text() == "2\n"
+    assert (old / upgrade.MARKER).exists()
+    monkeypatch.undo()
+    assert set(upgrade.finalize(old).adopted) == {"fit#baseline", "count"}
+
+
+def test_begin_writes_through_no_link(old: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.md"
+    outside.write_text("# not the project's\n")
+    (old / "NOTES.md").symlink_to(outside)
+    dataset._git(["add", "NOTES.md"], cwd=old)
+    dataset._git(["commit", "-q", "-m", "link"], cwd=old)
+
+    with pytest.raises(ProjectError, match="symbolic links.*NOTES.md"):
+        upgrade.begin(old)
+
+    assert not (old / upgrade.MARKER).exists()
+    assert outside.read_text() == "# not the project's\n"
+
+
+def test_two_universes_of_one_id_are_refused(old: Path) -> None:
+    (old / "universes" / "again.yaml").write_text(_UNIVERSE)
+    dataset._git(["add", "universes/again.yaml"], cwd=old)
+    dataset._git(["commit", "-q", "-m", "dup"], cwd=old)
+
+    with pytest.raises(ProjectError, match="universe `baseline`"):
+        upgrade.begin(old)

@@ -179,7 +179,9 @@ class FinalizeReport:
 
 
 def _git(root: Path, *argv: str) -> str:
-    proc = project._run(["git", *argv], cwd=root)
+    # Literal pathspecs: a tracked name with `*` or `?` in it must never match
+    # another file, least of all one a removal would then take with it.
+    proc = project._run(["git", "--literal-pathspecs", *argv], cwd=root)
     if proc.returncode != 0:
         raise ProjectError(f"`git {' '.join(argv)}` failed:\n{proc.stderr.strip()}")
     return str(proc.stdout or "")
@@ -227,6 +229,17 @@ def begin(root: Path) -> BeginReport:
     if version is None:
         return BeginReport(current=True)
     _require_clean(root, "commit or stash them before upgrading")
+    # Every file begin rewrites is the project's own: one that is a link may
+    # point outside it, where git could not undo the write.
+    tracked = filter(None, _git(root, "ls-files", "-z").split("\0"))
+    written = [_SPEC, ".gitattributes", "myst.yml", *(n for n in tracked if n.endswith(".md"))]
+    links = [name for name in written if (root / name).is_symlink()]
+    if links:
+        raise ProjectError(
+            "these files are symbolic links, which `lc upgrade begin` will not write "
+            "through: " + ", ".join(links) + ". Replace each with the file it points to, "
+            "commit, and run it again"
+        )
     base = _git(root, "rev-parse", "HEAD").strip()
     report = BeginReport(base=base)
     # Before the first change: a begin that fails part-way (uv, git) still
@@ -330,7 +343,10 @@ def _old_universes(root: Path) -> dict[str, dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     for path in sorted(folder.glob("*.yaml")):
         data = yaml.safe_load(path.read_text()) or {}
-        found[str(data.pop("id", path.stem))] = data
+        id_ = str(data.pop("id", path.stem))
+        if id_ in found:
+            raise ProjectError(f"two files in universes/ declare the universe `{id_}`")
+        found[id_] = data
     return found
 
 
@@ -539,6 +555,8 @@ def _keyed(value: Any, where: str) -> dict[str, Any]:
     for item in value or []:
         if not isinstance(item, dict) or "id" not in item:
             raise ProjectError(f"`{where}` lists an element with no `id`: {item!r}")
+        if str(item["id"]) in keyed:
+            raise ProjectError(f"`{where}` lists `{item['id']}` twice")
         keyed[str(item["id"])] = {k: v for k, v in item.items() if k != "id"}
     return keyed
 
@@ -619,8 +637,8 @@ def _reports(
 ) -> list[str]:
     """Rewrite MySTRA references that changed meaning: evidence by index, no ``pm=``."""
     done = []
-    tracked = _git(root, "ls-files", "-z", "--", "*.md").split("\0")
-    for name in filter(None, tracked):
+    tracked = _git(root, "ls-files", "-z").split("\0")
+    for name in (n for n in tracked if n.endswith(".md")):
         path = root / name
         if not path.is_file():
             continue
@@ -706,7 +724,25 @@ def finalize(
             f"astra.yaml is still written for ASTRA {version}: convert it, commit, and run "
             "`lc upgrade finalize` again"
         )
-    _require_clean(root, "commit the converted analysis first")
+    _require_clean(
+        root,
+        "commit the converted analysis first. If `lc upgrade finalize` was interrupted, "
+        "`git restore --source=HEAD --staged --worktree -- results`, `git rm -rq --cached "
+        ".astra/records` and deleting .astra/records undo what it had done",
+    )
+    recorded = sorted(
+        str(p.relative_to(root)) for p in (root / ".astra" / "records").rglob("*.json")
+    )
+    if recorded:
+        raise ProjectError(
+            "records already exist, so results were recorded since the upgrade began: "
+            + ", ".join(recorded[:5])
+            + (" …" if len(recorded) > 5 else "")
+            + ". If the last commit is `Adopt the results made before ASTRA 0.1`, finalize "
+            "already finished: run `lc upgrade abort` to forget the upgrade. Otherwise "
+            "something was materialized before finalizing; finalize adopts nothing over "
+            "it. Stop and ask the user"
+        )
     base = str(json.loads(marker.read_text())["base"])
     head = _git(root, "rev-parse", "HEAD").strip()
     if head == base:
@@ -729,7 +765,7 @@ def finalize(
     if resolved.head != head:
         raise ProjectError("HEAD moved while the analysis was read: run it again")
 
-    manifests = _manifests(root, base)
+    manifests, legacy = _manifests(root, base)
     report = FinalizeReport()
     adopted: dict[str, _Adoption] = {}
     wanted = set(rebuild)
@@ -764,19 +800,37 @@ def finalize(
         report.adopted = {}
         return report
 
-    report.commit = _commit(root, head, adopted, manifests)
+    # Checked again where it changes things: nothing may have moved since the
+    # decision was made, or the decision is not about these files.
+    _require_clean(root, "something changed the tree while finalize ran: run it again")
+    if _git(root, "rev-parse", "HEAD").strip() != head:
+        raise ProjectError("HEAD moved while finalize ran: run it again")
+    report.commit = _commit(root, head, adopted, legacy)
     marker.unlink()
     return report
 
 
-def _manifests(root: Path, base: str) -> dict[str, dict[str, Any]]:
-    """Every run manifest at the commit the upgrade began from, by its path."""
-    listed = _git(root, "ls-tree", "-r", "-z", "--name-only", base, "--", "results")
+def _manifests(root: Path, base: str) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Every run manifest at the commit the upgrade began from, by its path; and
+    every file the old engine left there: the manifests and the results they
+    name, which are all that finalize may remove."""
+    listed = list(
+        filter(None, _git(root, "ls-tree", "-r", "-z", "--name-only", base, "--", "results")
+               .split("\0"))
+    )
     found = {}
-    for path in filter(None, listed.split("\0")):
+    for path in listed:
         if _MANIFEST.match(path):
             found[path] = json.loads(_git(root, "show", f"{base}:{path}"))
-    return found
+    legacy = set(found)
+    for path in found:
+        folder, output = str(PurePosixPath(path).parent), found[path].get("output_id")
+        legacy.update(
+            name for name in listed
+            if str(PurePosixPath(name).parent) == folder
+            and PurePosixPath(name).name.startswith(f"{output}.")
+        )
+    return found, legacy
 
 
 def _adopt(
@@ -849,6 +903,11 @@ def _adopt(
         why.append(f"it read {sorted(recorded)} when it was made, which it reads no more")
 
     file = root / old_path
+    if file.is_symlink() and place.file_path != old_path:
+        why.append(
+            f"{old_path} is a locked git-annex file, and moving it to {place.file_path} "
+            "would break its link"
+        )
     if not file.is_file() or content.standin(file) is not None:
         why.append(f"its bytes, {old_path}, are not in this clone")
         digest_made: content.Digest = ("", 0)
@@ -906,10 +965,29 @@ def _instant(value: Any) -> str | None:
 
 
 def _commit(
-    root: Path, head: str, adopted: Mapping[str, _Adoption], manifests: Mapping[str, Any]
+    root: Path, head: str, adopted: Mapping[str, _Adoption], legacy: set[str]
 ) -> str:
     """Put each adopted result at its place with its record, clear what the old
-    engine left, and commit it all as one commit."""
+    engine left, and commit it all as one commit; or, where any of it fails,
+    put the tree back as it was (it was clean) and say why."""
+    written: list[Path] = []
+    try:
+        return _publish(root, head, adopted, legacy, written)
+    except (ProjectError, OSError, ValueError) as e:
+        _git(root, "restore", "--source=HEAD", "--staged", "--worktree", "--", "results")
+        _git(root, "reset", "-q", "HEAD", "--", ".astra")
+        for path in written:
+            path.unlink(missing_ok=True)
+        raise ProjectError(f"finalize failed, and changed nothing: {e}") from e
+
+
+def _publish(
+    root: Path,
+    head: str,
+    adopted: Mapping[str, _Adoption],
+    legacy: set[str],
+    written: list[Path],
+) -> str:
     from astra import api
 
     places = {a.result.places[0].file_path for a in adopted.values()}
@@ -918,15 +996,15 @@ def _commit(
         if new != adoption.old_path:  # an output built once, made per universe before
             (root / new).parent.mkdir(parents=True, exist_ok=True)
             _git(root, "mv", "--", adoption.old_path, new)
+    # Only what the old engine left: anything else under results/ is not
+    # finalize's to remove.
     tracked = filter(None, _git(root, "ls-files", "-z", "--", "results").split("\0"))
-    stale = [
-        path for path in tracked
-        if path not in places and PurePosixPath(path).name != "README.md"
-    ]
+    stale = [path for path in tracked if path in legacy and path not in places]
     if stale:
         _git(root, "rm", "-q", "--", *stale)
     records = []
     for adoption in adopted.values():
+        written.append(root / adoption.result.places[0].record_path)
         api.write_records(
             root,
             adoption.result,
