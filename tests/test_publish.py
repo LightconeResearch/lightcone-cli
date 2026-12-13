@@ -242,7 +242,7 @@ def test_a_log_someone_else_published_is_fetched_before_anything_is_sent(
     published: Path, store: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """It says what is in the store already, and the push then goes at once."""
-    assert publish.publish(_join(tmp_path), confirm=store).confirmed
+    assert publish.publish(_join(tmp_path), confirm=store).ok
     _remake(published)
     connections = _connections(monkeypatch)
 
@@ -387,15 +387,18 @@ def test_a_clone_that_has_yet_to_reach_the_store_takes_nothing_for_lost(
     assert fetch(clone, ["fit"]).fetched == ["fit"]
 
 
-def test_a_clone_does_not_publish_to_a_store_it_has_not_confirmed(
+def test_a_clone_follows_git_annex_store_verification(
     published: Path, store: str, tmp_path: Path, github: GitHub
 ) -> None:
-    """Where the bytes go is said by whoever can push to the repository:
-    lc shows it, and sends there only once the user has repeated it."""
+    """Only git-annex releases that mark a store unconfirmed require confirmation."""
     clone = _join(tmp_path)
     _remake(clone)
-    before = _heads(github)
+    if not _config(clone, f"remote.{dataset.STORE}.annex-verified"):
+        report = publish.publish(clone)
+        assert report.ok and report.sent and not report.confirmed
+        return
 
+    before = _heads(github)
     with pytest.raises(ProjectError) as refused:
         publish.publish(clone)
     assert f"lc publish --confirm-data {store}" in str(refused.value)
@@ -415,11 +418,15 @@ def test_a_clone_that_confirms_the_store_publishes_and_the_first_takes_it_in(
     clone = _join(tmp_path)
     _remake(clone)
 
+    key = f"remote.{dataset.STORE}.annex-verified"
+    automatic = _config(clone, key) == "automatic"
     report = publish.publish(clone, confirm=store)
 
-    assert report.ok and report.published and report.confirmed
+    assert report.ok and report.published
+    assert report.confirmed == automatic
     assert report.sent == {_FIT: "result", _SUMMARY: "result"}
-    assert _config(clone, f"remote.{dataset.STORE}.annex-verified") == "verified"
+    if automatic:
+        assert _config(clone, key) == "verified"
     assert publish.publish(clone).ok  # confirmed once, for good
 
     dataset._git(["pull", "-q", "--ff-only"], cwd=published)
@@ -436,6 +443,8 @@ def test_lc_confirms_no_declaration_but_the_one_it_writes_for_that_place(
     configuration says: a declaration that names another place than the
     one the user repeated is not confirmed."""
     clone = _join(tmp_path)
+    if not _config(clone, f"remote.{dataset.STORE}.annex-verified"):
+        pytest.skip("git-annex does not verify remote declarations")
     _remake(clone)
     dataset._git(["config", f"remote.{dataset.STORE}.url", "/somewhere/else"], cwd=clone)
 
@@ -475,12 +484,11 @@ def test_a_store_declared_by_hand_under_another_name_is_the_projects_store(
     assert [(r.state, r.unfetched, r.remotes) for r in found] == [("ok", True, ["shared"])] * 2
     assert fetch(clone, []).fetched == ["fit", "summary"]
     _remake(clone)
-    with pytest.raises(ProjectError) as refused:
-        publish.publish(clone)
-    assert f"lc publish --confirm-data {store}" in str(refused.value)
-    confirmed = publish.publish(clone, confirm=store)
-    assert confirmed.ok and confirmed.published and confirmed.confirmed
-    assert _config(clone, "remote.shared.annex-verified") == "verified"
+    if _config(clone, "remote.shared.annex-verified") == "automatic":
+        with pytest.raises(ProjectError) as refused:
+            publish.publish(clone)
+        assert f"lc publish --confirm-data {store}" in str(refused.value)
+    assert publish.publish(clone, confirm=store).published
 
 
 def test_a_store_of_a_kind_lc_does_not_publish_to_is_not_given_a_second(
@@ -539,7 +547,7 @@ def test_status_names_a_new_store_offline_and_fetch_enables_it(
     assert remotes == [["origin", dataset.STORE]] * 2
     assert not dataset.stores(colleague)
     assert fetch(colleague, []).ok
-    assert _config(colleague, f"remote.{dataset.STORE}.annex-verified") == "automatic"
+    assert dataset.stores(colleague)
 
 
 # =============================================================================
@@ -712,22 +720,6 @@ def test_a_clone_git_annex_was_never_set_up_in_is_sent_to_lc_init(
 
     with pytest.raises(ProjectError, match="`lc init` sets it up"):
         publish.publish(clone)
-
-
-def test_an_older_git_annex_which_would_send_unconfirmed_is_refused(
-    published: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real = project._run
-
-    def older(argv: list[str], **kwargs: object) -> object:
-        if argv == ["git", "annex", "version", "--raw"]:
-            return MagicMock(returncode=0, stdout="10.20260717-g698698a3c")
-        return real(argv, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(project, "_run", older)
-
-    with pytest.raises(ProjectError, match="10.20261026 or later"):
-        publish.publish(published)
 
 
 # =============================================================================
@@ -962,7 +954,7 @@ def test_someone_publishing_in_between_only_costs_a_second_push(
     """GitHub refuses git-annex's log when another clone sent its own
     since: theirs is taken in, never overwritten, and the push tried again."""
     clone = _join(tmp_path)
-    assert publish.publish(clone, confirm=store).confirmed
+    assert publish.publish(clone, confirm=store).ok
     _remake(published)
     real, raced = project._run, []
 

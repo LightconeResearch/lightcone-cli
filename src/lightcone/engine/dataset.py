@@ -610,11 +610,8 @@ def enable_store(directory: Path) -> None:
     clone, and what it holds reads as held nowhere. In a clone already set
     up, git-annex enables it only when forced, since it cannot tell
     whether another of its processes is running (measured). Forced, the
-    store comes up exactly as in a fresh clone: read from freely, and
-    written to by nothing until this clone confirms it
-    (``annex-verified = automatic``, measured), which only ``lc publish``
-    does, and only when told to. A store the clone already has is left as
-    it stands, confirmed or not (measured).
+    store comes up exactly as in a fresh clone. A store the clone already
+    has is left as it stands (measured).
 
     Forced only where a declaration waits, under whatever name. A store
     marked dead stays declared and is enabled by nothing (measured), so
@@ -628,6 +625,9 @@ def enable_store(directory: Path) -> None:
     """
     if _waiting(directory, _configured(directory), _declared(directory)):
         project._run(["git", "annex", "init", "--autoenable", "--force"], cwd=directory)
+        # A pull can introduce an archive alias after this clone ran lc init.
+        for key, value in _reader_settings(directory).items():
+            _git(["config", key, value], cwd=directory)
 
 
 def _waiting(
@@ -794,7 +794,8 @@ STORE = "origin-storage"
 STORE_SSH = "origin-storage-ssh"
 
 #: What git-annex records of a store it enabled that this clone has not
-#: confirmed: enabled by itself, or by name. It sends nothing to either.
+#: confirmed: enabled by itself, or by name. Releases without remote
+#: verification set neither value and require no confirmation.
 _UNCONFIRMED = ("automatic", "manual")
 
 #: The stores lc publishes a project's data to, by git-annex's type for
@@ -821,7 +822,7 @@ class Store:
     uuid: str
     #: Each remote that reaches it from this clone, the one it was
     #: declared as first → its address there, and whether this clone may
-    #: send to it: it declared the store, or confirmed it since.
+    #: send to it without further confirmation.
     remotes: dict[str, tuple[str, bool]]
 
     def remote(self, *, ssh: bool) -> str:
@@ -902,7 +903,7 @@ class Reader:
     uuid: str
     #: git-annex's type for it: ``directory``, ``rsync`` or ``git`` where lc declared it.
     type: str
-    #: Whether git-annex imports a tree from it.
+    #: Whether this is an imported archive or an alias of one.
     imported: bool
     #: Where the project declares it is: an rsync address or a repository's
     #: location. Empty for a folder, whose path no clone shares.
@@ -912,8 +913,9 @@ class Reader:
     active: str
     #: Whether git-annex enables it by itself in a clone.
     autoenable: bool
-    #: Whether this clone may use it as declared: it declared or confirmed it.
+    #: Whether git-annex allows use without further confirmation.
     verified: bool
+    exporttree: bool
 
     def settings(self) -> dict[str, str] | None:
         """What lc declares for it, setting for setting, which is all lc
@@ -921,7 +923,8 @@ class Reader:
         if self.imported and self.type == "directory":
             return {"type": "directory", "encryption": "none", "importtree": "yes"}
         if self.imported and self.type == "rsync":
-            return {"type": "rsync", "importtree": "yes", "rsyncurl": self.address,
+            tree = "exporttree" if self.exporttree else "importtree"
+            return {"type": "rsync", tree: "yes", "rsyncurl": self.address,
                     "encryption": "none", "autoenable": "true"}
         if not self.imported and self.type == "git":
             return {"type": "git", "location": self.address, "autoenable": "true"}
@@ -939,8 +942,10 @@ def readers(directory: Path) -> list[Reader]:
     here = _configured(directory)
     groups = _annex_log(directory, "group.log")
     found = []
-    for name, settings in sorted(_declared(directory, automatic=False).items()):
-        imported = settings.get("importtree") == "yes"
+    declared = _declared(directory, automatic=False)
+    archives = {r["uuid"] for r in declared.values() if r.get("importtree") == "yes"}
+    for name, settings in sorted(declared.items()):
+        imported = settings["uuid"] in archives
         if not imported and "source" not in groups.get(settings["uuid"], []):
             continue
         local = here.get(name, {})
@@ -955,6 +960,7 @@ def readers(directory: Path) -> list[Reader]:
                       ""),
             settings.get("autoenable") == "true",
             local.get("annex-verified") not in _UNCONFIRMED,
+            settings.get("exporttree") == "yes",
         ))
     return found
 
@@ -977,37 +983,35 @@ def confirm_readers(directory: Path, *, check: bool = False) -> None:
             raise project.ProjectError(
                 f"the advertised read address for {reader.name} has changed"
             )
-        if check:
-            continue
-        _git(["config", f"remote.{reader.name}.annex-readonly", "true"], cwd=directory)
-        confirm(directory, reader.name, expected)
+        if not check:
+            confirm(directory, reader.name, expected)
+
+
+def _reader_settings(directory: Path) -> dict[str, str]:
+    return {
+        f"remote.{r.name}.annex-readonly": "true"
+        for r in readers(directory) if r.autoenable and r.settings() is not None
+    }
 
 
 def unsettled(directory: Path) -> dict[str, str]:
-    """Name what this clone has yet to note of where the project is published.
+    """Name local settings for read sources and publication.
 
-    Two settings a clone keeps, for an ``origin`` that is a repository on
-    GitHub. GitHub holds no bytes for git-annex, so ``origin`` is marked
-    as a remote git-annex leaves alone, as DataLad marks a sibling on
-    GitHub: git-annex otherwise finds that out by asking GitHub. And
-    DataLad sends bytes to the store before it pushes there, as ``lc
-    publish`` does, through ``datalad-publish-depends``. Neither travels
-    with the repository, so each clone writes its own.
+    Archive aliases must only read the tree populated by directory imports.
+    For a GitHub origin, DataLad sends bytes to the store before pushing
+    commits and git-annex leaves the GitHub repository alone.
 
     Args:
         directory: The repository root.
-
-    Returns:
-        Each setting this clone lacks → the value it takes; empty where
-        ``origin`` is not on GitHub.
     """
-    published_to = target(directory)
-    if published_to is None:
-        return {}
-    wanted = {"remote.origin.annex-ignore": "true"}
-    declared = stores(directory)
-    if len(declared) == 1:
-        wanted["remote.origin.datalad-publish-depends"] = declared[0].remote(ssh=published_to.ssh)
+    wanted = _reader_settings(directory)
+    if published_to := target(directory):
+        wanted["remote.origin.annex-ignore"] = "true"
+        declared = stores(directory)
+        if len(declared) == 1:
+            wanted["remote.origin.datalad-publish-depends"] = declared[0].remote(
+                ssh=published_to.ssh
+            )
     return {
         key: value
         for key, value in wanted.items()
@@ -1026,15 +1030,10 @@ def settle(directory: Path) -> None:
 
 
 def confirm(directory: Path, remote: str, declared: dict[str, str]) -> None:
-    """Record that this clone may send to a store someone else declared.
+    """Confirm a remote when git-annex requests verification.
 
-    A store's declaration is data from whoever can push to the
-    repository, and git-annex sends nothing to one this clone has not
-    confirmed. It shows the declaration and takes the code it gives with
-    it as the confirmation, so what is confirmed is what was shown. lc
-    confirms only a declaration that is, setting for setting, the one it
-    would write for the place the user named: anything more is not lc's
-    to vouch for.
+    Only accept the exact settings lc would declare for this address.
+    Returning the code git-annex shows binds confirmation to those settings.
 
     Args:
         directory: The repository root.
@@ -1052,10 +1051,17 @@ def confirm(directory: Path, remote: str, declared: dict[str, str]) -> None:
         # declaration this clone has not confirmed.
         return
     settings = next((line.strip() for line in shown.splitlines() if line.startswith("\t")), "")
-    # verifyremote prints values literally, including spaces in an archive path.
-    # Split only at a new setting and reject extra or repeated fields.
-    fields = [pair.partition("=") for pair in re.split(r" (?=[^\s=]+=)", settings)]
-    if len(fields) != len(declared) or {k: v for k, _, v in fields} != declared:
+    # verifyremote prints paths literally. Match each expected value in full
+    # because even " label=value" can be part of an archive path.
+    pending = declared.copy()
+    rest = settings + " "
+    while rest:
+        key, _, tail = rest.partition("=")
+        expected = pending.pop(key, None)
+        if expected is None or not tail.startswith(expected + " "):
+            break
+        rest = tail[len(expected) + 1:]
+    if rest or pending:
         raise project.ProjectError(
             f"what the project declares for `{remote}` is not what lc declares for that "
             f"place, so lc does not confirm it:\n  {settings}\nNothing was sent."
