@@ -92,7 +92,13 @@ class _EngineErrorGroup(click.Group):
         try:
             return super().invoke(ctx)
         except ProjectError as e:
-            raise click.ClickException(str(e)) from e
+            # A spec from before ASTRA 0.1 fails every verb: say how to
+            # upgrade it. Goes with engine/upgrade.py.
+            from lightcone.engine import upgrade
+
+            hint = upgrade.refusal(Path.cwd())
+            message = str(e) if hint is None or hint in str(e) else f"{e}\n\n{hint}"
+            raise click.ClickException(message) from e
 
 
 @click.group(cls=_EngineErrorGroup)
@@ -946,3 +952,8 @@ def _render_publish_output(report: PublishReport, *, dry_run: bool) -> None:
 from lightcone.cli.compute import compute  # noqa: E402
 
 main.add_command(compute)
+
+# Goes with engine/upgrade.py, once no project predates ASTRA 0.1.
+from lightcone.cli.upgrade import upgrade  # noqa: E402
+
+main.add_command(upgrade)

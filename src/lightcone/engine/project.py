@@ -203,6 +203,13 @@ def converge(directory: Path, *, write: bool = True) -> ConvergenceReport:
         # Nothing is written, so nothing lands in another repository.
         c.blocked(".git", refusal)
         return c.report
+    # A spec from before ASTRA 0.1 is converted by `lc upgrade`, never
+    # scaffolded over. Goes with engine/upgrade.py.
+    from lightcone.engine import upgrade
+
+    if refusal := upgrade.refusal(directory):
+        c.blocked(SPEC_FILENAME, refusal)
+        return c.report
 
     if write:
         directory.mkdir(parents=True, exist_ok=True)

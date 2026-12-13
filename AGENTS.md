@@ -77,7 +77,7 @@ Every external tool (uv, git, git-annex, container runtimes) is invoked through 
 
 These came out of review and apply to every change.
 
-- **No backward-compatibility code.** No migrations, version guards or aliases for older behavior or formats.
+- **No backward-compatibility code.** No migrations, version guards or aliases for older behavior or formats. `lc upgrade` is the one, self-contained, exception (Decided against: Migrations).
 - **No foreshadowing and no dead code.** Code, comments, flags and messages describe only what exists now. `lc --help` lists only verbs that work.
 - **No escape hatches around guarantees.** Enforcement ships without a flag that turns it off.
 - **Nothing waits on a human.** Agents run these verbs: no interactive prompts, no interactive shells.
@@ -303,7 +303,7 @@ Do not reintroduce these without a new reason.
 - **Asking git who last wrote a result.** ASTRA's checker compares the bytes at a result's place with its record; all history added was a record forged together with its bytes, for a `git log` per result on every status.
 - **Launching Slurm workers through `uv run --with`.** It re-resolves Dask away from the driver's and needs an index on compute nodes.
 - **Catalog `connections`, `lc compute --config`, and a separate local settings block.** Offers name their provider, and local offers are ordinary offers.
-- **Migrations.** Only the pinned ASTRA contract is supported: repository-wide universes, separate switches, one place per result, and format-qualified record filenames. Older specs must be updated and their results materialized again; lc neither converts them nor reads older record layouts.
+- **Migrations.** Only the pinned ASTRA contract is supported: repository-wide universes, separate switches, one place per result, and format-qualified record filenames. The one exception is `lc upgrade` (`engine/upgrade.py`, `cli/upgrade.py`), for the few projects lc 0.5 made: it converts a pre-0.1 spec's mechanical part and adopts a result only where its run manifest shows it is exactly what its recipe makes at the upgraded commit. It is the only code that reads a pre-0.1 spec or a manifest, and convergence and the error group reach it through `upgrade.refusal` alone, so it is removed whole once no such project is left. Nothing else converts or reads older layouts.
 - **Scaffolding an `AGENTS.md` into projects.** A test pins its absence.
 - **`lc init` creating a repository on GitHub**, public or private. It has to work offline, in CI, in clones and on compute nodes, and an agent would put unpublished work online. It ends with the two `lc publish` forms instead.
 - **A default store.** Git LFS on GitHub has limits that are a decision (2 GB per file, 10 GiB free, nothing deletable), and many groups keep their data on their own cluster. `--data` is asked once, with no default.

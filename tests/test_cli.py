@@ -32,6 +32,7 @@ def test_help_advertises_exactly_the_verbs_that_work(runner: CliRunner) -> None:
     listed = re.findall(r"^  (\S+)  ", result.output.partition("Commands:")[2], re.MULTILINE)
     assert listed == [
         "build", "compute", "fetch", "init", "materialize", "publish", "register", "run", "status",
+        "upgrade",
     ]
 
 
