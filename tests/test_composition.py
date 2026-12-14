@@ -407,6 +407,28 @@ def test_an_input_of_another_repository_is_read_as_its_results_are(
     assert not dataset.status(root)
 
 
+def test_another_repository_is_checked_out_without_this_machines_filters(
+    github: GitHub, analysis: Callable[..., Path], inline: None
+) -> None:
+    """As a run's checkout is: a Git LFS filter this machine requires runs
+    on none of that commit's files, which lc fetches only by git-annex."""
+    producer, spec = upstream(github, analysis, _REPORT)
+    (producer / "notes.bin").write_text("not read\n")
+    with (producer / ".gitattributes").open("a") as attributes:
+        attributes.write("notes.bin filter=lfs\n")
+    dataset._git(["add", ".gitattributes", "notes.bin"], cwd=producer)
+    dataset._git(["commit", "-q", "-m", "notes in Git LFS"], cwd=producer)
+    dataset._git(["push", "-q", "origin", "HEAD"], cwd=producer)
+    at = re.findall(r'commit: "(\w+)"', spec)[0]
+    root = analysis(spec.replace(at, dataset.head(producer)))
+    with Path(os.environ["GIT_CONFIG_GLOBAL"]).open("a") as config:
+        config.write('[filter "lfs"]\n\tsmudge = false\n\trequired = true\n')
+
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+
+    assert report.made == ["copy"], (report.failed, report.warnings)
+
+
 def test_another_repository_a_run_cannot_reach_is_said_so_in_astras_words(
     github: GitHub, analysis: Callable[..., Path], inline: None
 ) -> None:

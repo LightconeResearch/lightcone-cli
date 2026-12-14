@@ -1656,7 +1656,9 @@ def _checked_out(directory: Path, clone: Path, url: str, commit: str) -> None:
             _git(["config", "user.name", ident[1]], cwd=clone)
             _git(["config", "user.email", ident[2]], cwd=clone)
     _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin", commit], cwd=clone)
-    _git(["checkout", "-q", "--detach", commit], cwd=clone)
+    # As a run's checkout: no filter of this machine's, Git LFS's say, runs
+    # on the commit's files, nor any hook.
+    _git([*PLAIN, "checkout", "-q", "--detach", commit], cwd=clone)
 
 
 def _annexed(clone: Path) -> None:
