@@ -471,6 +471,20 @@ def test_astra_reaches_another_repository_as_lc_does(
     assert seen[-1]["GIT_ASKPASS"] == ""
     assert dict(os.environ) == before
 
+def test_a_checkout_whose_setup_was_cut_short_is_set_up_again(
+    github: GitHub, analysis: Callable[..., Path], inline: None
+) -> None:
+    """Cut short between `git init` and its origin: the next run sets it up."""
+    _, spec = upstream(github, analysis, _REPORT)
+    at = re.findall(r'commit: "(\w+)"', spec)[0]
+    root = analysis(spec)
+    clone = dataset.clone_at(root, UPSTREAM, at)
+    clone.mkdir(parents=True)
+    dataset._git(["init", "-q"], cwd=clone)
+
+    assert engine.materialize(root, [], cluster_id=CLUSTER_ID).made == ["copy"]
+
+
 def test_a_repositorys_credentials_are_never_shown(
     analysis: Callable[..., Path], inline: None
 ) -> None:

@@ -1647,16 +1647,19 @@ def _checked_out(directory: Path, clone: Path, url: str, commit: str) -> None:
     """Make *clone* a checkout of *commit* of the repository at *url*, one
     commit deep, where it is not one yet. git-annex commits there as the
     project's committer, where git names one: a file git keeps needs none."""
-    if (_ask(["rev-parse", "-q", "--verify", "HEAD"], cwd=clone) or "").strip() == commit:
+    # Asked of the clone alone: a folder without one is in the project.
+    made = (clone / ".git").is_dir()
+    if made and (_ask(["rev-parse", "-q", "--verify", "HEAD"], cwd=clone) or "").strip() == commit:
         return
     clone.mkdir(parents=True, exist_ok=True)
-    if not (clone / ".git").is_dir():
+    if not (made and _git_ok(["remote", "get-url", "origin"], cwd=clone)):
+        # Set up anew where a setup was cut short: origin comes last.
         ident = re.match(r"(.*) <(.*)>", _ask(["var", "GIT_COMMITTER_IDENT"], cwd=directory) or "")
         _git(["init", "-q"], cwd=clone)
-        _git(["remote", "add", "origin", url], cwd=clone)
         if ident:
             _git(["config", "user.name", ident[1]], cwd=clone)
             _git(["config", "user.email", ident[2]], cwd=clone)
+        _git(["remote", "add", "origin", url], cwd=clone)
     _git([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin", commit], cwd=clone)
     # As a run's checkout: no filter of this machine's, Git LFS's say, runs
     # on the commit's files, nor any hook.
