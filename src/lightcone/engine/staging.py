@@ -511,7 +511,8 @@ def collect(task: plan.Task, destination: plan.Task) -> Iterator[None]:
         # The sealed payload, by its place: the link to it is in a folder
         # that recipes write.
         for source, target in ((folder(task) / "result", destination.path),
-                               (task.record_path, destination.record_path)):
+                               (task.record_path, destination.record_path),
+                               (task.code_path, destination.code_path)):
             target.parent.mkdir(parents=True, exist_ok=True)
             source.replace(target)
             moved.append((source, target))

@@ -223,34 +223,32 @@ def _edit(root: Path, path: str, text: str) -> None:
 
 
 @pytest.mark.parametrize("declared_elsewhere", [False, True])
-def test_refresh_reruns_current_code_without_refreshing_dependencies(
+def test_an_edited_script_restales_what_ran_it(
     analysis: Callable[..., Path], inline: None, declared_elsewhere: bool,
 ) -> None:
-    """A script need not be declared for its output to be explicitly remade,
-    even when another output declares that same script as an input."""
+    """A script need not be declared: the code ledger beside each record names
+    what its recipe ran, so an edit restales the result, and what reads it
+    through the bytes it reads, whether or not another output declares the
+    script."""
     spec = _SCRIPTED
     if declared_elsewhere:
         spec += "inputs:\n  script: {path: src/first.sh}\n"
         spec = spec.replace("inputs: [first]", "inputs: [first, script]")
     root = analysis(spec, {"src/first.sh": "echo one\n"})
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    ledger = json.loads((root / ".lightcone-code/first.txt.json").read_text())["code"]
+    assert list(ledger) == ["src/first.sh"]
+    assert engine.check(root, []).up_to_date
+
     _edit(root, "src/first.sh", "echo two\n")
-    assert engine.check(root, ["first"]).unchanged == ["first"]
-
-    check = engine.check(root, ["second"], refresh=True)
-    assert list(check.planned) == ["second"] and check.unchanged == ["first"]
-    second = engine.materialize(root, ["second"], refresh=True, cluster_id=CLUSTER_ID)
-    assert second.made == ["second"] and second.unchanged == ["first"]
-    assert (root / "results/second.txt").read_text() == "one\n"
-
-    check = engine.check(root, ["first"], refresh=True)
-    assert check.planned == {"first": "requested with --refresh"}
-    first = engine.materialize(root, ["first"], refresh=True, cluster_id=CLUSTER_ID)
-    assert first.made == ["first"]
-    assert (root / "results/first.txt").read_text() == "two\n"
-    every = engine.materialize(root, [], refresh=True, cluster_id=CLUSTER_ID)
-    assert set(every.made) == {"first", "second"} and every.behind == {}
+    check = engine.check(root, ["first"])
+    assert check.planned == {
+        "first": "the code `src/first.sh` has changed since this result was made"
+    }
+    report = engine.materialize(root, [], cluster_id=CLUSTER_ID)
+    assert set(report.made) == {"first", "second"}
     assert (root / "results/second.txt").read_text() == "two\n"
+    assert engine.check(root, []).up_to_date
 
 
 def test_refresh_remakes_every_target_even_when_a_rebuild_is_byte_identical(
