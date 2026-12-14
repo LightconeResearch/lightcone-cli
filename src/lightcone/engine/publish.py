@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from lightcone.engine import (
+    code,
     container,
     content,
     dataset,
@@ -881,11 +882,13 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
             )
         return carried[commit]
 
-    # A run's commit differs from the next one's by the results it made and
-    # their records: an analysis read there reads as the release's, with no
-    # checkout of its own. Any other change is read in a checkout, once.
+    # A run's commit differs from the next one's by the results it made,
+    # their records and their code ledgers: an analysis read there reads as
+    # the release's, with no checkout of its own. Any other change is read in
+    # a checkout, once.
     made = {each for r in analysis.results if not r.commit
-            for place in r.places for each in (place.file_path, place.record_path)}
+            for place in r.places
+            for each in (place.file_path, place.record_path, code.ledger_path(place.record_path))}
     read_at: dict[str, tuple[api.ResolvedAnalysis, api.StatusReport] | None] = {}
     rewritten: dict[str, set[str]] = {}
     while original:

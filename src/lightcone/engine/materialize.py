@@ -931,7 +931,11 @@ def _require_storable(root: Path, graph: Graph) -> None:
             "to git itself — `lc init` sets it up."
         )
     files = [plan.declared_path(root, task.path) for task in graph.tasks.values()]
-    records = [plan.declared_path(root, task.record_path) for task in graph.tasks.values()]
+    records = [
+        plan.declared_path(root, path)
+        for task in graph.tasks.values()
+        for path in (task.record_path, task.code_path)
+    ]
     # NUL-separated both ways, and on stdin: git otherwise quotes a path
     # holding an accent, a space would end one, and a command line holds
     # only so many. `check-ignore` takes `-z` no other way.
