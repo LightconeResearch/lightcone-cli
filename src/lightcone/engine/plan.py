@@ -43,7 +43,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from lightcone.engine import dataset, github, identity, project
+from lightcone.engine import code, dataset, github, identity, project
 from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
@@ -144,6 +144,11 @@ class Task:
         return self.root / self.place.record_path
 
     @property
+    def code_path(self) -> Path:
+        """Where the code ledger of the result goes: the code its recipe ran."""
+        return self.root / code.ledger_path(self.place.record_path)
+
+    @property
     def name(self) -> str:
         """Its id without the universe, which a target may give instead:
         ``fit`` or ``stage.fit``."""
@@ -167,8 +172,8 @@ class Task:
         return tuple(dict.fromkeys(self.produced_by.values()))
 
     def owns(self, path: Path) -> bool:
-        """Whether *path* is one of this result's own files: its file, or
-        its record.
+        """Whether *path* is one of this result's own files: its file, its
+        record, or its code ledger.
 
         Nothing else a recipe writes beside its result is the result's:
         no output declares it, and no record names it.
@@ -179,7 +184,7 @@ class Task:
         Returns:
             True for a file this result's run writes or replaces.
         """
-        return path in (self.path, self.record_path)
+        return path in (self.path, self.record_path, self.code_path)
 
     @property
     def pathspecs(self) -> list[str]:
@@ -192,7 +197,7 @@ class Task:
         """
         return [
             f":(literal){declared_path(self.root, path)}"
-            for path in (self.path, self.record_path)
+            for path in (self.path, self.record_path, self.code_path)
         ]
 
 
@@ -621,6 +626,7 @@ def classify(
     environment: str,
     remotes: Sequence[str] | None = None,
     read: Mapping[str, Digest] | None = None,
+    code_changed: Sequence[str] = (),
 ) -> Verdict:
     """Decide where a result stands, from what ASTRA's checker found of it.
 
@@ -637,6 +643,8 @@ def classify(
             bytes are here, or its place holds others.
         read: The bytes of each result this one reads, by entry of its
             output's ``inputs``, once a run has made or kept each of them.
+        code_changed: The files of the result's code ledger not as its
+            recipe ran them (:func:`code.changed`), which the driver finds.
 
     Returns:
         The state, with the reason for any but ``ok``.
@@ -660,11 +668,12 @@ def classify(
         ]
     else:
         reads = [f"`{entry}` has changed since this result read it" for entry in found.stale_inputs]
-    if broken or reads or absent:
+    ran = [f"the code `{name}` has changed since this result was made" for name in code_changed]
+    if broken or reads or absent or ran:
         return Verdict(
             "stale",
-            "; ".join(broken + reads + absent),
-            through_reads=not (broken or absent),
+            "; ".join(broken + ran + reads + absent),
+            through_reads=not (broken or absent or ran),
         )
     if record.generated_by.environment.iri != environment:
         return Verdict("behind", "made under an earlier environment")
@@ -689,6 +698,8 @@ class Classified:
     upstream: ResultId
     #: Whether this result was explicitly requested with ``--refresh``.
     refresh: bool
+    #: The files of its code ledger not as its recipe ran them.
+    code_changed: tuple[str, ...] = ()
 
     def may_run(self) -> bool:
         """Whether a run has to hand this task to a worker."""
@@ -752,13 +763,15 @@ def classify_tasks(
     for key, task in graph.tasks.items():
         found = graph.checked.statuses[key]
         remotes = held.get(away[key]) if key in away else None
+        ran = code.changed(root, task.code_path) if found.state == "unchanged" else ()
         entry = Classified(
             task,
             found,
             remotes,
-            classify(found=found, environment=environment, remotes=remotes),
+            classify(found=found, environment=environment, remotes=remotes, code_changed=ran),
             next((dep for dep in task.depends_on if dep in may_run), ""),
             key in refreshed,
+            ran,
         )
         if entry.may_run():
             may_run.add(key)

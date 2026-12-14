@@ -400,6 +400,8 @@ def materialize(
                 runtime=runtime,
                 hashed=hashed,
                 external=external,
+                code_changed={found.task.id: found.code_changed
+                              for found in classified if found.code_changed},
             )
             # How each result it may make is committed, decided now and kept
             # in the checkout, so that whoever collects it commits it so.
@@ -473,7 +475,9 @@ def materialize(
                     continue
                 if outcome.status == "made":
                     with (
-                        staging.collecting(stage, [original.path, original.record_path]),
+                        staging.collecting(
+                            stage, [original.path, original.record_path, original.code_path]
+                        ),
                         staging.collect(prepared.tasks[key], original),
                     ):
                         _consume(root, original, outcome, messages, report)
@@ -587,7 +591,9 @@ def collect(root: Path, runs: Sequence[str]) -> MaterializeReport:
                         )
                     continue
                 with (
-                    staging.collecting(stage, [original.path, original.record_path]),
+                    staging.collecting(
+                        stage, [original.path, original.record_path, original.code_path]
+                    ),
                     staging.collect(task, original),
                 ):
                     _consume(root, original, outcome, messages, report)
@@ -599,7 +605,8 @@ def collect(root: Path, runs: Sequence[str]) -> MaterializeReport:
 
 def _committed(root: Path, task: Task, outcome: worker.TaskOutcome) -> bool:
     """Whether a result's place holds, committed, the record of what *outcome* made."""
-    names = [plan.declared_path(root, path) for path in (task.path, task.record_path)]
+    names = [plan.declared_path(root, path)
+             for path in (task.path, task.record_path, task.code_path)]
     if dataset.status(root, names, untracked_files=True) or not task.record_path.is_file():
         return False
     return bool(json.loads(task.record_path.read_text())["content_hash"] == outcome.content_hash)
@@ -644,7 +651,7 @@ def _consume(
         read = task.output_type in _READ
         dataset.save(
             root, task.pathspecs, messages[task.id],
-            annexed=[] if read else [task.path], in_git=[task.record_path],
+            annexed=[] if read else [task.path], in_git=[task.record_path, task.code_path],
             named={task.path: outcome.digest}, all_in_git=read,
         )
         report.made.append(name)
@@ -1080,7 +1087,7 @@ def run_record(
             if file.commit is None and file not in external
         ),
         "outputs": [
-            plan.declared_path(root, path) for path in (task.path, task.record_path)
+            plan.declared_path(root, path) for path in (task.path, task.record_path, task.code_path)
         ],
         "pwd": ".",
     }

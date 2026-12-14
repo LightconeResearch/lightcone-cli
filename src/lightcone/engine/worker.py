@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from lightcone.engine import (
+    code,
     container,
     content,
     dataset,
@@ -148,6 +149,9 @@ class RunContext:
     hashed: Mapping[Path, tuple[tuple[int, int, int], content.Digest]] = field(
         default_factory=dict
     )
+    #: Each result whose code ledger names files not as its recipe ran them →
+    #: those files, as the driver found them in the project (`code.changed`).
+    code_changed: Mapping[ResultId, tuple[str, ...]] = field(default_factory=dict)
     #: The file-creation mask of whoever started the run, read where this
     #: context is built. The files a task makes — what the recipe writes,
     #: and the result's record — take it, never the worker's own
@@ -289,6 +293,7 @@ def _materialize(
         environment=context.environment,
         remotes=remotes,
         read={entry: reported[key].digest for entry, key in task.produced_by.items()},
+        code_changed=context.code_changed.get(task.id, ()),
     )
     if verdict.calls_for_a_remake(refresh=refresh):
         return execute(root, task, reported, context, output=output)
@@ -401,7 +406,7 @@ def execute(
     )
     with sandbox.scope(policy):
         # Validate device visibility and container support before removing what it owns.
-        for owned in (task.path, task.record_path):
+        for owned in (task.path, task.record_path, task.code_path):
             if owned.is_file() or owned.is_symlink():
                 owned.unlink()
         started = datetime.now(UTC)
@@ -503,6 +508,9 @@ def execute(
         )
         # ASTRA writes a record with a fixed mode, whatever the mask.
         task.record_path.chmod(0o666 & ~context.umask)
+        # The code the recipe ran, which the record cannot name (`code`).
+        code.write_ledger(root, task.command, task.code_path)
+        task.code_path.chmod(0o666 & ~context.umask)
     except (OSError, ValueError, ProjectError) as e:
         return TaskOutcome(
             task.id,
