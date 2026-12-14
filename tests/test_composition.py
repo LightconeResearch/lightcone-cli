@@ -309,7 +309,7 @@ def test_a_new_run_does_not_read_what_a_leftover_run_was_given(
     dataset.save(root, [spec], "copy the catalog as it was")
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     leftover = staging.take(root, dataset.head(root))
-    staging.give(leftover, at, ["data/catalog.txt"])
+    staging.give(root, leftover.root, at, ["data/catalog.txt"])
     cached = leftover.root / plan.COMMITS / at / "data/catalog.txt"
     cached.unlink()  # never edit an annex object in place
     cached.write_text("tampered\n")

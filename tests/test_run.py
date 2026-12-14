@@ -18,9 +18,9 @@ from typing import Any
 
 import pytest
 from click.testing import CliRunner
-from conftest import clone_of
+from conftest import CLUSTER_ID, FIRST, SINCE, clone_of, since
 
-from lightcone.engine import content, dataset, sources, staging
+from lightcone.engine import content, dataset, materialize, plan, sources, staging
 from lightcone.engine import run as engine_run
 from lightcone.engine.project import (
     ProjectError,
@@ -611,6 +611,83 @@ def test_the_probe_reads_a_standin_under_the_real_boundary(
     assert "/annex/objects/" in capfd.readouterr().out
 
 
+def test_the_probe_reads_what_a_recipe_reads_at_another_commit_where_a_run_gives_it(
+    analysis: Any, inline: None, cluster_id: str, tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """`compare` reads `previous.fit` at the commit `previous` names: a
+    probe finds it where a run would, under the real boundary, in a
+    repository beside the clone too. Nothing is fetched, and a clone no
+    repository of this machine holds it for is not given it."""
+    root = analysis(FIRST)
+    at = since(root)
+    given = f"{plan.COMMITS}/{at}/results/fit.txt"
+    clone = clone_of(root, tmp_path)
+    (key,) = dataset.keys(clone, [f"{at}:results/fit.txt"]).values()
+
+    for project in (root, clone):
+        outcome = engine_run.probe(project, ["cat", given], cluster_id=cluster_id)
+        assert outcome.returncode == 0, outcome.notes
+        assert "first" in capfd.readouterr().out
+
+    assert not dataset.locations(clone, [key])
+    dataset._git(["remote", "remove", "origin"], cwd=clone)
+    assert engine_run.probe(clone, ["test", "-e", given], cluster_id=cluster_id).returncode == 1
+    assert not dataset.locations(clone, [key])
+
+
+def test_the_probe_reads_a_file_git_keeps_at_another_commit(
+    analysis: Any, inline: None, cluster_id: str, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A report is kept in git, and written from its commit, as a run
+    writes it, the project's index untouched."""
+    root = analysis(FIRST.replace("type: data", "type: report"))
+    at = since(root)
+    assert not dataset.keys(root, [f"{at}:results/fit.txt"])
+
+    outcome = engine_run.probe(root, ["cat", f"{plan.COMMITS}/{at}/results/fit.txt"],
+                               cluster_id=cluster_id)
+
+    assert outcome.returncode == 0, outcome.notes
+    assert "first" in capfd.readouterr().out
+    assert not dataset.status(root)
+
+
+def test_a_result_from_a_commit_is_given_whatever_its_record_says(
+    analysis: Any, inline: None, cluster_id: str, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """`fit` is stale at the commit `previous` names, its recipe changed
+    there since it was made: a run reads it nowhere (STALE_INPUT), but a
+    probe shows it, its bytes being here, as it shows a stale result of
+    the working tree."""
+    root = analysis(FIRST)
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    spec = root / "astra.yaml"
+    spec.write_text(FIRST.replace("echo first", "echo again"))
+    dataset.save(root, [spec], "make fit otherwise, and leave it as it is")
+    at = dataset.head(root)
+    spec.write_text(SINCE % at)
+    dataset.save(root, [spec], "compare with it")
+    given = f"{plan.COMMITS}/{at}/results/fit.txt"
+
+    outcome = engine_run.probe(root, ["cat", given], cluster_id=cluster_id)
+
+    assert outcome.returncode == 0, outcome.notes
+    assert "first" in capfd.readouterr().out
+
+
+def test_an_analysis_that_does_not_validate_shows_nothing_at_another_commit(
+    runnable_project: Path, cluster_id: str,
+) -> None:
+    """A probe is for trying things while the analysis is half written."""
+    (runnable_project / "astra.yaml").write_text(SPEC + "outputs: {fit: {type: nonsense}}\n")
+
+    outcome = engine_run.probe(runnable_project, ["true"], cluster_id=cluster_id)
+
+    assert outcome.returncode == 0, outcome.notes
+    assert any(n.startswith("nothing read at another commit is shown:") for n in outcome.notes)
+
+
 def test_the_probe_works_where_no_hard_link_can_be_made(
     runnable_project: Path, tmp_path: Path, cluster_id: str,
     capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
@@ -673,3 +750,35 @@ def test_a_container_is_shown_the_bytes_over_each_standin_that_is_a_file(
     assert clone / "data/local.csv" not in seen["read"]
     assert seen["held"] and seen["holder"].parent == clone / staging.RUNS
     assert not [path for path in (clone / ".lightcone").glob("runs/*") if path.is_dir()]
+
+
+def test_a_container_is_given_what_is_read_at_another_commit_in_a_view(
+    analysis: Any, inline: None, cluster_id: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mount of the project would hold nothing at `.lightcone/commits/`:
+    the container mounts the view, which does, and is granted the bytes
+    its link there leads to."""
+    from lightcone.engine import container, environments, sandbox
+    from lightcone.engine.sandbox.model import Attestation
+
+    root = analysis(FIRST)
+    at = since(root)
+    (key,) = dataset.keys(root, [f"{at}:results/fit.txt"]).values()
+    (bytes_,) = dataset.locations(root, [key]).values()
+    seen: dict[str, Any] = {}
+
+    def run(backend: Any, policy: Any, argv: Any, **kwargs: Any) -> sandbox.Outcome:
+        seen.update(cwd=kwargs["cwd"], read=policy.read)
+        return sandbox.Outcome(0, Attestation(mechanism="podman", fs="declared"))
+
+    resolved = container.Runtime(root, "containerized", root / ".lightcone/venv", "podman",
+                                 store_id="image")
+    monkeypatch.setattr(container, "runtime_for_run", lambda root, **_: resolved)
+    monkeypatch.setattr(environments, "prepare", lambda project, runtime, *_: (runtime, []))
+    monkeypatch.setattr(container, "uid_flags", lambda runtime: [])
+    monkeypatch.setattr(sandbox, "run", run)
+
+    assert engine_run.probe(root, ["true"], cluster_id=cluster_id).returncode == 0
+
+    assert seen["cwd"].parent == root / staging.RUNS
+    assert any(bytes_.resolve().is_relative_to(granted) for granted in seen["read"])

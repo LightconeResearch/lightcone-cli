@@ -230,7 +230,7 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     message = dataset._git(["log", "-1", "--format=%B"], cwd=root)
     assert '"inputs": []' in message  # DataLad lets the worker supply this pin.
     with staging.take(root, dataset.head(root)) as stage:
-        warnings, in_place = staging.give(stage, original, [_PATH])
+        warnings, in_place = staging.give(stage.project, stage.root, original, [_PATH])
         historical = stage.root / ".lightcone/commits" / original / _PATH
         assert not warnings and historical.samefile(exposure) and in_place[_PATH].key == key
     # Change bytes between dispatch and execution. Driver-side hashing would miss this.
@@ -453,6 +453,38 @@ def test_a_changed_archive_address_holds_back_only_a_clone_that_has_not_confirme
         with pytest.raises(ProjectError, match="read address for survey-ssh has changed"):
             publish.publish(unconfirmed, confirm=store, check=check)
     assert dataset._git(["rev-parse", "main"], cwd=github.at("alice/analysis")).strip() == shown
+
+
+def test_a_probe_reads_a_registered_file_at_another_commit_in_its_archive(
+    analysis: Callable[..., Path], exposure: Path, cluster_id: str,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """As a registered file of the working tree is read: where it is,
+    verified as the command starts, under the real boundary."""
+    root = analysis(_SPEC)
+    register(root, str(exposure), _PATH)
+    dataset.save(root, [root], "first pin")
+    revision = dataset.head(root)
+    (root / "astra.yaml").write_text(f"""
+spec_version: "0.1.0"
+analyses:
+  previous: {{path: ., commit: "{revision}"}}
+outputs:
+  copy:
+    type: data
+    format: txt
+    inputs: [previous.raw]
+    recipe:
+      command: cat {{inputs}} > {{output}}
+""")
+    dataset._git(["rm", "--", _PATH], cwd=root)
+    dataset.save(root, [root], "read the pin as it was")
+
+    outcome = run.probe(root, ["cat", f".lightcone/commits/{revision}/{_PATH}"],
+                        cluster_id=cluster_id)
+
+    assert outcome.returncode == 0, outcome.notes
+    assert "exposure" in capfd.readouterr().out
 
 
 def test_release_follows_historical_results_to_their_original_inputs(

@@ -29,8 +29,15 @@ exit status, is one it made, and is moved to the project's ``results/``.
 A file it removed is still in the project. The view is then removed,
 unless the command may still be running in it.
 
-A container mounts this same view for registered files. Otherwise it mounts
-the project itself, with the bytes of each stand-in mounted over it.
+What the analysis's recipes read at another commit of the project's
+history is in the view where a run gives it (:func:`staging.give`), under
+``.lightcone/commits/``, where this machine holds its bytes: none is
+fetched. An analysis that does not validate shows none of it, and the
+command runs all the same.
+
+A container mounts this same view for registered files, or for what is
+read at another commit. Otherwise it mounts the project itself, with the
+bytes of each stand-in mounted over it.
 
 The environment and the boundary are those a recipe gets, so what a probe
 is denied a recipe would be.
@@ -53,12 +60,14 @@ from lightcone.engine import (
     dataset,
     environments,
     identity,
+    plan,
     sandbox,
     sources,
     staging,
 )
 from lightcone.engine.execution_resources import TaskResources, worker_capacities
 from lightcone.engine.project import (
+    SPEC_FILENAME,
     ProjectError,
     env_dir,
     require_uv,
@@ -100,6 +109,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                 f"GPU access is not supported by {runtime.runtime}; this probe runs without GPUs"
             )
         held, places, readonly = sources.working_tree(project, notes)
+        read = _read_at_commits(project, notes)
 
         def submit(runtime: container.Runtime, paths: list[Path], over: Over) -> sandbox.Outcome:
             with forwarding(client) as output:
@@ -120,7 +130,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                     notes.append("remote output forwarding did not finish before its deadline")
             return outcome
 
-        if runtime.mode == "containerized" and not readonly:
+        if runtime.mode == "containerized" and not readonly and not read:
             # The project itself is mounted: a folder of the probe's own
             # names its environment, for as long as the probe uses it.
             holder = staging.fresh(project)
@@ -139,6 +149,17 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                 shutil.rmtree(holder, ignore_errors=True)
         else:
             with view(project, held, places) as shown:
+                linked = []
+                for commit, paths in read.items():
+                    given, registered = staging.give(project, shown.root, commit, paths,
+                                                     fetch=False)
+                    notes += [note for note in given if note not in notes]
+                    tree = shown.root / plan.COMMITS / commit
+                    linked += [os.path.realpath(tree / path) for path in paths
+                               if (tree / path).is_symlink()]
+                    readonly.update({f"{plan.COMMITS}/{commit}/{path}": source
+                                     for path, source in registered.items()})
+                shown.read += _granted(linked, places)
                 runtime, warnings = environments.prepare(
                     project, replace(runtime, root=shown.root, env_dir=env_dir(shown.root)),
                     identity.environment(shown.root), shown.root,
@@ -151,6 +172,41 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
     if warning := uv_scrub_warning():
         notes.append(warning)
     return replace(outcome, notes=(*notes, *outcome.notes))
+
+
+def _read_at_commits(project: Path, notes: list[str]) -> dict[str, list[str]]:
+    """What the analysis's recipes read at other commits, by commit: each
+    file a run gives them, as :func:`staging.prepare` does.
+
+    Whatever its record says, as a file of the working tree is: a probe
+    shows what is here, and ``lc status`` says what stands. An analysis
+    that cannot be read gives nothing, and the note says why.
+    """
+    if not (project / SPEC_FILENAME).is_file():
+        return {}
+    try:
+        analysis = plan.resolved(project)
+    except ProjectError as error:
+        notes.append(f"nothing read at another commit is shown: {error}")
+        return {}
+    inputs = dict(plan.named_inputs(analysis).values())
+    files = {
+        result.id: plan.SourceFile(result.places[0].file_path, result.commit)
+        for result in analysis.results
+    }
+    trees: dict[str, set[str]] = {}
+    for result in analysis.results:
+        if result.commit is not None:
+            continue
+        for source in result.inputs:
+            if source.input is not None:
+                file = inputs[source.input]
+            else:
+                assert source.result is not None
+                file = files[source.result]
+            if file.commit is not None:
+                trees.setdefault(file.commit.id, set()).add(file.path)
+    return {commit: sorted(paths) for commit, paths in trees.items()}
 
 
 def _probe(
@@ -215,6 +271,17 @@ class View:
                 shutil.move(path, target)
 
 
+def _granted(linked: Sequence[str], places: Sequence[Path]) -> list[Path]:
+    """What the boundary grants for links to *linked*: one folder or file
+    of each place they lead into, so that a tree of any size is a few
+    grants (Landlock's policy travels as one argument)."""
+    return [
+        Path(os.path.commonpath(group))
+        for within in (os.path.join(each, "") for each in places)
+        if (group := [path for path in linked if path.startswith(within)])
+    ]
+
+
 @contextmanager
 def view(
     project: Path, held: Mapping[str, Path | None], places: Sequence[Path],
@@ -269,11 +336,7 @@ def view(
                 if name.startswith("results/"):
                     given.add(os.lstat(place).st_ino)
         os.makedirs(os.path.join(shown.root, "results"), exist_ok=True)
-        shown.read = [
-            Path(os.path.commonpath(group))
-            for within in (os.path.join(each, "") for each in places)
-            if (group := [path for path in linked if path.startswith(within)])
-        ]
+        shown.read = _granted(linked, places)
         shown.given = frozenset(given)
         yield shown
     except Exception as error:
