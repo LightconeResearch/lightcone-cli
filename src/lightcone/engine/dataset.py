@@ -1578,7 +1578,8 @@ def locations(directory: Path, keys: Sequence[str]) -> dict[str, Path]:
 
 #: Where lc keeps its checkouts of other repositories, in the project's
 #: ignored ``.lightcone/``: nothing of them enters the project's repository.
-#: A cache: deleted, the next run that reads one makes it again. git-annex
+#: A cache: deleted while no run reads from it, since a run links what it
+#: reads there, the next run that reads one makes it again. git-annex
 #: leaves its objects read-only: ``chmod -R u+w`` first.
 CLONES = ".lightcone/clones"
 
