@@ -93,6 +93,7 @@ def test_a_result_and_its_record_land_in_one_commit(root: Path, inline: None) ->
     ).split()
     assert sorted(committed) == [
         ".astra/records/baseline/first.txt.json",
+        ".lightcone-code/baseline/first.txt.json",
         "results/baseline/first.txt",
     ]
 
@@ -1123,7 +1124,11 @@ def test_a_file_a_recipe_writes_beside_its_result_is_not_the_results(
 
     assert report.made == ["fit"], (report.failed, report.warnings)
     committed = dataset._git(["show", "--name-only", "--format=", "HEAD"], cwd=root).split()
-    assert sorted(committed) == [".astra/records/fit.txt.json", "results/fit.txt"]
+    assert sorted(committed) == [
+        ".astra/records/fit.txt.json",
+        ".lightcone-code/fit.txt.json",
+        "results/fit.txt",
+    ]
     assert not (root / "results/fit.txt.idx").exists()
     assert any(
         "results/fit.txt.idx" in w and "discarded undeclared" in w for w in report.warnings
