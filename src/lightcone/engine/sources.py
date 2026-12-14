@@ -386,11 +386,10 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             annex = dataset.annexed(root)
         annex.update(dataset.keys(root, sorted(historical)))
     pins_by_key = pins(root, annex.values())
-    names = list(
-        dict.fromkeys(
-            paths or (*ids, *(name for name, key in annex.items() if pins_by_key[key].registered))
-        )
-    )
+    # Another repository's are described below, from lc's checkout of it.
+    names = [name for name in dict.fromkeys(
+        paths or (*ids, *(name for name, key in annex.items() if pins_by_key[key].registered))
+    ) if name not in theirs]
     indexed = {}
     listed = dataset._git(["--literal-pathspecs", "ls-files", "-s", "-z", "--", *paths], cwd=root)
     for entry in filter(None, listed.split("\0")):

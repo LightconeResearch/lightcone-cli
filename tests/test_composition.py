@@ -655,6 +655,8 @@ def test_status_lists_what_is_read_of_another_repository_as_lcs_checkout_holds_i
     assert (theirs()["availability"], theirs()["verification"]) == ("available locally",
                                                                    "annex object")
     assert str(theirs()["key"]).startswith("SHA256E-")
+    (asked,) = sources.file_status(root, (f"{at}:results/fit.txt",))
+    assert asked["ids"] == ["upstream.fit"]
 
 
 def test_the_recorded_command_gives_a_past_commits_tree_on_a_fresh_clone(
