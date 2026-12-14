@@ -79,7 +79,7 @@ class Runtime:
         """Tell uv which complete environment to use, including outside the tree."""
         env = {**project.child_env(), "UV_PROJECT_ENVIRONMENT": str(self.env_dir)}
         if self.staged:
-            env.update(dataset.plain_env(env))
+            env.update(dataset.git_env(env, dataset.PLAIN))
         return env
 
     def at(self, root: Path) -> Runtime:
@@ -474,7 +474,7 @@ def _uv_in_image(root: Path, runtime: Runtime, access: str, args: list[str]) -> 
         *(["-v", f"{env}:{env}:{access}"] if not env.is_relative_to(root) else []),
         "-v", f"{cache}:{cache}:rw",
         *(arg for path in runtime.git_read for arg in ("-v", f"{path}:{path}:ro")),
-        *(f"--env={k}={v}" for k, v in dataset.plain_env({}).items()),
+        *(f"--env={k}={v}" for k, v in dataset.git_env({}, dataset.PLAIN).items()),
         "--env", f"UV_CACHE_DIR={cache}",
         "--env", f"UV_PROJECT_ENVIRONMENT={env}",
         "-w", str(root),

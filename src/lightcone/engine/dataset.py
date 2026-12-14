@@ -1316,20 +1316,6 @@ def reaching(directory: Path) -> list[str]:
     return options
 
 
-def reaching_environment(directory: Path) -> dict[str, str]:
-    """:func:`reaching`, for git that another program runs in lc's process,
-    as ASTRA does: its options as configuration in the environment, after
-    any already there, and no program asked for a password
-    (:func:`~lightcone.engine.project.child_env`)."""
-    options = reaching(directory)[1::2]
-    count = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
-    environment = {"GIT_ASKPASS": "", "GIT_TERMINAL_PROMPT": "0",
-                   "GIT_CONFIG_COUNT": str(count + len(options))}
-    for at, option in enumerate(options, count):
-        key, _, value = option.partition("=")
-        environment[f"GIT_CONFIG_KEY_{at}"], environment[f"GIT_CONFIG_VALUE_{at}"] = key, value
-    return environment
-
 def _remotes(directory: Path) -> dict[str, str]:
     """Each repository this clone can fetch from, by git-annex's id for it
     → the remote's name. One reached at two addresses is named by the
@@ -1511,21 +1497,23 @@ PLAIN = [
 ]  # fmt: skip
 
 
-def plain_env(ambient: Mapping[str, str]) -> dict[str, str]:
-    """Give :data:`PLAIN` as environment, for every git a command runs by itself.
+def git_env(ambient: Mapping[str, str], given: Sequence[str]) -> dict[str, str]:
+    """Give git options as environment, for every git a command runs by itself.
 
     Numbered after whatever configuration *ambient* already gives git that
     way: a CI's ``safe.directory``, or the address its credentials are for.
 
     Args:
         ambient: The environment the command would otherwise run in.
+        given: Options to put before git's command, as ``-c key=value``
+            pairs: :data:`PLAIN`, say, or :func:`reaching`'s.
 
     Returns:
         The variables to add to it.
     """
-    given = ambient.get("GIT_CONFIG_COUNT", "")
-    first = int(given) if given.isdigit() else 0
-    options = [option.split("=", 1) for option in PLAIN[1::2]]
+    count = ambient.get("GIT_CONFIG_COUNT", "")
+    first = int(count) if count.isdigit() else 0
+    options = [option.split("=", 1) for option in given[1::2]]
     return {
         "GIT_CONFIG_COUNT": str(first + len(options)),
         **{f"GIT_CONFIG_KEY_{first + n}": key for n, (key, _) in enumerate(options)},

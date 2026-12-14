@@ -424,12 +424,16 @@ def test_astra_reaches_another_repository_as_lc_does(
     github: GitHub, analysis: Callable[..., Path], inline: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Online, ASTRA runs git in lc's environment: with lc's options for
-    reaching a remote, ssh in batch mode say, and no program asked for a
-    password. The environment is lc's own again afterwards."""
+    reaching a remote, ssh in batch mode say, after any configuration the
+    environment already gives git, and no program asked for a password.
+    The environment is as it was afterwards."""
     from astra import api
 
     root = analysis(upstream(github, analysis, _REPORT)[1])
-    real, seen = api.resolve, []
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "safe.directory")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "*")
+    before, real, seen = dict(os.environ), api.resolve, []
 
     def resolve(*args: object, **kwargs: object) -> object:
         seen.append(dict(os.environ))
@@ -441,9 +445,9 @@ def test_astra_reaches_another_repository_as_lc_does(
 
     given = {seen[-1][f"GIT_CONFIG_KEY_{at}"]: seen[-1][f"GIT_CONFIG_VALUE_{at}"]
              for at in range(int(seen[-1]["GIT_CONFIG_COUNT"]))}
-    assert given["core.sshCommand"] == dataset.ssh(root) and seen[-1]["GIT_ASKPASS"] == ""
-    assert "GIT_CONFIG_COUNT" not in os.environ
-
+    assert given["safe.directory"] == "*" and given["core.sshCommand"] == dataset.ssh(root)
+    assert seen[-1]["GIT_ASKPASS"] == ""
+    assert dict(os.environ) == before
 
 def test_another_repository_out_of_reach_blocks_only_what_reads_it(
     github: GitHub, analysis: Callable[..., Path], inline: None

@@ -41,7 +41,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from lightcone.engine import dataset, identity
+from lightcone.engine import dataset, identity, project
 from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
@@ -455,9 +455,10 @@ def asking_astra(root: Path, *, online: bool = False) -> Iterator[None]:
     Args:
         root: The project root, for naming a missing analysis.
         online: ASTRA is let fetch, so a commit it could not get is
-            unreachable, not merely unfetched. It runs git in lc's
-            environment, which then reaches a remote as everything lc runs
-            does, waiting on no one (:func:`dataset.reaching_environment`).
+            unreachable, not merely unfetched. ASTRA runs git itself, in
+            lc's process, which then reaches a remote as every tool lc runs
+            does (:func:`dataset.reaching`), and waits on no one
+            (:func:`~lightcone.engine.project.child_env`).
 
     Raises:
         ProjectError: If there is no analysis, ASTRA finds it invalid, or
@@ -469,7 +470,8 @@ def asking_astra(root: Path, *, online: bool = False) -> Iterator[None]:
         raise ProjectError(f"{root}: no {SPEC_FILENAME} — there is no analysis to materialize.")
     before = dict(os.environ)
     if online:
-        os.environ.update(dataset.reaching_environment(root))
+        os.environ.update({**project.child_env(),
+                           **dataset.git_env(os.environ, dataset.reaching(root))})
     try:
         yield
     except api.InvalidAnalysisError as e:
