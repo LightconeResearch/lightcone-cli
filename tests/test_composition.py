@@ -471,6 +471,20 @@ def test_astra_reaches_another_repository_as_lc_does(
     assert seen[-1]["GIT_ASKPASS"] == ""
     assert dict(os.environ) == before
 
+def test_a_repositorys_credentials_are_never_shown(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """A token its address carries is left out of what lc says, as for any
+    remote's, including what git said."""
+    url = "https://alice:s3cret@localhost:1/alice/upstream"
+    root = analysis(FIRST)
+
+    _, failed = dataset.check_out(root, {(url, "0" * 40): ["results/fit.txt"]})
+
+    (said,) = failed.values()
+    assert "localhost:1/alice/upstream could not be fetched" in said and "s3cret" not in said
+
+
 def test_another_repository_out_of_reach_blocks_only_what_reads_it(
     github: GitHub, analysis: Callable[..., Path], inline: None
 ) -> None:

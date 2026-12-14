@@ -41,7 +41,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from lightcone.engine import dataset, identity, project
+from lightcone.engine import dataset, github, identity, project
 from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
@@ -498,7 +498,7 @@ def asking_astra(root: Path, *, online: bool = False) -> Iterator[None]:
         )
         raise ProjectError(
             f"{root / SPEC_FILENAME} does not validate, so there is nothing to materialize "
-            f"from it:\n{listed}"
+            f"from it:\n{github.without_credentials(listed)}"
         ) from e
     except (api.NoAnalysisError, api.GitError, api.CacheError, OSError) as e:
         raise ProjectError(str(e)) from e

@@ -50,7 +50,16 @@ from pathlib import Path
 from types import TracebackType
 from uuid import uuid4
 
-from lightcone.engine import container, content, dataset, environments, plan, project, sources
+from lightcone.engine import (
+    container,
+    content,
+    dataset,
+    environments,
+    github,
+    plan,
+    project,
+    sources,
+)
 from lightcone.engine.project import ProjectError
 
 RUNS = ".lightcone/runs"
@@ -282,7 +291,8 @@ def give(
             if not there.is_relative_to(clone.resolve()):
                 # A link someone else committed is no grant of a file of this machine.
                 missing.append(
-                    f"{path} at {commit[:12]} of {repository} is a link out of that repository")
+                    f"{path} at {commit[:12]} of {github.without_credentials(repository)} "
+                    "is a link out of that repository")
             elif there.is_file() and not content.standin(there):
                 (tree / path).parent.mkdir(parents=True, exist_ok=True)
                 (tree / path).symlink_to(there)

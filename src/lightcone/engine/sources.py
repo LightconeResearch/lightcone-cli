@@ -20,7 +20,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from lightcone.engine import content, dataset, plan
+from lightcone.engine import content, dataset, github, plan
 from lightcone.engine.project import ProjectError
 
 
@@ -483,7 +483,7 @@ def _theirs(root: Path, name: str, file: plan.SourceFile, ids: list[str]) -> dic
         "ids": ids,
         "key": key or None,
         "git_blob": blob or None,
-        "sources": [file.commit.repository],
+        "sources": [github.without_credentials(file.commit.repository)],
         "mounts": [],
         "routes": [],
         "route_verification": None,

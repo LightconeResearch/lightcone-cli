@@ -1637,7 +1637,9 @@ def check_out(
             reason = why.get(path) or (f"its bytes are kept by {kept}, not git-annex"
                                        if kept not in (None, "git-annex") else
                                        "lc has no copy of its bytes")
-            failed[name] = f"{path} at {commit[:12]} of {url} could not be fetched: {reason}"
+            # Without the user or token the address carries, here or in git's words.
+            failed[name] = github.without_credentials(
+                f"{path} at {commit[:12]} of {url} could not be fetched: {reason}")
     return fetched, failed
 
 
