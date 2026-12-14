@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from lightcone.engine import dataset, plan, project, sources
+from lightcone.engine import dataset, plan, project, sources, worker
 from lightcone.engine.project import ProjectError
 
 
@@ -55,16 +55,17 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     """Make current results and named inputs readable, fetching any missing bytes.
 
     A named input uses the file at its declared revision. A selected result is
-    eligible when its recorded state is current or behind. A registered file
-    is read in place from a verified mount; git-annex brings anything else
-    this clone lacks into it.
+    eligible when its recorded state is current or behind; a named result
+    from a commit, when its record holds there, and it is fetched as an
+    input is. A registered file is read in place from a verified mount;
+    git-annex brings anything else this clone lacks into it.
 
     Args:
         root: The project root.
         targets: Each a result's id, an output's for its result in every
-            universe, or an input's; empty means every result. Only
-            these: what they read is not fetched with them, as a run
-            would make it.
+            universe, or an input's; empty means every result of the
+            working tree. Only these: what they read is not fetched with
+            them, as a run would make it.
 
     Returns:
         What was fetched, what was already here, and what was not fetched,
@@ -81,22 +82,40 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     # ASTRA refuses an analysis in which an input and an output share an
     # id (`AMBIGUOUS_ID`), so a target names one or the other.
     named = {name for key, task in graph.tasks.items() for name in (key, task.name)}
+    # A result from a commit is no task: what reads one gives its file there.
+    files = {
+        source.result: file for task in graph.tasks.values() for source, file in task.sources
+        if file.commit and source.result is not None
+    }
+    past = {key: {key, key.partition("#")[0]} for key in files}
     for target in targets:
-        if target not in graph.inputs and target not in named:
+        if target not in graph.inputs and target not in named.union(*past.values()):
             raise ProjectError(
                 f"no result or input matches `{target}`. Results: "
-                f"{', '.join(sorted(graph.tasks)) or 'none'}. Inputs: "
+                f"{', '.join(sorted([*graph.tasks, *past])) or 'none'}. Inputs: "
                 f"{', '.join(sorted(graph.inputs)) or 'none'}."
             )
     report.inputs = [target for target in dict.fromkeys(targets) if target in graph.inputs]
     results = [target for target in targets if target not in graph.inputs]
-    asked = set(graph.resolve(results)) if targets else set(graph.tasks)
+    asked = set(graph.resolve([t for t in results if t in named])) if targets else set(graph.tasks)
+    # What the analysis reads: each named input, and each named result
+    # from a commit, which is read, never made, and fetched as an input is
+    # where its record holds there (`worker.unreadable`).
+    read = {}
+    for name in report.inputs:
+        ref, file = graph.inputs[name]
+        read[name] = file, graph.checked.inputs.get(ref)
+    for key, names in past.items():
+        if names.intersection(results):
+            status = graph.checked.statuses[key]
+            if why := worker.unreadable(status):
+                report.failed[key] = why
+            else:
+                read[key] = files[key], status.bytes
     wanted: dict[plan.SourceFile, list[str]] = {}
     local: dict[plan.SourceFile, list[str]] = {}
     present_results = []
-    for name in report.inputs:
-        ref, file = graph.inputs[name]
-        kept = graph.checked.inputs.get(ref)
+    for name, (file, kept) in read.items():
         if kept is None or kept.state == "present":
             local.setdefault(file, []).append(name)
         elif kept.kept_by != "git-annex":

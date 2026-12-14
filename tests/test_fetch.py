@@ -6,7 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import CLUSTER_ID, DISTINCT_RESULTS, clone_of, remote_origin
+from conftest import CLUSTER_ID, DISTINCT_RESULTS, FIRST, clone_of, remote_origin, since
 
 from lightcone.engine import content, dataset, materialize
 from lightcone.engine.fetch import fetch
@@ -135,6 +135,44 @@ def test_an_input_nobody_holds_is_not_said_to_be_one_a_run_makes(
     report = fetch(second, ["catalog"])
 
     assert report.failed == {"catalog": dataset.NO_REMOTE}
+
+
+def test_fetch_brings_a_result_from_a_commit_as_it_brings_an_input(
+    analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """`previous.fit` is read, never made: fetched when named, at the
+    commit `previous` names, and never with no target."""
+    root = analysis(FIRST)
+    at = since(root)
+    clone = clone_of(root, tmp_path)
+    remote_origin(root, clone)
+    (key,) = dataset.keys(clone, [f"{at}:results/fit.txt"]).values()
+
+    assert fetch(clone, []).fetched == []
+    assert not dataset.locations(clone, [key])
+
+    report = fetch(clone, ["previous.fit"])
+
+    assert (report.fetched, report.inputs, report.ok) == (["previous.fit"], [], True)
+    assert dataset.locations(clone, [key])
+    assert fetch(clone, ["previous.fit"]).in_place == ["previous.fit"]
+    assert not dataset.status(clone)
+
+
+def test_a_result_from_a_commit_its_record_does_not_hold_at_is_not_fetched(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """`previous.fit` was never made at the commit `previous` names, so
+    nothing is built from it (STALE_INPUT), and there is nothing to fetch."""
+    root = analysis(FIRST)
+    since(root, made=False)
+
+    report = fetch(root, ["previous.fit"])
+
+    assert (report.fetched, list(report.failed)) == ([], ["previous.fit"])
+    assert "STALE_INPUT" in report.failed["previous.fit"]
+    with pytest.raises(ProjectError, match=r"Results: compare, fit, previous\.fit\."):
+        fetch(root, ["previous.fits"])
 
 
 def test_fetching_an_input_does_not_set_git_annex_up_behind_lc_inits_back(
