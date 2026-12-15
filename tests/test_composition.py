@@ -768,3 +768,41 @@ def test_the_rerun_entry_point_fetches_what_it_reads_of_another_repository(
 
     assert worker.main(["copy"]) == 0
     assert (root / "results" / "copy.txt").read_text() == "first\n"
+
+
+def test_status_lists_what_is_read_of_another_repository_as_lcs_clone_holds_it(
+    github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """As it lists a file at another commit of the project's own history:
+    by the id it is read as, a named input of it whether read or not, with
+    that repository's address, without its credentials, as its source. It
+    is to fetch until lc's clone holds its commit, then here where that
+    clone, or a repository beside it, its store in a folder say, holds its
+    bytes, as a probe reads them. Nothing is asked of that repository."""
+    spec = upstream(github, analysis, FIRST + "inputs:\n  catalog: {path: catalog.txt}\n",
+                    {"catalog.txt": "stars\n"}, store=str(tmp_path / "store"))[1]
+    at = re.findall(r'commit: "(\w+)"', spec)[0]
+    dataset._git(["config", "--global", "--add", f"url.{github.folder}/.insteadOf",
+                  "https://alice:s3cret@github.com/"], cwd=github.folder)
+    url = "https://alice:s3cret@github.com/alice/upstream"
+    root = analysis(spec.replace(UPSTREAM, url))
+    assert fetch(root, []).ok
+
+    def facts() -> dict[str, dict[str, object]]:
+        return {str(fact["path"]): fact for fact in sources.file_status(root, ())}
+
+    unread, fit = facts()[f"{at}:catalog.txt"], facts()[f"{at}:results/fit.txt"]
+    assert (unread["ids"], unread["sources"]) == (["upstream.catalog"], [UPSTREAM])
+    assert (unread["availability"], unread["verification"]) == ("fetch needed", "unverified")
+    assert (fit["ids"], fit["availability"], fit["key"]) == (["upstream.fit"], "fetch needed", None)
+    dataset.hold(root, url, at, ["results/fit.txt"])
+    shutil.rmtree(github.at("alice/upstream"))
+
+    unread, fit = facts()[f"{at}:catalog.txt"], facts()[f"{at}:results/fit.txt"]
+
+    assert not dataset.locations(dataset.clone_of(root, url), [str(fit["key"])])
+    assert (fit["availability"], fit["verification"]) == ("available locally", "annex object")
+    assert str(fit["key"]).startswith("SHA256E-") and fit["sources"] == [UPSTREAM]
+    assert (unread["availability"], unread["verification"]) == ("available locally", "git blob")
+    (asked,) = sources.file_status(root, (f"{at}:results/fit.txt",))
+    assert asked["ids"] == ["upstream.fit"]
