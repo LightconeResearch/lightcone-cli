@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,10 +19,11 @@ from typing import Any
 
 import pytest
 from click.testing import CliRunner
-from conftest import CLUSTER_ID, FIRST, SINCE, clone_of, since
+from conftest import CLUSTER_ID, FIRST, SINCE, UPSTREAM, GitHub, clone_of, since, upstream
 
 from lightcone.engine import content, dataset, materialize, plan, sources, staging
 from lightcone.engine import run as engine_run
+from lightcone.engine.fetch import fetch
 from lightcone.engine.project import (
     ProjectError,
     current_project,
@@ -723,6 +725,80 @@ def test_an_analysis_that_does_not_validate_shows_nothing_at_another_commit(
 
     assert outcome.returncode == 0, outcome.notes
     assert any(n.startswith("nothing at another commit is shown:") for n in outcome.notes)
+
+
+def test_the_probe_reads_another_repositorys_files_once_lc_fetch_brought_them(
+    github: GitHub, analysis: Any, inline: None, cluster_id: str, tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """From lc's clone of that repository, where a run gives them, under the
+    real boundary: an annexed result, and an input git keeps. A probe
+    fetches nothing, not even the commit: before ASTRA's cache holds it,
+    the probe says `lc fetch` fetches it; before lc's clone holds it,
+    nothing of it is shown and nothing is said."""
+    spec = upstream(github, analysis, FIRST + "inputs:\n  catalog: {path: catalog.txt}\n",
+                    {"catalog.txt": "stars\n"}, store=str(tmp_path / "store"))[1]
+    at = re.findall(r'commit: "(\w+)"', spec)[0]
+    root = analysis(spec)
+    given = [f"{plan.COMMITS}/{at}/{path}" for path in ("results/fit.txt", "catalog.txt")]
+
+    cold = engine_run.probe(root, ["cat", *given], cluster_id=cluster_id)
+    assert fetch(root, []).ok
+    unfetched = engine_run.probe(root, ["cat", *given], cluster_id=cluster_id)
+
+    assert (cold.returncode, unfetched.returncode) == (1, 1)
+    assert any("`lc fetch` fetches that commit" in note for note in cold.notes), cold.notes
+    assert not [note for note in unfetched.notes if at[:12] in note or "upstream" in note]
+    assert not (root / dataset.CLONES).exists()
+    assert fetch(root, ["upstream.fit"]).ok
+    clone = dataset.clone_of(root, UPSTREAM)
+    assert dataset.locations(clone, list(dataset.keys(clone, [f"{at}:results/fit.txt"]).values()))
+    capfd.readouterr()
+    outcome = engine_run.probe(root, ["cat", *given], cluster_id=cluster_id)
+    assert outcome.returncode == 0, outcome.notes
+    assert capfd.readouterr().out.splitlines()[-2:] == ["first", "stars"]
+
+
+def test_the_probe_is_granted_another_repositorys_objects_apart_from_the_projects(
+    github: GitHub, analysis: Any, inline: None, cluster_id: str, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """lc's clone of that repository is in the project's folder: one grant
+    for links into both annexes would be the whole project."""
+    from lightcone.engine import sandbox
+    from lightcone.engine.sandbox.model import Attestation
+
+    spec = upstream(github, analysis, FIRST, store=str(tmp_path / "store"))[1]
+    at = re.findall(r'commit: "(\w+)"', spec)[0]
+    root = analysis(spec)
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    mine = dataset.head(root)
+    (root / "astra.yaml").write_text(
+        spec.replace("analyses:\n", f'analyses:\n  previous: {{path: ., commit: "{mine}"}}\n')
+        + "  again:\n    type: data\n    format: txt\n    inputs: [previous.copy]\n"
+          "    recipe:\n      command: cat {inputs} > {output}\n"
+    )
+    dataset.save(root, [root / "astra.yaml"], "read the copy as it was")
+    clone = dataset.clone_of(root, UPSTREAM)
+    objects = [
+        path for place, file in ((root, f"{mine}:results/copy.txt"),
+                                 (clone, f"{at}:results/fit.txt"))
+        for path in dataset.locations(place, list(dataset.keys(place, [file]).values())).values()
+    ]
+    seen: dict[str, Any] = {}
+
+    def run(backend: Any, policy: Any, argv: Any, **kwargs: Any) -> sandbox.Outcome:
+        seen.update(read=policy.read)
+        return sandbox.Outcome(0, Attestation(mechanism="landlock", fs="declared"))
+
+    monkeypatch.setattr(sandbox, "run", run)
+
+    assert engine_run.probe(root, ["true"], cluster_id=cluster_id).returncode == 0
+
+    assert len(objects) == 2 and root.resolve() not in seen["read"]
+    for each in objects:
+        assert any(each.is_relative_to(granted) and granted.is_relative_to(root.resolve())
+                   for granted in seen["read"]), (each, seen["read"])
 
 
 def test_the_probe_works_where_no_hard_link_can_be_made(

@@ -29,11 +29,13 @@ exit status, is one it made, and is moved to the project's ``results/``.
 A file it removed is still in the project. The view is then removed,
 unless the command may still be running in it.
 
-What the analysis declares at another commit of the project's history,
-each file ``lc status --files`` lists there, is in the view where a run
-gives it (:func:`staging.give`), under ``.lightcone/commits/``, where
-this machine holds its bytes: none is fetched. An analysis that does not
-validate shows none of it, and the command runs all the same.
+What the analysis declares at another commit, each file ``lc status
+--files`` lists there, is in the view where a run gives it
+(:func:`staging.give`), under ``.lightcone/commits/``, where this machine
+holds its bytes: none is fetched. Of another repository, that is what lc's
+clone of it holds, once ``lc fetch`` or a run brought it there; before,
+nothing of it is shown. An analysis that does not validate shows none of
+it, and the command runs all the same.
 
 A container mounts this same view for registered files, or for what is
 at another commit. Otherwise it mounts the project itself, with the bytes
@@ -153,17 +155,25 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                 shutil.rmtree(holder, ignore_errors=True)
         else:
             with view(project, held, places) as shown:
-                linked = []
+                # By the repository each link leads into: lc's clone of another is
+                # in the project's folder, and one grant for both would be the project.
+                linked: dict[Path, list[str]] = {}
                 for commit, paths in at.items():
                     given, registered = staging.give(project, shown.root, commit, paths,
                                                      fetch=False)
                     notes += [note for note in given if note not in notes]
                     tree = shown.root / plan.COMMITS / commit.id
-                    linked += [os.path.realpath(tree / path) for path in paths
-                               if (tree / path).is_symlink()]
+                    home = (dataset.clone_of(project, commit.repository) if commit.repository
+                            else project)
+                    linked.setdefault(home, []).extend(
+                        os.path.realpath(tree / path) for path in paths
+                        if (tree / path).is_symlink()
+                    )
                     readonly.update({f"{plan.COMMITS}/{commit.id}/{path}": source
                                      for path, source in registered.items()})
-                shown.read += _granted(linked, places)
+                for home, links in linked.items():
+                    shown.read += _granted(links, places if home == project
+                                           else [home.resolve(), *dataset.beside(home)])
                 runtime, warnings = environments.prepare(
                     project, replace(runtime, root=shown.root, env_dir=env_dir(shown.root)),
                     identity.environment(shown.root), shown.root,
@@ -185,8 +195,10 @@ def _at_commits(project: Path, notes: list[str]) -> dict[Commit, list[str]]:
 
     Whatever its record says, as a file of the working tree is: a probe
     shows what is here, and ``lc status`` says what stands. A result never
-    made at its commit has no file there, and is left out. An analysis
-    that cannot be read gives nothing, and the note says why.
+    made at its commit has no file there, and is left out. A commit of
+    another repository is asked of lc's clone of it: one that clone does
+    not hold yet is left out, as a probe fetches nothing. An analysis that
+    cannot be read gives nothing, and the note says why.
     """
     if not (project / SPEC_FILENAME).is_file():
         return {}
@@ -199,19 +211,21 @@ def _at_commits(project: Path, notes: list[str]) -> dict[Commit, list[str]]:
         plan.SourceFile(result.places[0].file_path, result.commit) for result in analysis.results
     ]
     refs = list(dict.fromkeys(
-        (file.commit, file.path) for file in files
-        if file.commit is not None and not file.commit.repository
+        (file.commit, file.path) for file in files if file.commit is not None
     ))
-    if not refs:
-        return {}
-    found = dataset._git(
-        ["cat-file", "--batch-check=%(objectname)"], cwd=project,
-        stdin="".join(f"{commit.id}:{path}\n" for commit, path in refs),
-    )
     trees: dict[Commit, list[str]] = {}
-    for (commit, path), line in zip(refs, found.splitlines(), strict=True):
-        if not line.endswith(" missing"):
-            trees.setdefault(commit, []).append(path)
+    for repository in dict.fromkeys(commit.repository for commit, _ in refs):
+        home = dataset.clone_of(project, repository) if repository else project
+        if not (home / ".git").exists():
+            continue
+        asked = [(commit, path) for commit, path in refs if commit.repository == repository]
+        found = dataset._git(
+            ["cat-file", "--batch-check=%(objectname)"], cwd=home,
+            stdin="".join(f"{commit.id}:{path}\n" for commit, path in asked),
+        )
+        for (commit, path), line in zip(asked, found.splitlines(), strict=True):
+            if not line.endswith(" missing"):
+                trees.setdefault(commit, []).append(path)
     return trees
 
 
