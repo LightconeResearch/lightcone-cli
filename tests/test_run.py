@@ -698,6 +698,21 @@ def test_an_input_declared_at_another_commit_is_given_before_any_recipe_reads_it
     assert "stars" in capfd.readouterr().out
 
 
+def test_a_result_never_made_at_its_commit_leaves_the_probe_to_run(
+    analysis: Any, inline: None, cluster_id: str,
+) -> None:
+    """`compare` reads `previous.fit`, never made at that commit: there is
+    no file to give, and the command runs."""
+    root = analysis(FIRST)
+    at = since(root, made=False)
+
+    outcome = engine_run.probe(
+        root, ["test", "-e", f"{plan.COMMITS}/{at}/results/fit.txt"], cluster_id=cluster_id,
+    )
+
+    assert outcome.returncode == 1, outcome.notes
+
+
 def test_an_analysis_that_does_not_validate_shows_nothing_at_another_commit(
     runnable_project: Path, cluster_id: str,
 ) -> None:

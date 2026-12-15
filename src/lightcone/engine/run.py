@@ -180,7 +180,8 @@ def _at_commits(project: Path, notes: list[str]) -> dict[str, list[str]]:
     --files`` lists them, so that a probe reads what ``lc fetch`` brought.
 
     Whatever its record says, as a file of the working tree is: a probe
-    shows what is here, and ``lc status`` says what stands. An analysis
+    shows what is here, and ``lc status`` says what stands. A result never
+    made at its commit has no file there, and is left out. An analysis
     that cannot be read gives nothing, and the note says why.
     """
     if not (project / SPEC_FILENAME).is_file():
@@ -193,11 +194,19 @@ def _at_commits(project: Path, notes: list[str]) -> dict[str, list[str]]:
     files = [file for _, file in plan.named_inputs(analysis).values()] + [
         plan.SourceFile(result.places[0].file_path, result.commit) for result in analysis.results
     ]
-    trees: dict[str, set[str]] = {}
-    for file in files:
-        if file.commit is not None:
-            trees.setdefault(file.commit.id, set()).add(file.path)
-    return {commit: sorted(paths) for commit, paths in trees.items()}
+    refs = sorted({f"{file.commit.id}:{file.path}" for file in files if file.commit is not None})
+    if not refs:
+        return {}
+    found = dataset._git(
+        ["cat-file", "--batch-check=%(objectname)"], cwd=project,
+        stdin="".join(ref + "\n" for ref in refs),
+    )
+    trees: dict[str, list[str]] = {}
+    for ref, line in zip(refs, found.splitlines(), strict=True):
+        if not line.endswith(" missing"):
+            commit, _, path = ref.partition(":")
+            trees.setdefault(commit, []).append(path)
+    return trees
 
 
 def _probe(
