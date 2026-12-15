@@ -408,7 +408,7 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
         elif not key and name in historical and name in indexed:
             state, verification = "available locally", "git blob"
         elif (
-            not key and (root / name).is_file() and os.access(root / name, os.R_OK)
+            not key and os.access(root / name, os.R_OK) and (root / name).is_file()
             and not content.standin(root / name)
         ):
             state = "available locally"
