@@ -767,8 +767,9 @@ def publish(
     The store receives every annexed file of the commit, with those the analysis
     reads at other commits and those its results were made from. A file registered
     from outside the project stays with its source; one no SSH address reaches is
-    reported. --check previews this. A release copies the files, records their
-    locations and pushes both refs atomically.
+    reported. A file of another repository is left to that repository. --check
+    previews this. A release copies the files, records their locations and pushes
+    both refs atomically.
 
     When git-annex requires confirmation of an inherited store, lc shows
     where the data goes. Repeat that address with --confirm-data to publish.
