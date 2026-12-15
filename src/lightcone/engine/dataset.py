@@ -19,13 +19,17 @@ asks anyone to run a git-annex command by hand.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -1404,8 +1408,14 @@ def _annex_log(directory: Path, log: str) -> dict[str, list[str]]:
 
 #: How long a git command waits for another to let go of the index. A
 #: plain ``git add`` of a file of a few gigabytes holds it for ten
-#: seconds and more while the annex filter hashes it (measured).
+#: seconds and more while the annex filter hashes it (measured). The same
+#: wait is for ``shallow.lock``, which a fetch one commit deep holds: two
+#: runs may fetch into lc's clone of another repository at once, and one
+#: whose ``shallow`` the other changed under it is refused too (measured).
 _PATIENCE = 60.0
+
+#: What git says of a hold another git command has, which is waited out.
+_HELD = ("index.lock", "shallow.lock", "shallow file has changed since we read it")
 
 
 def _run(
@@ -1423,7 +1433,7 @@ def _run(
         proc = project._run(["git", *argv], cwd=cwd, stdin=stdin)
         if (
             proc.returncode == 0
-            or "index.lock" not in (proc.stderr or "")
+            or not any(held in (proc.stderr or "") for held in _HELD)
             or time.monotonic() > deadline
         ):
             return proc
@@ -1494,25 +1504,27 @@ PLAIN = [
 ]  # fmt: skip
 
 
-def plain_env(ambient: Mapping[str, str]) -> dict[str, str]:
-    """Give :data:`PLAIN` as environment, for every git a command runs by itself.
+def plain_env(ambient: Mapping[str, str], options: Sequence[str] = PLAIN) -> dict[str, str]:
+    """Give git options as environment, for every git a command runs by itself.
 
     Numbered after whatever configuration *ambient* already gives git that
     way: a CI's ``safe.directory``, or the address its credentials are for.
 
     Args:
         ambient: The environment the command would otherwise run in.
+        options: The options, as git takes them between ``git`` and its
+            command: :data:`PLAIN` unless given, or :func:`reaching`'s.
 
     Returns:
         The variables to add to it.
     """
     given = ambient.get("GIT_CONFIG_COUNT", "")
     first = int(given) if given.isdigit() else 0
-    options = [option.split("=", 1) for option in PLAIN[1::2]]
+    pairs = [option.split("=", 1) for option in options[1::2]]
     return {
-        "GIT_CONFIG_COUNT": str(first + len(options)),
-        **{f"GIT_CONFIG_KEY_{first + n}": key for n, (key, _) in enumerate(options)},
-        **{f"GIT_CONFIG_VALUE_{first + n}": value for n, (_, value) in enumerate(options)},
+        "GIT_CONFIG_COUNT": str(first + len(pairs)),
+        **{f"GIT_CONFIG_KEY_{first + n}": key for n, (key, _) in enumerate(pairs)},
+        **{f"GIT_CONFIG_VALUE_{first + n}": value for n, (_, value) in enumerate(pairs)},
     }
 
 
@@ -1569,3 +1581,103 @@ def locations(directory: Path, keys: Sequence[str]) -> dict[str, Path]:
         for key, name in zip(keys, asked.stdout.splitlines(), strict=True)
         if name and (path := directory / name).is_file()
     }
+
+
+# =============================================================================
+# Another repository
+# =============================================================================
+
+#: Where lc keeps its clone of each other repository an analysis reads, in
+#: the project's ignored ``.lightcone/``: nothing of them enters the
+#: project's repository. A cache: deleted, the next run that reads one
+#: makes it again. git-annex leaves its objects read-only: ``chmod -R u+w``
+#: first.
+CLONES = ".lightcone/clones"
+
+
+def clone_of(directory: Path, url: str) -> Path:
+    """Name where lc keeps its clone of the repository at *url*.
+
+    Args:
+        directory: The project root.
+        url: The other repository's address.
+
+    Returns:
+        The clone's folder, which may not be there yet.
+    """
+    return directory / CLONES / hashlib.sha256(url.encode()).hexdigest()[:12]
+
+
+def hold(directory: Path, url: str, commit: str, paths: Sequence[str]) -> bool:
+    """Have lc's clone of the repository at *url* hold *commit*, ready to give *paths*.
+
+    One clone per repository (:func:`clone_of`), whichever of its commits
+    are read, with nothing checked out. A commit is fetched there whole,
+    one commit deep, and kept by a ref of its own: ``git gc`` removes a
+    commit no ref names. git-annex is set up there as in any clone of that
+    repository, so a file at that commit is looked up, fetched and given
+    as one at a commit of the project's own history is, with this clone in
+    the project's place. That repository's ``git-annex`` branch is fetched
+    again only while the clone lacks the bytes of one of *paths*: a store
+    declared since is enabled then, as a pull brings one to a clone.
+
+    The clone is set up in a folder of its own, then moved into place:
+    two runs setting it up at once would otherwise each find the other's
+    half done. The second to finish keeps the first's.
+
+    Args:
+        directory: The project root.
+        url: The other repository's address.
+        commit: The commit read there.
+        paths: The files read at that commit, from the top of its tree.
+
+    Returns:
+        Whether the commit had to be fetched.
+
+    Raises:
+        ProjectError: If the clone lacks the commit and git cannot fetch it.
+    """
+    clone = clone_of(directory, url)
+    # Asked of its own folder: git would take a folder with none for the project's.
+    held = _git_ok(
+        [f"--git-dir={clone / '.git'}", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=directory
+    )
+    if held:
+        named = set(keys(clone, [f"{commit}:{path}" for path in paths]).values())
+        if not named - locations(clone, sorted(named)).keys():
+            return False
+    # A repository git-annex was never set up in has no such branch.
+    branch = ["fetch", "-q", "--no-tags", "--depth=1", "origin",
+              "+refs/heads/git-annex:refs/remotes/origin/git-annex"]
+    if (clone / ".git").is_dir():
+        _ask([*reaching(clone), *branch], cwd=clone)
+        enable_store(clone)
+    else:
+        clone.parent.mkdir(parents=True, exist_ok=True)
+        made = Path(tempfile.mkdtemp(prefix=".tmp-", dir=clone.parent))
+        try:
+            _git(["init", "-q"], cwd=made)
+            # git-annex commits its log there, which goes nowhere: under a name
+            # of lc's own.
+            for key, value in (("remote.origin.url", url), ("user.name", "lc"),
+                               ("user.email", "lc@localhost")):
+                _git(["config", key, value], cwd=made)
+            _ask([*reaching(made), *branch], cwd=made)
+            # What a clone keeps of where its origin is, as convergence writes it.
+            settle(made)
+            # It enables each store that repository declares, which may reach it.
+            started = _run([*reaching(made), "annex", "init", "-q"], cwd=made)
+            if started.returncode != 0:
+                raise project.ProjectError(
+                    f"git-annex could not be set up for it: {started.stderr.strip()}")
+            # Another run's, there first, is the clone.
+            with suppress(OSError):
+                made.rename(clone)
+        finally:
+            shutil.rmtree(made, ignore_errors=True)
+    if not held:
+        fetched = _run([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin",
+                        f"{commit}:refs/commits/{commit}"], cwd=clone)
+        if fetched.returncode != 0:
+            raise project.ProjectError(f"git could not fetch it: {fetched.stderr.strip()}")
+    return not held

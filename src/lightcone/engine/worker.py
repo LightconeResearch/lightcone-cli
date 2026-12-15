@@ -571,7 +571,8 @@ def main(argv: list[str]) -> int:
         # The graph — and with it the task lookup — before any converge:
         # a typo'd target must cost nothing and mask nothing, and a
         # failing sync must not bury "no result `x`" under its own error.
-        graph = plan.build(root)
+        # Online, as a run is: it fetches what its recipe reads.
+        graph = plan.build(root, offline=False)
         if (task := graph.tasks.get(argv[0])) is None:
             print(f"no result `{argv[0]}` in this project", file=sys.stderr)
             return 2

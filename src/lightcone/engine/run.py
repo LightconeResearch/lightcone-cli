@@ -52,6 +52,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from lightcone.engine import (
@@ -74,6 +75,9 @@ from lightcone.engine.project import (
     uv_prefix,
     uv_scrub_warning,
 )
+
+if TYPE_CHECKING:
+    from astra.api import Commit
 
 #: What ``OCIBackend.over`` takes.
 Over = tuple[tuple[Path, Path], ...]
@@ -154,10 +158,10 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                     given, registered = staging.give(project, shown.root, commit, paths,
                                                      fetch=False)
                     notes += [note for note in given if note not in notes]
-                    tree = shown.root / plan.COMMITS / commit
+                    tree = shown.root / plan.COMMITS / commit.id
                     linked += [os.path.realpath(tree / path) for path in paths
                                if (tree / path).is_symlink()]
-                    readonly.update({f"{plan.COMMITS}/{commit}/{path}": source
+                    readonly.update({f"{plan.COMMITS}/{commit.id}/{path}": source
                                      for path, source in registered.items()})
                 shown.read += _granted(linked, places)
                 runtime, warnings = environments.prepare(
@@ -174,7 +178,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
     return replace(outcome, notes=(*notes, *outcome.notes))
 
 
-def _at_commits(project: Path, notes: list[str]) -> dict[str, list[str]]:
+def _at_commits(project: Path, notes: list[str]) -> dict[Commit, list[str]]:
     """What the analysis declares at other commits, by commit: each input
     declared there and each result read from there, as ``lc status
     --files`` lists them, so that a probe reads what ``lc fetch`` brought.
@@ -194,17 +198,19 @@ def _at_commits(project: Path, notes: list[str]) -> dict[str, list[str]]:
     files = [file for _, file in plan.named_inputs(analysis).values()] + [
         plan.SourceFile(result.places[0].file_path, result.commit) for result in analysis.results
     ]
-    refs = sorted({f"{file.commit.id}:{file.path}" for file in files if file.commit is not None})
+    refs = list(dict.fromkeys(
+        (file.commit, file.path) for file in files
+        if file.commit is not None and not file.commit.repository
+    ))
     if not refs:
         return {}
     found = dataset._git(
         ["cat-file", "--batch-check=%(objectname)"], cwd=project,
-        stdin="".join(ref + "\n" for ref in refs),
+        stdin="".join(f"{commit.id}:{path}\n" for commit, path in refs),
     )
-    trees: dict[str, list[str]] = {}
-    for ref, line in zip(refs, found.splitlines(), strict=True):
+    trees: dict[Commit, list[str]] = {}
+    for (commit, path), line in zip(refs, found.splitlines(), strict=True):
         if not line.endswith(" missing"):
-            commit, _, path = ref.partition(":")
             trees.setdefault(commit, []).append(path)
     return trees
 

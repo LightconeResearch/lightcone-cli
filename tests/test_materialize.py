@@ -479,7 +479,6 @@ def test_a_run_asks_astra_once_however_far_a_remake_cascades(
     status = api.status
 
     def counted(path: Path, *, offline: bool) -> api.StatusReport:
-        assert offline
         asked.append(path)
         return status(path)
 

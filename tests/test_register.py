@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from astra.api import Commit
 from click.testing import CliRunner
 from conftest import CLUSTER_ID, GitHub, clone_of, remote_origin
 
@@ -230,7 +231,7 @@ def test_workers_and_reruns_verify_registered_bytes_without_fetching(
     message = dataset._git(["log", "-1", "--format=%B"], cwd=root)
     assert '"inputs": []' in message  # DataLad lets the worker supply this pin.
     with staging.take(root, dataset.head(root)) as stage:
-        warnings, in_place = staging.give(stage.project, stage.root, original, [_PATH])
+        warnings, in_place = staging.give(stage.project, stage.root, Commit(original), [_PATH])
         historical = stage.root / ".lightcone/commits" / original / _PATH
         assert not warnings and historical.samefile(exposure) and in_place[_PATH].key == key
     # Change bytes between dispatch and execution. Driver-side hashing would miss this.
