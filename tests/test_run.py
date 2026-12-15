@@ -676,6 +676,28 @@ def test_a_result_from_a_commit_is_given_whatever_its_record_says(
     assert "first" in capfd.readouterr().out
 
 
+def test_an_input_declared_at_another_commit_is_given_before_any_recipe_reads_it(
+    analysis: Any, cluster_id: str, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A probe is where a recipe that will read it is written: what
+    `lc status --files` lists at a commit, and `lc fetch` brings, is
+    there to read."""
+    root = analysis(
+        'spec_version: "0.1.0"\ninputs:\n  catalog: {path: data/catalog.txt}\n',
+        {"data/catalog.txt": "stars\n"},
+    )
+    at = dataset.head(root)
+    spec = root / "astra.yaml"
+    spec.write_text(f'spec_version: "0.1.0"\nanalyses:\n  previous: {{path: ., commit: "{at}"}}\n')
+    dataset.save(root, [spec], "declare it, and read nothing of it yet")
+    given = f"{plan.COMMITS}/{at}/data/catalog.txt"
+
+    outcome = engine_run.probe(root, ["cat", given], cluster_id=cluster_id)
+
+    assert outcome.returncode == 0, outcome.notes
+    assert "stars" in capfd.readouterr().out
+
+
 def test_an_analysis_that_does_not_validate_shows_nothing_at_another_commit(
     runnable_project: Path, cluster_id: str,
 ) -> None:
@@ -685,7 +707,7 @@ def test_an_analysis_that_does_not_validate_shows_nothing_at_another_commit(
     outcome = engine_run.probe(runnable_project, ["true"], cluster_id=cluster_id)
 
     assert outcome.returncode == 0, outcome.notes
-    assert any(n.startswith("nothing read at another commit is shown:") for n in outcome.notes)
+    assert any(n.startswith("nothing at another commit is shown:") for n in outcome.notes)
 
 
 def test_the_probe_works_where_no_hard_link_can_be_made(

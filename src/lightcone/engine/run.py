@@ -29,15 +29,15 @@ exit status, is one it made, and is moved to the project's ``results/``.
 A file it removed is still in the project. The view is then removed,
 unless the command may still be running in it.
 
-What the analysis's recipes read at another commit of the project's
-history is in the view where a run gives it (:func:`staging.give`), under
-``.lightcone/commits/``, where this machine holds its bytes: none is
-fetched. An analysis that does not validate shows none of it, and the
-command runs all the same.
+What the analysis declares at another commit of the project's history,
+each file ``lc status --files`` lists there, is in the view where a run
+gives it (:func:`staging.give`), under ``.lightcone/commits/``, where
+this machine holds its bytes: none is fetched. An analysis that does not
+validate shows none of it, and the command runs all the same.
 
 A container mounts this same view for registered files, or for what is
-read at another commit. Otherwise it mounts the project itself, with the
-bytes of each stand-in mounted over it.
+at another commit. Otherwise it mounts the project itself, with the bytes
+of each stand-in mounted over it.
 
 The environment and the boundary are those a recipe gets, so what a probe
 is denied a recipe would be.
@@ -109,7 +109,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                 f"GPU access is not supported by {runtime.runtime}; this probe runs without GPUs"
             )
         held, places, readonly = sources.working_tree(project, notes)
-        read = _read_at_commits(project, notes)
+        at = _at_commits(project, notes)
 
         def submit(runtime: container.Runtime, paths: list[Path], over: Over) -> sandbox.Outcome:
             with forwarding(client) as output:
@@ -130,7 +130,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                     notes.append("remote output forwarding did not finish before its deadline")
             return outcome
 
-        if runtime.mode == "containerized" and not readonly and not read:
+        if runtime.mode == "containerized" and not readonly and not at:
             # The project itself is mounted: a folder of the probe's own
             # names its environment, for as long as the probe uses it.
             holder = staging.fresh(project)
@@ -150,7 +150,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
         else:
             with view(project, held, places) as shown:
                 linked = []
-                for commit, paths in read.items():
+                for commit, paths in at.items():
                     given, registered = staging.give(project, shown.root, commit, paths,
                                                      fetch=False)
                     notes += [note for note in given if note not in notes]
@@ -174,9 +174,10 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
     return replace(outcome, notes=(*notes, *outcome.notes))
 
 
-def _read_at_commits(project: Path, notes: list[str]) -> dict[str, list[str]]:
-    """What the analysis's recipes read at other commits, by commit: each
-    file a run gives them, as :func:`staging.prepare` does.
+def _at_commits(project: Path, notes: list[str]) -> dict[str, list[str]]:
+    """What the analysis declares at other commits, by commit: each input
+    declared there and each result read from there, as ``lc status
+    --files`` lists them, so that a probe reads what ``lc fetch`` brought.
 
     Whatever its record says, as a file of the working tree is: a probe
     shows what is here, and ``lc status`` says what stands. An analysis
@@ -187,25 +188,15 @@ def _read_at_commits(project: Path, notes: list[str]) -> dict[str, list[str]]:
     try:
         analysis = plan.resolved(project)
     except ProjectError as error:
-        notes.append(f"nothing read at another commit is shown: {error}")
+        notes.append(f"nothing at another commit is shown: {error}")
         return {}
-    inputs = dict(plan.named_inputs(analysis).values())
-    files = {
-        result.id: plan.SourceFile(result.places[0].file_path, result.commit)
-        for result in analysis.results
-    }
+    files = [file for _, file in plan.named_inputs(analysis).values()] + [
+        plan.SourceFile(result.places[0].file_path, result.commit) for result in analysis.results
+    ]
     trees: dict[str, set[str]] = {}
-    for result in analysis.results:
-        if result.commit is not None:
-            continue
-        for source in result.inputs:
-            if source.input is not None:
-                file = inputs[source.input]
-            else:
-                assert source.result is not None
-                file = files[source.result]
-            if file.commit is not None:
-                trees.setdefault(file.commit.id, set()).add(file.path)
+    for file in files:
+        if file.commit is not None:
+            trees.setdefault(file.commit.id, set()).add(file.path)
     return {commit: sorted(paths) for commit, paths in trees.items()}
 
 

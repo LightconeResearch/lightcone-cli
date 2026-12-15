@@ -13,7 +13,8 @@ files, granted individually by the execution boundary.
 What a recipe reads at another commit of the project's history is placed
 under :data:`plan.COMMITS` in the checkout, and only that: no recipe runs
 on a commit's files, so nothing else of the commit is checked out. A
-probe's view is given the same files, from what this machine holds.
+probe's view is given each file the analysis declares at another commit
+the same way, from what this machine holds.
 
 Each task keeps its claim, its outcome and its finished result in a folder
 of its own (:func:`folder`). Fresh results stay there until the driver

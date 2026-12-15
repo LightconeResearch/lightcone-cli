@@ -234,9 +234,9 @@ def run(cluster_id: str, command: tuple[str, ...]) -> None:
     remains available after the command finishes. The command sees the project
     as it stands, uncommitted edits included, and needs no commit. It downloads
     no data: a file whose bytes this clone lacks is read where a repository on
-    this machine holds them. A file the analysis's recipes read at another
-    commit is at .lightcone/commits/<commit>/<path>, where a run gives it,
-    when the analysis validates and this machine holds its bytes. Files the
+    this machine holds them. A file the analysis declares at another commit
+    is at .lightcone/commits/<commit>/<path>, where a run gives it, when
+    the analysis validates and this machine holds its bytes. Files the
     command makes in results/ return to the project when it finishes, and
     one it removes there stays in the project. A result committed to the
     annex is read-only: remove it to write it again.
