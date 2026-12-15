@@ -335,24 +335,28 @@ def test_a_file_here_is_available_locally_whichever_tool_keeps_it_and_at_whichev
 ) -> None:
     """Whether git or git-annex keeps a file says how it is here, not
     whether: `lc status --files` gives that in `verification`. A Git LFS
-    stand-in is no file whose bytes are here."""
+    stand-in is no file whose bytes are here, nor is one this user cannot
+    read."""
     root = analysis(
         'spec_version: "0.1.0"\ninputs:\n'
         "  catalog: {path: data/catalog.txt}\n  notes: {path: notes.txt}\n",
-        {"data/catalog.txt": "stars\n", "notes.txt": "kept in git\n", "lfs.txt": _LFS},
+        {"data/catalog.txt": "stars\n", "notes.txt": "kept in git\n", "lfs.txt": _LFS,
+         "closed.txt": "theirs\n"},
     )
     at = dataset.head(root)
     spec = root / "astra.yaml"
     spec.write_text(_READS_AN_INPUT.replace("[previous.catalog]", "[previous.notes]") % at)
     dataset.save(root, [spec], "copy the notes as they were")
 
-    paths = ("data/catalog.txt", f"{at}:notes.txt", "notes.txt", "lfs.txt")
+    (root / "closed.txt").chmod(0)
+    paths = ("data/catalog.txt", f"{at}:notes.txt", "notes.txt", "lfs.txt", "closed.txt")
     facts = sources.file_status(root, paths)
 
     assert [(fact["availability"], fact["verification"]) for fact in facts] == [
         ("available locally", "annex object"),
         ("available locally", "git blob"),
         ("available locally", "indexed git blob"),
+        ("unavailable here", "unverified"),
         ("unavailable here", "unverified"),
     ]
 
