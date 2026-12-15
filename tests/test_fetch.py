@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from conftest import CLUSTER_ID, DISTINCT_RESULTS, FIRST, clone_of, remote_origin, since
+from conftest import (
+    CLUSTER_ID,
+    DISTINCT_RESULTS,
+    FIRST,
+    UPSTREAM,
+    GitHub,
+    clone_of,
+    remote_origin,
+    since,
+    upstream,
+)
 
 from lightcone.engine import content, dataset, materialize
 from lightcone.engine.fetch import fetch
@@ -173,6 +185,69 @@ def test_a_result_from_a_commit_its_record_does_not_hold_at_is_not_fetched(
     assert "STALE_INPUT" in report.failed["previous.fit"]
     with pytest.raises(ProjectError, match=r"Results: compare, fit, previous\.fit\."):
         fetch(root, ["previous.fits"])
+
+
+#: Two inputs of another repository's analysis, both its one file.
+_CATALOGS = ('spec_version: "0.1.0"\ninputs:\n  catalog: {path: catalog.txt}\n'
+             '  stars: {path: catalog.txt}\n')
+
+
+def test_an_input_of_another_repository_is_fetched_when_named(
+    github: GitHub, analysis: Callable[..., Path], inline: None
+) -> None:
+    """Into lc's clone of that repository: one git keeps is fetched with
+    its commit, and here once that clone holds it. With no target, nothing
+    of it is fetched."""
+    producer, reads = upstream(github, analysis, _CATALOGS, {"catalog.txt": "stars\n"})
+    root = analysis(reads.replace("[upstream.fit]", "[upstream.catalog]"))
+
+    assert fetch(root, []).ok and not (root / dataset.CLONES).exists()
+    report = fetch(root, ["upstream.catalog", "upstream.stars"])
+
+    assert report.ok, report.failed
+    assert report.fetched == report.inputs == ["upstream.catalog", "upstream.stars"]
+    held = dataset._git(["show", f"{dataset.head(producer)}:catalog.txt"],
+                        cwd=dataset.clone_of(root, UPSTREAM))
+    assert held == "stars\n"
+    assert fetch(root, ["upstream.catalog"]).present == ["upstream.catalog"]
+
+
+def test_a_result_of_another_repository_is_fetched_from_its_store_when_named(
+    github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path
+) -> None:
+    """`upstream.fit` is read, never made: fetched into lc's clone of that
+    repository, as a result from a commit of the project's own history is
+    into the project, and read where it is after that."""
+    root = analysis(upstream(github, analysis, FIRST, store=str(tmp_path / "store"))[1])
+    at = re.findall(r'commit: "(\w+)"', (root / "astra.yaml").read_text())[0]
+
+    report = fetch(root, ["upstream.fit"])
+
+    assert (report.fetched, report.ok) == (["upstream.fit"], True), report.failed
+    clone = dataset.clone_of(root, UPSTREAM)
+    (key,) = dataset.keys(clone, [f"{at}:results/fit.txt"]).values()
+    assert dataset.locations(clone, [key])
+    assert fetch(root, ["upstream.fit"]).in_place == ["upstream.fit"]
+    assert not dataset.status(root)
+
+
+def test_an_input_of_another_repository_needs_no_committer(
+    github: GitHub, analysis: Callable[..., Path], inline: None
+) -> None:
+    """git-annex is set up in lc's clone, where its log goes nowhere, under
+    a name of lc's own."""
+    _, reads = upstream(github, analysis, _CATALOGS, {"catalog.txt": "stars\n"})
+    root = analysis(reads.replace("[upstream.fit]", "[upstream.catalog]"))
+    for key in ("user.email", "user.name"):
+        dataset._git(["config", "--unset", key], cwd=root)
+    config = Path(os.environ["GIT_CONFIG_GLOBAL"])
+    config.write_text(config.read_text().replace("\tname = Test\n\temail = t@example.com\n",
+                                                 "\tuseConfigOnly = true\n"))
+    assert not dataset._git_ok(["var", "GIT_COMMITTER_IDENT"], cwd=root)
+
+    report = fetch(root, ["upstream.catalog"])
+
+    assert report.fetched == ["upstream.catalog"], report.failed
 
 
 def test_fetching_an_input_does_not_set_git_annex_up_behind_lc_inits_back(

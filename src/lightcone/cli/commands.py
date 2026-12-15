@@ -634,7 +634,8 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     """Make selected results and named inputs available on this machine.
 
     A registered file verified in its mounted archive is available in place.
-    Anything else this clone lacks is brought into it.
+    Anything else this clone lacks is brought into it, or, of another
+    repository, into lc's clone of that repository.
 
     A clone, or a pull, holds each result as a small stand-in for its
     bytes until they are fetched; `lc status` marks those results
