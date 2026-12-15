@@ -236,10 +236,10 @@ def run(cluster_id: str, command: tuple[str, ...]) -> None:
     no data: a file whose bytes this clone lacks is read where a repository on
     this machine holds them. A file the analysis's recipes read at another
     commit is at .lightcone/commits/<commit>/<path>, where a run gives it,
-    when this machine holds its bytes. Files the command makes in results/
-    return to the project when it finishes, and one it removes there stays
-    in the project. A result committed to the annex is read-only: remove it
-    to write it again.
+    when the analysis validates and this machine holds its bytes. Files the
+    command makes in results/ return to the project when it finishes, and
+    one it removes there stays in the project. A result committed to the
+    annex is read-only: remove it to write it again.
     """
     from lightcone.engine import run as engine_run
     from lightcone.engine.project import declared_project
