@@ -566,6 +566,25 @@ def test_a_recipe_that_leaves_a_link_fails(
     assert not _recorded(root)
 
 
+def test_the_shell_init_bash_env_names_does_not_run_before_a_recipe(
+    root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A non-interactive bash sources `$BASH_ENV` before its `-c` string,
+    and a site with environment-modules exports one from its login init:
+    undeclared host code would run before every recipe, free to rewrite
+    `PATH` or `LD_LIBRARY_PATH`. Unconfined, nothing else stops it."""
+    monkeypatch.setattr(sandbox, "detect", Unavailable)
+    ran = tmp_path / "site-init-ran"
+    init = tmp_path / "site-init.sh"
+    init.write_text(f"touch {ran}\n")
+    monkeypatch.setenv("BASH_ENV", str(init))
+
+    _make(root, "first#baseline")
+
+    assert (root / _FIRST).read_text() == "one\n"
+    assert not ran.exists()
+
+
 def test_a_recipe_that_changes_what_it_reads_is_not_recorded(root: Path) -> None:
     """Its record would name bytes that no longer exist: what a recipe
     reads has to be what it read when it ends."""
