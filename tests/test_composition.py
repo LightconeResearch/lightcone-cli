@@ -500,7 +500,6 @@ def test_a_file_of_another_repository_is_read_as_git_holds_it_whatever_this_mach
     assert (root / "results" / "copy.txt").read_text() == "kept in git\n"
 
 
-
 def test_a_result_git_annex_keeps_at_another_repositorys_commit_is_fetched_from_its_store(
     github: GitHub, analysis: Callable[..., Path], inline: None, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
