@@ -25,8 +25,8 @@ classifiers = [
 
 # Pin the runner API and matching specification for wheel installs and DataLad reruns.
 dependencies = [
-    "astra-tools==0.3.0rc5",
-    "astra-spec==0.1.0rc3",
+    "astra-tools==0.3.0",
+    "astra-spec==0.1.0",
     "click>=8.0",
     "rich>=13.0",
     # 10.20250721 is the last release with a manylinux_2_17_x86_64 wheel for RHEL 8.
