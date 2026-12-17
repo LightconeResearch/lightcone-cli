@@ -741,10 +741,13 @@ def test_the_probe_reads_another_repositorys_files_once_lc_fetch_brought_them(
     at = re.findall(r'commit: "(\w+)"', spec)[0]
     root = analysis(spec)
     given = [f"{plan.COMMITS}/{at}/{path}" for path in ("results/fit.txt", "catalog.txt")]
+    # 1 where neither is there, with any coreutils: `cat` of two missing
+    # files exits 2 with uutils 0.10 (Ubuntu 26.04), 1 with GNU's.
+    either = ["test", "-e", given[0], "-o", "-e", given[1]]
 
-    cold = engine_run.probe(root, ["cat", *given], cluster_id=cluster_id)
+    cold = engine_run.probe(root, either, cluster_id=cluster_id)
     assert fetch(root, []).ok
-    unfetched = engine_run.probe(root, ["cat", *given], cluster_id=cluster_id)
+    unfetched = engine_run.probe(root, either, cluster_id=cluster_id)
 
     assert (cold.returncode, unfetched.returncode) == (1, 1)
     assert any("`lc fetch` fetches that commit" in note for note in cold.notes), cold.notes
