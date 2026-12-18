@@ -12,7 +12,9 @@ files, granted individually by the execution boundary.
 
 What a recipe reads at another commit of the project's history is placed
 under :data:`plan.COMMITS` in the checkout, and only that: no recipe runs
-on a commit's files, so nothing else of the commit is checked out.
+on a commit's files, so nothing else of the commit is checked out. A
+probe's view is given each file the analysis declares at another commit
+the same way, from what this machine holds.
 
 Each task keeps its claim, its outcome and its finished result in a folder
 of its own (:func:`folder`). Fresh results stay there until the driver
@@ -43,7 +45,7 @@ import hashlib
 import os
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -180,7 +182,7 @@ def prepare(
     warnings, here = fill(stage, sorted(read))
     at = {}
     for commit, paths in trees.items():
-        more, at[commit] = give(stage, commit, sorted(paths))
+        more, at[commit] = give(stage.project, stage.root, commit, sorted(paths))
         warnings += more
     in_place = {
         file: source for file in files
@@ -245,7 +247,7 @@ def fill(stage: Stage, paths: Sequence[str]) -> tuple[list[str], dict[str, sourc
 
 
 def give(
-    stage: Stage, commit: str, paths: Sequence[str],
+    project: Path, root: Path, commit: str, paths: Sequence[str], *, fetch: bool = True,
 ) -> tuple[list[str], dict[str, sources.LocalFile]]:
     """Place the files a run reads at another commit where ASTRA names them.
 
@@ -255,9 +257,14 @@ def give(
     project's index untouched.
 
     Args:
-        stage: The run's checkout.
+        project: The researcher's project.
+        root: The run's checkout, or a probe's view.
         commit: A commit of the project's history.
         paths: The files read there, from the top of its tree.
+        fetch: Whether to fetch what this machine lacks, and resolve each
+            registered file now, as a run does. A probe does neither: it
+            is given an object where a repository here holds it, and no
+            other, and resolves a registered file as its command starts.
 
     Returns:
         Fetch failures, for the driver to report while independent tasks
@@ -267,14 +274,14 @@ def give(
         ProjectError: If git cannot write a file of it. ASTRA has read the
             commit and found each declared file there before a run starts.
     """
-    tree = stage.root / plan.COMMITS / commit
+    tree = root / plan.COMMITS / commit
     named = (
-        dataset.keys(stage.project, [f"{commit}:{path}" for path in paths])
-        if dataset.is_annexed(stage.project) else {}
+        dataset.keys(project, [f"{commit}:{path}" for path in paths])
+        if dataset.is_annexed(project) else {}
     )
     annexed = {path: key for path in paths if (key := named.get(f"{commit}:{path}"))}
     # By key: a path at another commit may name another key in the working tree.
-    locations, warnings, in_place = _objects(stage.project, annexed, by_key=True)
+    locations, warnings, in_place = _objects(project, annexed, by_key=True, fetch=fetch)
     for path, key in annexed.items():
         if key in locations:
             (tree / path).parent.mkdir(parents=True, exist_ok=True)
@@ -285,7 +292,7 @@ def give(
         written = dataset._run(
             [*dataset.PLAIN, "--literal-pathspecs", f"--work-tree={tree}", "restore",
              f"--source={commit}", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            cwd=stage.project, stdin="".join(f"{path}\0" for path in kept),
+            cwd=project, stdin="".join(f"{path}\0" for path in kept),
         )  # fmt: skip
         if written.returncode != 0:
             raise ProjectError(f"git could not give {commit}'s files: {written.stderr.strip()}")
@@ -293,7 +300,7 @@ def give(
 
 
 def _objects(
-    root: Path, wanted: Mapping[str, str], *, by_key: bool,
+    root: Path, wanted: Mapping[str, str], *, by_key: bool, fetch: bool = True,
 ) -> tuple[dict[str, Path], list[str], dict[str, sources.LocalFile]]:
     """Locate pins for this revision. Only an explicit fetch transfers registered inputs.
 
@@ -301,6 +308,10 @@ def _objects(
         root: The researcher's project.
         wanted: Each file, by path → its key.
         by_key: Fetch what is absent by key, not by its path in the working tree.
+        fetch: Whether to fetch what this clone lacks and resolve each
+            registered file, or, as a probe, to read what a repository
+            beside the clone holds where it is and leave registered files
+            to its command (``in_place``).
 
     Returns:
         Each key's file, a failure for each file not fetched, and each
@@ -312,6 +323,8 @@ def _objects(
     locations: dict[str, Path] = {}
     absent = []
     for key, source in local.items():
+        if source.external and not fetch:
+            continue
         if source.external:
             try:
                 locations[key] = source.resolve()
@@ -319,6 +332,9 @@ def _objects(
                 warnings.append(str(error))
         elif source.here is not None:
             locations[key] = source.here
+        elif not fetch:
+            with suppress(ProjectError):
+                locations[key] = source.resolve()
         else:
             absent.append(key)
     in_place = {path: local[key] for path, key in wanted.items() if local[key].external}

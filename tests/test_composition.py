@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 from conftest import CLUSTER_ID, FIRST, clone_of, since
 
-from lightcone.engine import dataset, plan, staging, templates, worker
+from lightcone.engine import dataset, plan, sources, staging, templates, worker
 from lightcone.engine import materialize as engine
 from lightcone.engine.project import ProjectError, child_env
 
@@ -309,7 +309,7 @@ def test_a_new_run_does_not_read_what_a_leftover_run_was_given(
     dataset.save(root, [spec], "copy the catalog as it was")
     assert engine.materialize(root, [], cluster_id=CLUSTER_ID).ok
     leftover = staging.take(root, dataset.head(root))
-    staging.give(leftover, at, ["data/catalog.txt"])
+    staging.give(root, leftover.root, at, ["data/catalog.txt"])
     cached = leftover.root / plan.COMMITS / at / "data/catalog.txt"
     cached.unlink()  # never edit an annex object in place
     cached.write_text("tampered\n")
@@ -322,6 +322,49 @@ def test_a_new_run_does_not_read_what_a_leftover_run_was_given(
     assert (root / "results" / "copy.txt").read_text() == "stars\n"
     assert cached.read_text() == "tampered\n"
     leftover.close()
+
+
+_LFS = (
+    "version https://git-lfs.github.com/spec/v1\n"
+    f"oid sha256:{'0' * 64}\nsize 12\n"
+)
+
+
+def test_a_file_here_is_available_locally_whichever_tool_keeps_it_and_at_whichever_commit(
+    analysis: Callable[..., Path], inline: None
+) -> None:
+    """Whether git or git-annex keeps a file says how it is here, not
+    whether: `lc status --files` gives that in `verification`. A Git LFS
+    stand-in is no file whose bytes are here, nor is one this user cannot
+    read, or one in a folder they cannot enter."""
+    root = analysis(
+        'spec_version: "0.1.0"\ninputs:\n'
+        "  catalog: {path: data/catalog.txt}\n  notes: {path: notes.txt}\n",
+        {"data/catalog.txt": "stars\n", "notes.txt": "kept in git\n", "lfs.txt": _LFS,
+         "closed.txt": "theirs\n", "closed/theirs.txt": "theirs\n"},
+    )
+    at = dataset.head(root)
+    spec = root / "astra.yaml"
+    spec.write_text(_READS_AN_INPUT.replace("[previous.catalog]", "[previous.notes]") % at)
+    dataset.save(root, [spec], "copy the notes as they were")
+
+    (root / "closed.txt").chmod(0)
+    (root / "closed").chmod(0o600)
+    paths = (
+        "data/catalog.txt", f"{at}:notes.txt", "notes.txt", "lfs.txt", "closed.txt",
+        "closed/theirs.txt",
+    )
+    facts = sources.file_status(root, paths)
+    (root / "closed").chmod(0o700)
+
+    assert [(fact["availability"], fact["verification"]) for fact in facts] == [
+        ("available locally", "annex object"),
+        ("available locally", "git blob"),
+        ("available locally", "indexed git blob"),
+        ("unavailable here", "unverified"),
+        ("unavailable here", "unverified"),
+        ("unavailable here", "unverified"),
+    ]
 
 
 def test_a_bytes_free_clone_gives_the_tree_of_a_past_commit_from_what_it_fetches(

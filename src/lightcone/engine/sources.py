@@ -406,9 +406,12 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
         if key in objects:
             state, verification = "available locally", "annex object"
         elif not key and name in historical and name in indexed:
-            state, verification = "available in Git history", "git blob"
-        elif not key and (root / name).is_file():
-            state = "working tree"
+            state, verification = "available locally", "git blob"
+        elif (
+            not key and os.access(root / name, os.R_OK) and (root / name).is_file()
+            and not content.standin(root / name)
+        ):
+            state = "available locally"
             verification = "indexed git blob" if name in indexed else "unpinned"
         else:
             state, verification = ("fetch needed" if routes else "unavailable here"), "unverified"
