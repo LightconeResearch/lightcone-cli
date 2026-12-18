@@ -914,7 +914,7 @@ def test_only_the_lookup_can_blame_the_target(
     "no output <x>"."""
     monkeypatch.chdir(root)
 
-    def explode(_: Path) -> None:
+    def explode(_: Path, **__: object) -> None:
         raise KeyError("something inside the resolver")
 
     monkeypatch.setattr(worker.plan, "build", explode)

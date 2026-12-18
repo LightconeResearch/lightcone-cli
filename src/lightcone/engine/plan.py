@@ -18,10 +18,13 @@ to: the project's or a sub-analysis it declares by path. Each such
 analysis is inside the project's folder, so whatever a run reads or
 writes of the working tree is there, and nowhere else. A result from a
 commit is no task: it is read, never built, as its record at that commit
-gives it. Whatever a recipe reads at another commit of the project's own
-history, a run places under :data:`COMMITS`, and ASTRA's command names it
-there. ASTRA enforces the repository boundary and read-only commits; lc
-refuses remote repositories, whose storage is outside this project.
+gives it. Whatever a recipe reads at another commit, of the project's own
+history or of another repository, a run places under :data:`COMMITS`, and
+ASTRA's command names it there. ASTRA enforces the repository boundary and
+read-only commits, and reads another repository's commit from its own
+cache. A verb that transfers bytes lets it fetch one the cache lacks,
+running git itself, in lc's process (:func:`asking_astra`); every other
+verb asks it offline.
 
 Nothing here schedules anything. ASTRA lists each result after every
 result it reads, and the graph keeps that order, which is all ``--check``
@@ -30,15 +33,17 @@ needs; at execution time ordering is Dask's job.
 
 from __future__ import annotations
 
+import os
 import posixpath
+import threading
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from lightcone.engine import dataset, identity
+from lightcone.engine import dataset, github, identity, project
 from lightcone.engine.content import Digest
 from lightcone.engine.project import SPEC_FILENAME, ProjectError
 
@@ -55,8 +60,10 @@ ResultId = str
 #: its path in that commit.
 COMMITS = ".lightcone/commits"
 
-_FOREIGN = ("the analysis `{}` is declared from another repository, and lc reads other "
-            "commits from the project's own history only.")
+#: ASTRA's git reads lc's environment, which :func:`asking_astra` sets for
+#: one question at a time: two threads asking at once would each put back
+#: what the other set.
+_ASKING = threading.Lock()
 
 #: Of what ASTRA notes for an author, the two a run would silently live
 #: with: an output nothing plans, and a command that runs code from outside
@@ -273,7 +280,9 @@ def inspect(
         root: The project root.
         warnings: Receives lock advisories and notes from ASTRA.
         targets: Results to include with their dependencies. Empty selects every result.
-        enable_remotes: Enable declared read remotes for a command that may transfer content.
+        enable_remotes: Enable declared read remotes, and let ASTRA fetch
+            another repository's commit its cache lacks, for a command that
+            may transfer content.
     """
     scan = identity.scan_lock(root)
     if scan.refusals:
@@ -307,33 +316,46 @@ def inspect(
         dataset.populate(root)
         if enable_remotes:
             dataset.enable_store(root)
-    graph = build(root)
+    graph = build(root, offline=not enable_remotes)
     warnings.extend(graph.notes)
     if targets:
         graph = graph.closure(graph.resolve(list(targets)))
     return graph, environment
 
 
-def resolved(root: Path) -> ResolvedAnalysis:
-    """Resolve local and historical declarations without contacting a remote."""
+def resolved(root: Path, *, offline: bool = True) -> ResolvedAnalysis:
+    """Resolve the analysis, with what it reads at other commits.
+
+    Args:
+        root: The project root.
+        offline: Read another repository's commit only from ASTRA's cache,
+            as every verb but those that transfer bytes does.
+    """
     from astra import api
 
-    with asking_astra(root):
-        analysis = api.resolve(root, commits=COMMITS, offline=True)
-    if elsewhere := sorted(
-        each.key for each in analysis.analyses if each.commit and each.commit.repository
-    ):
-        raise ProjectError(_FOREIGN.format(elsewhere[0]))
-    return analysis
+    with asking_astra(root, offline=offline):
+        return api.resolve(root, commits=COMMITS, offline=offline)
 
 
-def checked(root: Path) -> tuple[ResolvedAnalysis, StatusReport]:
-    """Resolve the analysis and ask ASTRA's checker about the same commit, offline."""
+def checked(root: Path, *, offline: bool = True) -> tuple[ResolvedAnalysis, StatusReport]:
+    """Resolve the analysis and ask ASTRA's checker about the same commit.
+
+    Where the analysis declares another repository, what the checker says
+    may name its address: it is taken without the credentials that address
+    carries, so that nothing lc shows of it, a warning or
+    ``lc status --json``, carries them.
+
+    Args:
+        root: The project root.
+        offline: As :func:`resolved`.
+    """
     from astra import api
 
-    analysis = resolved(root)
-    with asking_astra(root):
-        report = api.status(root, offline=True)
+    analysis = resolved(root, offline=offline)
+    with asking_astra(root, offline=offline):
+        report: StatusReport = api.status(root, offline=offline)
+    if any(each.commit and each.commit.repository for each in analysis.analyses):
+        report = _shown(report)
     if report.head != analysis.head:
         # The statuses are of another commit's results than the ones resolved.
         raise ProjectError(
@@ -341,6 +363,21 @@ def checked(root: Path) -> tuple[ResolvedAnalysis, StatusReport]:
             "reading the analysis. Run again."
         )
     return analysis, report
+
+
+def _shown(value: Any) -> Any:
+    """*value*, each string it holds without the credentials an address may
+    carry: ASTRA's model, walked as its own ``to_json`` walks it."""
+    if isinstance(value, str):
+        return github.without_credentials(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return replace(value, **{each.name: _shown(getattr(value, each.name))
+                                 for each in fields(value) if each.init})
+    if isinstance(value, Mapping):
+        return {key: _shown(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_shown(item) for item in value)
+    return value
 
 
 def named_inputs(analysis: ResolvedAnalysis) -> dict[str, tuple[str, SourceFile]]:
@@ -352,22 +389,22 @@ def named_inputs(analysis: ResolvedAnalysis) -> dict[str, tuple[str, SourceFile]
     }
 
 
-def build(root: Path) -> Graph:
+def build(root: Path, *, offline: bool = True) -> Graph:
     """Read a project's analysis into a graph of tasks.
 
     Args:
         root: The project root.
+        offline: As :func:`resolved`.
 
     Returns:
         One task per result of the working tree, each after the tasks it
         reads, with ASTRA's checker's report and the notes a run reports.
 
     Raises:
-        ProjectError: If there is no analysis, ASTRA finds it invalid, an
-            analysis is declared from another repository, or the repository
-            moved between ASTRA's two answers.
+        ProjectError: If there is no analysis, ASTRA finds it invalid, or
+            the repository moved between ASTRA's two answers.
     """
-    analysis, report = checked(root)
+    analysis, report = checked(root, offline=offline)
     outputs = {
         output.ref: (each.folder, output) for each in analysis.analyses for output in each.outputs
     }
@@ -418,15 +455,26 @@ def build(root: Path) -> Graph:
 
 
 @contextmanager
-def asking_astra(root: Path) -> Iterator[None]:
+def asking_astra(root: Path, *, offline: bool = True) -> Iterator[None]:
     """Turn what ASTRA raises about a project into a ``ProjectError``.
 
     One place, because every question lc puts to ASTRA can fail the same
     ways, and each must reach the user as the same clean refusal rather
-    than as another package's traceback.
+    than as another package's traceback, without the credentials an
+    address may carry.
+
+    Offline, ASTRA reads another repository's commit only from its cache,
+    and says one it lacks cannot be fetched: the refusal adds that
+    ``lc fetch`` fetches it. Online, ASTRA fetches it, running git itself,
+    in lc's process: for as long as it is asked, that git reaches a remote
+    as every tool lc runs does (:func:`dataset.reaching`) and waits on no
+    one (:func:`~lightcone.engine.project.child_env`). The environment is
+    the process's: one thread asks at a time, and each variable set for
+    ASTRA is put back afterwards.
 
     Args:
         root: The project root, for naming a missing analysis.
+        offline: Whether ASTRA is asked offline (:func:`resolved`).
 
     Raises:
         ProjectError: If there is no analysis, ASTRA finds it invalid, or
@@ -436,34 +484,45 @@ def asking_astra(root: Path) -> Iterator[None]:
 
     if not (root / SPEC_FILENAME).is_file():
         raise ProjectError(f"{root}: no {SPEC_FILENAME} — there is no analysis to materialize.")
-    try:
-        yield
-    except api.InvalidAnalysisError as e:
-        for diagnostic in e.report.diagnostics:
-            # Offline, ASTRA reports this on the project's own declaration that
-            # a URL is on the way through: of that analysis, or of one it leads
-            # to. A commit of the project's own history this clone lacks is
-            # `COMMIT_NOT_FOUND`, in ASTRA's own words below.
-            parent, _, name = (diagnostic.location.pointer or "").rpartition("/")
-            if diagnostic.code == "REMOTE_UNREACHABLE" and parent == "/analyses":
-                raise ProjectError(
-                    f"the analysis `{name}` is declared from another repository, or "
-                    "leads to one that is, and lc reads other commits from the project's own "
-                    "history only."
-                ) from e
-        # In ASTRA's own words: one line per broken rule, placed in its file.
-        listed = "\n".join(
-            f"  {d.location.file}:{d.location.line or 0}:{d.location.column or 0} "
-            f"{d.code} {d.message}"
-            for d in e.report.diagnostics
-            if d.level == "error"
-        )
-        raise ProjectError(
-            f"{root / SPEC_FILENAME} does not validate, so there is nothing to materialize "
-            f"from it:\n{listed}"
-        ) from e
-    except (api.NoAnalysisError, api.GitError, api.CacheError, OSError) as e:
-        raise ProjectError(str(e)) from e
+    with nullcontext() if offline else _ASKING:
+        given = {} if offline else {
+            **{key: value for key, value in project.child_env().items()
+               if os.environ.get(key) != value},
+            **dataset.plain_env(os.environ, dataset.reaching(root)),
+        }
+        before = {key: os.environ.get(key) for key in given}
+        os.environ.update(given)
+        try:
+            yield
+        except api.InvalidAnalysisError as e:
+            # In ASTRA's own words: one line per broken rule, placed in its file.
+            listed = "\n".join(
+                f"  {d.location.file}:{d.location.line or 0}:{d.location.column or 0} "
+                f"{d.code} {d.message}"
+                for d in e.report.diagnostics
+                if d.level == "error"
+            )
+            # Offline, ASTRA says so on the project's own declaration of the
+            # analysis a URL is on the way to: of that analysis, or of one it
+            # leads to.
+            if offline and any(
+                d.code == "REMOTE_UNREACHABLE"
+                and (d.location.pointer or "").rpartition("/")[0] == "/analyses"
+                for d in e.report.diagnostics
+            ):
+                listed += "\nThis verb fetches nothing: `lc fetch` fetches that commit."
+            raise ProjectError(
+                f"{root / SPEC_FILENAME} does not validate, so there is nothing to materialize "
+                f"from it:\n{github.without_credentials(listed)}"
+            ) from e
+        except (api.NoAnalysisError, api.GitError, api.CacheError, OSError) as e:
+            raise ProjectError(github.without_credentials(str(e))) from e
+        finally:
+            for key, value in before.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 def declared_path(root: Path, path: Path) -> str:

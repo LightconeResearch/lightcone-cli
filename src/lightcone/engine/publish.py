@@ -29,10 +29,11 @@ versions, with the files the analysis reads at commits it declares in
 this repository and those its results were made from. A registered file
 is not sent: a clone reads it from its source, by SSH or HTTPS, and one
 that only this machine reaches, from a folder no SSH address names, is
-said. It sends no tag and no other branch, deletes nothing anywhere, and
-merges nothing: where GitHub's branch has commits this clone lacks, it
-refuses. GitHub shows that branch first, never git-annex's log, in a
-repository lc creates.
+said. A file of another repository is that repository's to publish:
+nothing of it is sent, and nothing there is asked. It sends no tag and
+no other branch, deletes nothing anywhere, and merges nothing: where
+GitHub's branch has commits this clone lacks, it refuses. GitHub shows
+that branch first, never git-annex's log, in a repository lc creates.
 """
 
 from __future__ import annotations
@@ -797,7 +798,8 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
     commits it declares and those its results were made from, followed
     to the commit each result's record names. A result goes only where
     its bytes are its record's. A file registered from a source outside
-    the project stays there, and one no SSH address reaches is said.
+    the project stays there, and one no SSH address reaches is said. A
+    file of another repository, a result or an input, is not followed.
 
     Returns:
         Each file → its key, and each file → ``result``, ``input``,
@@ -831,6 +833,10 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                 if item.id in seen:
                     continue
                 seen.add(item.id)
+                if item.commit and item.commit.repository:
+                    # Its bytes, and what they were made from, are that
+                    # repository's publication's to send.
+                    continue
                 path = item.places[0].file_path
                 found = status.statuses[item.id]
                 if not revision or item.commit:
@@ -847,6 +853,8 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                         pending.append(source.result)
                         continue
                     file = inputs[source.input]
+                    if file.commit and file.commit.repository:
+                        continue
                     at = file.commit.id if file.commit else revision
                     name = f"{at}:{file.path}" if at else file.path
                     if at:

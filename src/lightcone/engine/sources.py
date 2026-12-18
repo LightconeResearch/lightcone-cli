@@ -20,7 +20,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from lightcone.engine import content, dataset, plan
+from lightcone.engine import content, dataset, github, plan
 from lightcone.engine.project import ProjectError
 
 
@@ -344,21 +344,29 @@ def working_tree(
 
 
 def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
-    """Describe the indexed files, source addresses and local readability without hashing."""
+    """Describe the indexed files, source addresses and local readability without hashing.
+
+    A file at a commit is looked up in the repository that holds the commit:
+    the project, or lc's clone of another repository. That clone has no
+    index, and nothing is asked of the repository it is a clone of.
+    """
     analysis = plan.resolved(root)
     ids: dict[str, list[str]] = {}
-    historical: set[str] = set()
+    # Each file at a commit → the address of the other repository it is of, if any.
+    historical: dict[str, str | None] = {}
     for name, (_, file) in plan.named_inputs(analysis).items():
         ids.setdefault(file.qualified, []).append(name)
         if file.commit:
-            historical.add(file.qualified)
+            historical[file.qualified] = file.commit.repository
     for result in analysis.results:
         path = plan.SourceFile(result.places[0].file_path, result.commit).qualified
         ids.setdefault(path, []).append(result.id)
         if result.commit:
-            historical.add(path)
+            historical[path] = result.commit.repository
     if paths:
-        historical.intersection_update(paths)
+        historical = {name: url for name, url in historical.items() if name in paths}
+    homes = {name: dataset.clone_of(root, url) if url else root
+             for name, url in historical.items()}
     annex: dict[str, str] = {}
     if dataset.is_annexed(root):
         if paths:
@@ -366,23 +374,18 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             annex = {ref[1:]: key for ref, key in indexed_keys.items()}
         else:
             annex = dataset.annexed(root)
-        annex.update(dataset.keys(root, sorted(historical)))
-    pins_by_key = pins(root, annex.values())
-    names = list(
-        dict.fromkeys(
-            paths or (*ids, *(name for name, key in annex.items() if pins_by_key[key].registered))
-        )
-    )
     indexed = {}
     listed = dataset._git(["--literal-pathspecs", "ls-files", "-s", "-z", "--", *paths], cwd=root)
     for entry in filter(None, listed.split("\0")):
         head, _, name = entry.partition("\t")
         indexed[name] = head.split()[1]
-    if historical:
-        refs = sorted(historical)
+    for home in dict.fromkeys(homes.values()):
+        if not home.is_dir():
+            continue  # lc has no clone of that repository yet.
+        refs = sorted(name for name, at in homes.items() if at == home)
         blobs = dataset._git(
             ["cat-file", "--batch-check=%(objectname)"],
-            cwd=root,
+            cwd=home,
             stdin="".join(ref + "\n" for ref in refs),
         )
         indexed.update(
@@ -390,20 +393,34 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             for ref, blob in zip(refs, blobs.splitlines(), strict=True)
             if not blob.endswith(" missing")
         )
-    notes: list[str] = []
-    stores = _annex_objects(
-        [root, *dataset.beside(root)], (annex[name] for name in names if name in annex), notes,
+        if dataset.is_annexed(home):
+            annex.update(dataset.keys(home, [ref for ref in refs if ref in indexed]))
+    ours = {name: key for name, key in annex.items() if not historical.get(name)}
+    pins_by_key = pins(root, ours.values())
+    names = list(
+        dict.fromkeys(
+            paths or (*ids, *(name for name, key in ours.items() if pins_by_key[key].registered))
+        )
     )
-    objects = {key for store in stores for key in store}
+    notes: list[str] = []
+    objects: dict[Path, set[str]] = {}
+    for home in dict.fromkeys([root, *homes.values()]):
+        wanted = [annex[name] for name in names if name in annex and homes.get(name, root) == home]
+        if home == root or wanted:
+            stores = _annex_objects([home, *dataset.beside(home)], wanted, notes)
+            objects[home] = {key for store in stores for key in store}
     facts: list[dict[str, object]] = []
     for name in names:
         if name not in ids and name not in indexed:
             raise ProjectError(f"no declared or staged file at {name}")
         key = annex.get(name, "")
-        pin = pins_by_key.get(key)
-        routes = [url for r in pin.routes for url in r.addresses] if pin else []
+        if repository := historical.get(name):
+            pin, routes = None, [github.without_credentials(repository)]
+        else:
+            pin = pins_by_key.get(key)
+            routes = [url for r in pin.routes for url in r.addresses] if pin else []
         mounts = pin.mounts if pin else ()
-        if key in objects:
+        if key in objects.get(homes.get(name, root), ()):
             state, verification = "available locally", "annex object"
         elif not key and name in historical and name in indexed:
             state, verification = "available locally", "git blob"
@@ -447,3 +464,4 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             }
         )
     return facts
+

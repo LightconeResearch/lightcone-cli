@@ -3,7 +3,8 @@
 Selection follows the shared project plan. A registered file verified where it is,
 and a file at another commit whose object the clone holds, satisfy a request in place.
 Git-annex brings the rest into the clone, by project path or historical key, even from
-a repository beside it: otherwise the working tree would keep its stand-in.
+a repository beside it: otherwise the working tree would keep its stand-in. A file of
+another repository is fetched the same way into lc's clone of that repository.
 """
 
 from __future__ import annotations
@@ -11,10 +12,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from lightcone.engine import dataset, plan, project, sources, worker
+from lightcone.engine import dataset, github, plan, project, sources, worker
 from lightcone.engine.project import ProjectError
+
+if TYPE_CHECKING:
+    from astra.api import Commit
 
 
 @dataclass
@@ -58,7 +62,10 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     eligible when its recorded state is current or behind; a named result
     from a commit, when its record holds there, and it is fetched as an
     input is. A registered file is read in place from a verified mount;
-    git-annex brings anything else this clone lacks into it.
+    git-annex brings anything else this clone lacks into it. A file of
+    another repository is fetched into lc's clone of that repository, with
+    its commit, where that clone lacks it (:func:`dataset.hold`): one git
+    keeps comes with its commit.
 
     Args:
         root: The project root.
@@ -114,14 +121,20 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
                 read[key] = files[key], status.bytes
     wanted: dict[plan.SourceFile, list[str]] = {}
     local: dict[plan.SourceFile, list[str]] = {}
+    # Of another repository, by commit: what ASTRA finds here, and what not.
+    theirs: dict[Commit, tuple[dict[plan.SourceFile, list[str]],
+                               dict[plan.SourceFile, list[str]]]] = {}
     present_results = []
     for name, (file, kept) in read.items():
+        here, absent = local, wanted
+        if file.commit and file.commit.repository:
+            here, absent = theirs.setdefault(file.commit, ({}, {}))
         if kept is None or kept.state == "present":
-            local.setdefault(file, []).append(name)
+            here.setdefault(file, []).append(name)
         elif kept.kept_by != "git-annex":
             report.failed[name] = f"its bytes are kept by {kept.kept_by}, not git-annex"
         else:
-            wanted.setdefault(file, []).append(name)
+            absent.setdefault(file, []).append(name)
     for found in plan.classify_tasks(root, graph, environment):
         name, held = found.task.id, found.status.bytes
         if name not in asked:
@@ -137,6 +150,23 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
             wanted.setdefault(file, []).append(name)
 
     _retrieve(root, local, wanted, report)
+    for commit, (here, absent) in theirs.items():
+        assert commit.repository is not None
+        try:
+            fetched = dataset.hold(root, commit.repository, commit.id,
+                                   [file.path for file in (*here, *absent)])
+        except ProjectError as error:
+            why = github.without_credentials(f"{commit.repository} at {commit.id[:12]}: {error}")
+            report.failed.update(
+                (name, why) for names in (*here.values(), *absent.values()) for name in names
+            )
+            continue
+        before = len(report.present)
+        _retrieve(dataset.clone_of(root, commit.repository), here, absent, report)
+        if fetched:
+            # What git keeps there came with its commit, which lc's clone lacked.
+            report.fetched += report.present[before:]
+            del report.present[before:]
     report.present.extend(present_results)
     return report
 
