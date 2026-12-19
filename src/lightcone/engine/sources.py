@@ -20,7 +20,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from lightcone.engine import content, dataset, plan
+from lightcone.engine import content, dataset, github, plan
 from lightcone.engine.project import ProjectError
 
 
@@ -69,25 +69,16 @@ def remember(marker: Path, digest: str) -> None:
 
 @dataclass(frozen=True)
 class Route:
-    """The addresses of one read remote. Git-annex checks presence per remote."""
+    """The addresses of one read remote, as the project declares them."""
 
     remote: str
     addresses: tuple[str, ...]
-    # git-annex keeps a previously enabled remote at its old address until verified.
-    effective: bool = True
-
-    def check(self, root: Path, key: str) -> str:
-        """Ask git-annex whether this remote can supply the key."""
-        if not self.effective:
-            return f"this clone has not verified the advertised address for {self.remote}"
-        return dataset.present(root, key, self.remote)[1]
 
 
 @dataclass(frozen=True)
 class Pin:
     """Sources recorded for one exact key, including local-only registrations."""
 
-    key: str
     origins: tuple[str, ...]
     mounts: tuple[Path, ...]
     routes: tuple[Route, ...]
@@ -155,7 +146,6 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
     if not wanted:
         return {}
     declared = dataset._declared(root, automatic=False)
-    here = dataset._configured(root)
     archived = archives(dataset.readers(root))
     directories = {archive.name: archive.uuid for archive in archived}
     mounted = {archive.name: folder for archive in archived if (folder := archive.folder)}
@@ -205,15 +195,13 @@ def pins(root: Path, keys: Iterable[str]) -> dict[str, Pin]:
             if address and (
                 address.startswith("https://") or dataset.ssh_location(address)
             ):
-                local = here.get(remote, {})
-                active = local.get("annex-rsyncurl") or local.get("url")
-                routes.append(Route(remote, (address,), active == address))
+                routes.append(Route(remote, (address,)))
         # git-annex checks the web remote as a whole. Any of its URLs can supply the key.
         urls = tuple(dict.fromkeys(url for copy in found for url in copy.get("urls", [])
                                   if url.startswith("https://")))
         if urls:
             routes.append(Route("web", urls))
-        result[key] = Pin(key, tuple(origins), tuple(dict.fromkeys(mounts)), tuple(routes))
+        result[key] = Pin(tuple(origins), tuple(dict.fromkeys(mounts)), tuple(routes))
     return result
 
 
@@ -356,21 +344,29 @@ def working_tree(
 
 
 def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
-    """Describe the indexed files, source addresses and local readability without hashing."""
+    """Describe the indexed files, source addresses and local readability without hashing.
+
+    A file at a commit is looked up in the repository that holds the commit:
+    the project, or lc's clone of another repository. That clone has no
+    index, and nothing is asked of the repository it is a clone of.
+    """
     analysis = plan.resolved(root)
     ids: dict[str, list[str]] = {}
-    historical: set[str] = set()
+    # Each file at a commit → the address of the other repository it is of, if any.
+    historical: dict[str, str | None] = {}
     for name, (_, file) in plan.named_inputs(analysis).items():
         ids.setdefault(file.qualified, []).append(name)
         if file.commit:
-            historical.add(file.qualified)
+            historical[file.qualified] = file.commit.repository
     for result in analysis.results:
         path = plan.SourceFile(result.places[0].file_path, result.commit).qualified
         ids.setdefault(path, []).append(result.id)
         if result.commit:
-            historical.add(path)
+            historical[path] = result.commit.repository
     if paths:
-        historical.intersection_update(paths)
+        historical = {name: url for name, url in historical.items() if name in paths}
+    homes = {name: dataset.clone_of(root, url) if url else root
+             for name, url in historical.items()}
     annex: dict[str, str] = {}
     if dataset.is_annexed(root):
         if paths:
@@ -378,23 +374,18 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             annex = {ref[1:]: key for ref, key in indexed_keys.items()}
         else:
             annex = dataset.annexed(root)
-        annex.update(dataset.keys(root, sorted(historical)))
-    pins_by_key = pins(root, annex.values())
-    names = list(
-        dict.fromkeys(
-            paths or (*ids, *(name for name, key in annex.items() if pins_by_key[key].registered))
-        )
-    )
     indexed = {}
     listed = dataset._git(["--literal-pathspecs", "ls-files", "-s", "-z", "--", *paths], cwd=root)
     for entry in filter(None, listed.split("\0")):
         head, _, name = entry.partition("\t")
         indexed[name] = head.split()[1]
-    if historical:
-        refs = sorted(historical)
+    for home in dict.fromkeys(homes.values()):
+        if not home.is_dir():
+            continue  # lc has no clone of that repository yet.
+        refs = sorted(name for name, at in homes.items() if at == home)
         blobs = dataset._git(
             ["cat-file", "--batch-check=%(objectname)"],
-            cwd=root,
+            cwd=home,
             stdin="".join(ref + "\n" for ref in refs),
         )
         indexed.update(
@@ -402,25 +393,42 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             for ref, blob in zip(refs, blobs.splitlines(), strict=True)
             if not blob.endswith(" missing")
         )
-    notes: list[str] = []
-    stores = _annex_objects(
-        [root, *dataset.beside(root)], (annex[name] for name in names if name in annex), notes,
+        if dataset.is_annexed(home):
+            annex.update(dataset.keys(home, [ref for ref in refs if ref in indexed]))
+    ours = {name: key for name, key in annex.items() if not historical.get(name)}
+    pins_by_key = pins(root, ours.values())
+    names = list(
+        dict.fromkeys(
+            paths or (*ids, *(name for name, key in ours.items() if pins_by_key[key].registered))
+        )
     )
-    objects = {key for store in stores for key in store}
+    notes: list[str] = []
+    objects: dict[Path, set[str]] = {}
+    for home in dict.fromkeys([root, *homes.values()]):
+        wanted = [annex[name] for name in names if name in annex and homes.get(name, root) == home]
+        if home == root or wanted:
+            stores = _annex_objects([home, *dataset.beside(home)], wanted, notes)
+            objects[home] = {key for store in stores for key in store}
     facts: list[dict[str, object]] = []
     for name in names:
         if name not in ids and name not in indexed:
             raise ProjectError(f"no declared or staged file at {name}")
         key = annex.get(name, "")
-        pin = pins_by_key.get(key)
-        routes = [url for r in pin.routes for url in r.addresses] if pin else []
+        if repository := historical.get(name):
+            pin, routes = None, [github.without_credentials(repository)]
+        else:
+            pin = pins_by_key.get(key)
+            routes = [url for r in pin.routes for url in r.addresses] if pin else []
         mounts = pin.mounts if pin else ()
-        if key in objects:
+        if key in objects.get(homes.get(name, root), ()):
             state, verification = "available locally", "annex object"
         elif not key and name in historical and name in indexed:
-            state, verification = "available in Git history", "git blob"
-        elif not key and (root / name).is_file():
-            state = "working tree"
+            state, verification = "available locally", "git blob"
+        elif (
+            not key and os.access(root / name, os.R_OK) and (root / name).is_file()
+            and not content.standin(root / name)
+        ):
+            state = "available locally"
             verification = "indexed git blob" if name in indexed else "unpinned"
         else:
             state, verification = ("fetch needed" if routes else "unavailable here"), "unverified"
@@ -456,3 +464,4 @@ def file_status(root: Path, paths: tuple[str, ...]) -> list[dict[str, object]]:
             }
         )
     return facts
+

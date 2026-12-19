@@ -3,7 +3,8 @@
 Selection follows the shared project plan. A registered file verified where it is,
 and a file at another commit whose object the clone holds, satisfy a request in place.
 Git-annex brings the rest into the clone, by project path or historical key, even from
-a repository beside it: otherwise the working tree would keep its stand-in.
+a repository beside it: otherwise the working tree would keep its stand-in. A file of
+another repository is fetched the same way into lc's clone of that repository.
 """
 
 from __future__ import annotations
@@ -11,10 +12,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from lightcone.engine import dataset, plan, project, sources
+from lightcone.engine import dataset, github, plan, project, sources, worker
 from lightcone.engine.project import ProjectError
+
+if TYPE_CHECKING:
+    from astra.api import Commit
 
 
 @dataclass
@@ -55,16 +59,20 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     """Make current results and named inputs readable, fetching any missing bytes.
 
     A named input uses the file at its declared revision. A selected result is
-    eligible when its recorded state is current or behind. A registered file
-    is read in place from a verified mount; git-annex brings anything else
-    this clone lacks into it.
+    eligible when its recorded state is current or behind; a named result
+    from a commit, when its record holds there, and it is fetched as an
+    input is. A registered file is read in place from a verified mount;
+    git-annex brings anything else this clone lacks into it. A file of
+    another repository is fetched into lc's clone of that repository, with
+    its commit, where that clone lacks it (:func:`dataset.hold`): one git
+    keeps comes with its commit.
 
     Args:
         root: The project root.
         targets: Each a result's id, an output's for its result in every
-            universe, or an input's; empty means every result. Only
-            these: what they read is not fetched with them, as a run
-            would make it.
+            universe, or an input's; empty means every result of the
+            working tree. Only these: what they read is not fetched with
+            them, as a run would make it.
 
     Returns:
         What was fetched, what was already here, and what was not fetched,
@@ -81,28 +89,52 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
     # ASTRA refuses an analysis in which an input and an output share an
     # id (`AMBIGUOUS_ID`), so a target names one or the other.
     named = {name for key, task in graph.tasks.items() for name in (key, task.name)}
+    # A result from a commit is no task: what reads one gives its file there.
+    files = {
+        source.result: file for task in graph.tasks.values() for source, file in task.sources
+        if file.commit and source.result is not None
+    }
+    past = {key: {key, key.partition("#")[0]} for key in files}
     for target in targets:
-        if target not in graph.inputs and target not in named:
+        if target not in graph.inputs and target not in named.union(*past.values()):
             raise ProjectError(
                 f"no result or input matches `{target}`. Results: "
-                f"{', '.join(sorted(graph.tasks)) or 'none'}. Inputs: "
+                f"{', '.join(sorted([*graph.tasks, *past])) or 'none'}. Inputs: "
                 f"{', '.join(sorted(graph.inputs)) or 'none'}."
             )
     report.inputs = [target for target in dict.fromkeys(targets) if target in graph.inputs]
     results = [target for target in targets if target not in graph.inputs]
-    asked = set(graph.resolve(results)) if targets else set(graph.tasks)
-    wanted: dict[plan.SourceFile, list[str]] = {}
-    local: dict[plan.SourceFile, list[str]] = {}
-    present_results = []
+    asked = set(graph.resolve([t for t in results if t in named])) if targets else set(graph.tasks)
+    # What the analysis reads: each named input, and each named result
+    # from a commit, which is read, never made, and fetched as an input is
+    # where its record holds there (`worker.unreadable`).
+    read = {}
     for name in report.inputs:
         ref, file = graph.inputs[name]
-        kept = graph.checked.inputs.get(ref)
+        read[name] = file, graph.checked.inputs.get(ref)
+    for key, names in past.items():
+        if names.intersection(results):
+            status = graph.checked.statuses[key]
+            if why := worker.unreadable(status):
+                report.failed[key] = why
+            else:
+                read[key] = files[key], status.bytes
+    wanted: dict[plan.SourceFile, list[str]] = {}
+    local: dict[plan.SourceFile, list[str]] = {}
+    # Of another repository, by commit: what ASTRA finds here, and what not.
+    theirs: dict[Commit, tuple[dict[plan.SourceFile, list[str]],
+                               dict[plan.SourceFile, list[str]]]] = {}
+    present_results = []
+    for name, (file, kept) in read.items():
+        here, absent = local, wanted
+        if file.commit and file.commit.repository:
+            here, absent = theirs.setdefault(file.commit, ({}, {}))
         if kept is None or kept.state == "present":
-            local.setdefault(file, []).append(name)
+            here.setdefault(file, []).append(name)
         elif kept.kept_by != "git-annex":
             report.failed[name] = f"its bytes are kept by {kept.kept_by}, not git-annex"
         else:
-            wanted.setdefault(file, []).append(name)
+            absent.setdefault(file, []).append(name)
     for found in plan.classify_tasks(root, graph, environment):
         name, held = found.task.id, found.status.bytes
         if name not in asked:
@@ -118,6 +150,23 @@ def fetch(root: Path, targets: Sequence[str]) -> FetchReport:
             wanted.setdefault(file, []).append(name)
 
     _retrieve(root, local, wanted, report)
+    for commit, (here, absent) in theirs.items():
+        assert commit.repository is not None
+        try:
+            fetched = dataset.hold(root, commit.repository, commit.id,
+                                   [file.path for file in (*here, *absent)])
+        except ProjectError as error:
+            why = github.without_credentials(f"{commit.repository} at {commit.id[:12]}: {error}")
+            report.failed.update(
+                (name, why) for names in (*here.values(), *absent.values()) for name in names
+            )
+            continue
+        before = len(report.present)
+        _retrieve(dataset.clone_of(root, commit.repository), here, absent, report)
+        if fetched:
+            # What git keeps there came with its commit, which lc's clone lacked.
+            report.fetched += report.present[before:]
+            del report.present[before:]
     report.present.extend(present_results)
     return report
 

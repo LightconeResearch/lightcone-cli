@@ -11,13 +11,15 @@ cluster then does.
 
 from __future__ import annotations
 
+import re
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from conftest import CLUSTER_ID, FIRST, GitHub, clone_of, since
+from conftest import CLUSTER_ID, FIRST, UPSTREAM, GitHub, clone_of, since, upstream
 
 from lightcone.engine import dataset, materialize, project, publish
 from lightcone.engine import github as engine_github
@@ -242,7 +244,7 @@ def test_a_log_someone_else_published_is_fetched_before_anything_is_sent(
     published: Path, store: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """It says what is in the store already, and the push then goes at once."""
-    assert publish.publish(_join(tmp_path), confirm=store).confirmed
+    assert publish.publish(_join(tmp_path), confirm=store).ok
     _remake(published)
     connections = _connections(monkeypatch)
 
@@ -325,6 +327,48 @@ def test_a_clone_from_github_learns_the_store_and_fetches_from_it(
     assert _config(clone, "remote.origin.datalad-publish-depends") == dataset.STORE
 
 
+def test_the_projects_own_data_goes_to_the_store_and_a_clone_fetches_it(
+    github: GitHub, analysis: Callable[..., Path], inline: None, store: str, tmp_path: Path
+) -> None:
+    """A file the project put in `data/` is the project's, as its results
+    are: no source outside it holds the bytes, so the store does, and so
+    for an annexed file nothing reads."""
+    catalog, notes = "data/catalog.csv", "data/notes.txt"
+    root = _scaffolded(
+        analysis(_SPEC.replace(_CATALOG, catalog), {catalog: "catalog v1\n", notes: "notes\n"})
+    )
+    assert {catalog, notes} <= dataset.annexed(root, "HEAD").keys()
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+
+    report = publish.publish(root, _URL, visibility="private", data=store)
+
+    assert report.ok and report.published and not report.warnings, report.as_dict()
+    assert report.sent == {_FIT: "result", _SUMMARY: "result", catalog: "input", notes: "file"}
+    clone = _join(tmp_path)
+    fetched = fetch(clone, ["catalog"])
+    assert fetched.fetched == ["catalog"] and fetched.ok
+    assert (clone / catalog).read_text() == "catalog v1\n"
+
+
+def test_data_whose_bytes_are_nowhere_keeps_the_commits_back(
+    published: Path, github: GitHub, store: str, tmp_path: Path
+) -> None:
+    """A clone that never fetched a file the project added cannot publish
+    a commit naming it: no other clone could fetch it either."""
+    clone = _join(tmp_path)
+    added = clone / "data/extra.csv"
+    added.write_text("extra\n")
+    dataset.save(clone, [added], "more data")
+    key = dataset.annexed(clone, "HEAD")["data/extra.csv"]
+    dataset._git(["annex", "drop", "--force", "--key", key], cwd=clone)
+    before = _heads(github)
+
+    report = publish.publish(clone, confirm=store)
+
+    assert not report.ok and "neither this clone nor the store" in report.failed["data/extra.csv"]
+    assert _heads(github) == before
+
+
 def test_a_clone_that_has_yet_to_reach_the_store_takes_nothing_for_lost(
     published: Path, store: str, tmp_path: Path
 ) -> None:
@@ -345,15 +389,18 @@ def test_a_clone_that_has_yet_to_reach_the_store_takes_nothing_for_lost(
     assert fetch(clone, ["fit"]).fetched == ["fit"]
 
 
-def test_a_clone_does_not_publish_to_a_store_it_has_not_confirmed(
+def test_a_clone_follows_git_annex_store_verification(
     published: Path, store: str, tmp_path: Path, github: GitHub
 ) -> None:
-    """Where the bytes go is said by whoever can push to the repository:
-    lc shows it, and sends there only once the user has repeated it."""
+    """Only git-annex releases that mark a store unconfirmed require confirmation."""
     clone = _join(tmp_path)
     _remake(clone)
-    before = _heads(github)
+    if not _config(clone, f"remote.{dataset.STORE}.annex-verified"):
+        report = publish.publish(clone)
+        assert report.ok and report.sent and not report.confirmed
+        return
 
+    before = _heads(github)
     with pytest.raises(ProjectError) as refused:
         publish.publish(clone)
     assert f"lc publish --confirm-data {store}" in str(refused.value)
@@ -373,11 +420,15 @@ def test_a_clone_that_confirms_the_store_publishes_and_the_first_takes_it_in(
     clone = _join(tmp_path)
     _remake(clone)
 
+    key = f"remote.{dataset.STORE}.annex-verified"
+    automatic = _config(clone, key) == "automatic"
     report = publish.publish(clone, confirm=store)
 
-    assert report.ok and report.published and report.confirmed
+    assert report.ok and report.published
+    assert report.confirmed == automatic
     assert report.sent == {_FIT: "result", _SUMMARY: "result"}
-    assert _config(clone, f"remote.{dataset.STORE}.annex-verified") == "verified"
+    if automatic:
+        assert _config(clone, key) == "verified"
     assert publish.publish(clone).ok  # confirmed once, for good
 
     dataset._git(["pull", "-q", "--ff-only"], cwd=published)
@@ -394,6 +445,8 @@ def test_lc_confirms_no_declaration_but_the_one_it_writes_for_that_place(
     configuration says: a declaration that names another place than the
     one the user repeated is not confirmed."""
     clone = _join(tmp_path)
+    if not _config(clone, f"remote.{dataset.STORE}.annex-verified"):
+        pytest.skip("git-annex does not verify remote declarations")
     _remake(clone)
     dataset._git(["config", f"remote.{dataset.STORE}.url", "/somewhere/else"], cwd=clone)
 
@@ -433,12 +486,11 @@ def test_a_store_declared_by_hand_under_another_name_is_the_projects_store(
     assert [(r.state, r.unfetched, r.remotes) for r in found] == [("ok", True, ["shared"])] * 2
     assert fetch(clone, []).fetched == ["fit", "summary"]
     _remake(clone)
-    with pytest.raises(ProjectError) as refused:
-        publish.publish(clone)
-    assert f"lc publish --confirm-data {store}" in str(refused.value)
-    confirmed = publish.publish(clone, confirm=store)
-    assert confirmed.ok and confirmed.published and confirmed.confirmed
-    assert _config(clone, "remote.shared.annex-verified") == "verified"
+    if _config(clone, "remote.shared.annex-verified") == "automatic":
+        with pytest.raises(ProjectError) as refused:
+            publish.publish(clone)
+        assert f"lc publish --confirm-data {store}" in str(refused.value)
+    assert publish.publish(clone, confirm=store).published
 
 
 def test_a_store_of_a_kind_lc_does_not_publish_to_is_not_given_a_second(
@@ -497,7 +549,7 @@ def test_status_names_a_new_store_offline_and_fetch_enables_it(
     assert remotes == [["origin", dataset.STORE]] * 2
     assert not dataset.stores(colleague)
     assert fetch(colleague, []).ok
-    assert _config(colleague, f"remote.{dataset.STORE}.annex-verified") == "automatic"
+    assert dataset.stores(colleague)
 
 
 # =============================================================================
@@ -670,22 +722,6 @@ def test_a_clone_git_annex_was_never_set_up_in_is_sent_to_lc_init(
 
     with pytest.raises(ProjectError, match="`lc init` sets it up"):
         publish.publish(clone)
-
-
-def test_an_older_git_annex_which_would_send_unconfirmed_is_refused(
-    published: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real = project._run
-
-    def older(argv: list[str], **kwargs: object) -> object:
-        if argv == ["git", "annex", "version", "--raw"]:
-            return MagicMock(returncode=0, stdout="10.20260717-g698698a3c")
-        return real(argv, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(project, "_run", older)
-
-    with pytest.raises(ProjectError, match="10.20261026 or later"):
-        publish.publish(published)
 
 
 # =============================================================================
@@ -886,6 +922,49 @@ def test_what_the_analysis_reads_at_a_commit_it_declares_is_sent_too(
     assert all("core.sshCommand=ssh -o BatchMode=yes" in argv for argv in fetched)
 
 
+def test_a_reader_of_another_repository_publishes_nothing_of_it(
+    github: GitHub, analysis: Callable[..., Path], inline: None, store: str, tmp_path: Path,
+) -> None:
+    """Neither its branch nor git-annex's carries anything of that
+    repository, of its store or of lc's clone of it, and no byte of that
+    store is sent."""
+    theirs = str(tmp_path / "theirs")
+    producer, reads = upstream(github, analysis, FIRST, store=theirs)
+    at = re.findall(r'commit: "(\w+)"', reads)[0]
+    root = _scaffolded(analysis(reads))
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    ids = [dataset._git(["config", "annex.uuid"], cwd=place).strip()
+           for place in (producer, Path(theirs), dataset.clone_of(root, UPSTREAM))]
+
+    report = publish.publish(root, _URL, visibility="private", data=store)
+
+    assert report.ok, (report.failed, report.warnings)
+    assert set(report.sent) == {"results/copy.txt"}
+    ours = github.at("alice/analysis")
+    assert not [uuid for uuid in ids if uuid in dataset._git(["log", "-p", "git-annex"], cwd=ours)]
+    assert not dataset._git_ok(["cat-file", "-e", f"{at}^{{commit}}"], cwd=ours)
+
+
+def test_what_the_analysis_reads_of_another_repository_is_left_to_it(
+    github: GitHub, analysis: Callable[..., Path], inline: None, store: str,
+) -> None:
+    """A result or an input of it: nothing of it is sent, nothing there is
+    asked, and the commit the branch lacks refuses nothing."""
+    reported = FIRST.replace("type: data", "type: report")
+    _, reads = upstream(github, analysis, reported + "inputs:\n  catalog: {path: catalog.txt}\n",
+                        {"catalog.txt": "stars\n"})
+    root = _scaffolded(analysis(reads.replace("[upstream.fit]",
+                                              "[upstream.fit, upstream.catalog]")))
+    assert materialize.materialize(root, [], cluster_id=CLUSTER_ID).ok
+    shutil.rmtree(github.at("alice/upstream"))
+
+    report = publish.publish(root, _URL, visibility="private", data=store)
+
+    assert report.ok, (report.failed, report.warnings)
+    assert set(report.sent) == {"results/copy.txt"}
+    assert _heads(github)["main"] == dataset.head(root)
+
+
 def test_a_release_requires_a_readable_committed_analysis(
     published: Path, github: GitHub
 ) -> None:
@@ -920,7 +999,7 @@ def test_someone_publishing_in_between_only_costs_a_second_push(
     """GitHub refuses git-annex's log when another clone sent its own
     since: theirs is taken in, never overwritten, and the push tried again."""
     clone = _join(tmp_path)
-    assert publish.publish(clone, confirm=store).confirmed
+    assert publish.publish(clone, confirm=store).ok
     _remake(published)
     real, raced = project._run, []
 

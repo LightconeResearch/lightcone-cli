@@ -234,9 +234,12 @@ def run(cluster_id: str, command: tuple[str, ...]) -> None:
     remains available after the command finishes. The command sees the project
     as it stands, uncommitted edits included, and needs no commit. It downloads
     no data: a file whose bytes this clone lacks is read where a repository on
-    this machine holds them. Files the command makes in results/ return to the
-    project when it finishes, and one it removes there stays in the project. A
-    result committed to the annex is read-only: remove it to write it again.
+    this machine holds them. A file the analysis declares at another commit
+    is at .lightcone/commits/<commit>/<path>, where a run gives it, when
+    the analysis validates and this machine holds its bytes. Files the
+    command makes in results/ return to the project when it finishes, and
+    one it removes there stays in the project. A result committed to the
+    annex is read-only: remove it to write it again.
     """
     from lightcone.engine import run as engine_run
     from lightcone.engine.project import declared_project
@@ -525,9 +528,11 @@ def status(as_json: bool, files: bool, paths: tuple[str, ...]) -> None:
     `lc publish` that puts it there. Once it is, what of it is published
     is `lc publish --check`'s to say.
 
-    Reads only. It runs nothing, fetches nothing, commits nothing, does not
-    mind an unclean tree, and always exits 0 — a state is not a failure.
-    Use `lc materialize --check` for a gate that exits nonzero.
+    Reads only. It runs nothing, fetches nothing, commits nothing, and does
+    not mind an unclean tree. A state is not a failure: it exits 0 whatever
+    state the results are in, and 1 only where it cannot read the project,
+    such as an analysis that does not validate. Use `lc materialize --check`
+    for a gate that exits nonzero.
     """
     from lightcone.engine import materialize as engine
     from lightcone.engine.project import current_project, declared_project
@@ -629,7 +634,8 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     """Make selected results and named inputs available on this machine.
 
     A registered file verified in its mounted archive is available in place.
-    Anything else this clone lacks is brought into it.
+    Anything else this clone lacks is brought into it, or, of another
+    repository, into lc's clone of that repository.
 
     A clone, or a pull, holds each result as a small stand-in for its
     bytes until they are fetched; `lc status` marks those results
@@ -638,7 +644,9 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     fetched: what a remote holds of it is not what the analysis asks for,
     and `lc materialize` makes it again. A target is a result's id
     (`fit#baseline`), an output's id (`fit`) for its result in every
-    universe, or an input's id (`catalog`); with none, every result.
+    universe, or an input's id (`catalog`); with none, every result the
+    working tree makes. A result read from a commit (`previous.fit`) is
+    fetched as an input is, where its record holds at that commit.
 
     Nothing is made or committed, and no cluster is used. Exits 1 if
     something named could not be fetched. A result that no remote holds
@@ -728,7 +736,7 @@ def fetch(targets: tuple[str, ...], as_json: bool) -> None:
     metavar="WHERE",
     help=(
         "Confirm, once for this clone, that WHERE is where the project's data goes. "
-        "Asked of a clone that did not choose it."
+        "Used when git-annex requires confirmation."
     ),
 )
 @click.option(
@@ -752,18 +760,21 @@ def publish(
     check_only: bool,
     as_json: bool,
 ) -> None:
-    """Publish the committed analysis to GitHub and its annexed outputs to the store.
+    """Publish the committed analysis to GitHub and its annexed files to the store.
 
     Supply github.com/OWNER/NAME for a first publication. Choose --private or --public
-    to create the repository and --data to declare a store for annexed outputs.
+    to create the repository and --data to declare a store for its annexed files.
 
-    Every rebuild input must travel in Git or have a reachable annex remote. --check
-    previews the committed dependency graph, including historical pins. A release
-    copies generated content, records its locations and pushes both refs atomically.
+    The store receives every annexed file of the commit, with those the analysis
+    reads at other commits and those its results were made from. A file registered
+    from outside the project stays with its source; one no SSH address reaches is
+    reported. A file of another repository is left to that repository. --check
+    previews this. A release copies the files, records their locations and pushes
+    both refs atomically.
 
-    A clone that did not choose the store confirms it once before it
-    publishes, with --confirm-data: lc shows where the data goes and
-    never confirms it by itself. Reading needs no confirmation.
+    When git-annex requires confirmation of an inherited store, lc shows
+    where the data goes. Repeat that address with --confirm-data to publish.
+    Older git-annex releases can send data without asking.
 
     Uncommitted changes are not published. Nothing is ever deleted, no
     tag or other branch is sent, and nothing is merged: where GitHub has
@@ -850,13 +861,13 @@ def _render_materialize_output(
 
 
 def _counted(files: dict[str, str]) -> str:
-    """Count the generated results and container images in a publication."""
+    """Count the results, inputs, images and other files in a publication."""
     tally: dict[str, int] = {}
     for kind in files.values():
         tally[kind] = tally.get(kind, 0) + 1
     return ", ".join(
         f"{count} {kind}{'s' if count > 1 else ''}"
-        for kind in ("result", "image")
+        for kind in ("result", "input", "image", "file")
         if (count := tally.get(kind))
     )
 
@@ -871,12 +882,6 @@ def _render_publish_output(report: PublishReport, *, dry_run: bool) -> None:
 
     target, store = report.target, escape(report.store)
     lines = []
-    for path, checked in report.inputs.items():
-        if checked.reachable:
-            lines.append(f"  {_DONE} {escape(path)}  {escape(checked.key)}"
-                         f"  required by {escape(', '.join(checked.results))}")
-            lines.extend(f"      {escape(remote)}  {escape(' or '.join(addresses))}"
-                         for remote, addresses in checked.reachable.items())
     if report.created:
         lines.append(f"  {_DONE} created  {target}, {report.visibility}")
     if report.declared:

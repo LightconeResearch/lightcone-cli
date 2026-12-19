@@ -29,8 +29,17 @@ exit status, is one it made, and is moved to the project's ``results/``.
 A file it removed is still in the project. The view is then removed,
 unless the command may still be running in it.
 
-A container mounts this same view for registered files. Otherwise it mounts
-the project itself, with the bytes of each stand-in mounted over it.
+What the analysis declares at another commit, each file ``lc status
+--files`` lists there, is in the view where a run gives it
+(:func:`staging.give`), under ``.lightcone/commits/``, where this machine
+holds its bytes: none is fetched. Of another repository, that is what lc's
+clone of it holds, once ``lc fetch`` or a run brought it there; before,
+nothing of it is shown. An analysis that does not validate shows none of
+it, and the command runs all the same.
+
+A container mounts this same view for registered files, or for what is
+at another commit. Otherwise it mounts the project itself, with the bytes
+of each stand-in mounted over it.
 
 The environment and the boundary are those a recipe gets, so what a probe
 is denied a recipe would be.
@@ -45,6 +54,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from lightcone.engine import (
@@ -53,18 +63,23 @@ from lightcone.engine import (
     dataset,
     environments,
     identity,
+    plan,
     sandbox,
     sources,
     staging,
 )
 from lightcone.engine.execution_resources import TaskResources, worker_capacities
 from lightcone.engine.project import (
+    SPEC_FILENAME,
     ProjectError,
     env_dir,
     require_uv,
     uv_prefix,
     uv_scrub_warning,
 )
+
+if TYPE_CHECKING:
+    from astra.api import Commit
 
 #: What ``OCIBackend.over`` takes.
 Over = tuple[tuple[Path, Path], ...]
@@ -100,6 +115,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                 f"GPU access is not supported by {runtime.runtime}; this probe runs without GPUs"
             )
         held, places, readonly = sources.working_tree(project, notes)
+        at = _at_commits(project, notes)
 
         def submit(runtime: container.Runtime, paths: list[Path], over: Over) -> sandbox.Outcome:
             with forwarding(client) as output:
@@ -120,7 +136,7 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                     notes.append("remote output forwarding did not finish before its deadline")
             return outcome
 
-        if runtime.mode == "containerized" and not readonly:
+        if runtime.mode == "containerized" and not readonly and not at:
             # The project itself is mounted: a folder of the probe's own
             # names its environment, for as long as the probe uses it.
             holder = staging.fresh(project)
@@ -139,6 +155,25 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
                 shutil.rmtree(holder, ignore_errors=True)
         else:
             with view(project, held, places) as shown:
+                # By the repository each link leads into: lc's clone of another is
+                # in the project's folder, and one grant for both would be the project.
+                linked: dict[Path, list[str]] = {}
+                for commit, paths in at.items():
+                    given, registered = staging.give(project, shown.root, commit, paths,
+                                                     fetch=False)
+                    notes += [note for note in given if note not in notes]
+                    tree = shown.root / plan.COMMITS / commit.id
+                    home = (dataset.clone_of(project, commit.repository) if commit.repository
+                            else project)
+                    linked.setdefault(home, []).extend(
+                        os.path.realpath(tree / path) for path in paths
+                        if (tree / path).is_symlink()
+                    )
+                    readonly.update({f"{plan.COMMITS}/{commit.id}/{path}": source
+                                     for path, source in registered.items()})
+                for home, links in linked.items():
+                    shown.read += _granted(links, places if home == project
+                                           else [home.resolve(), *dataset.beside(home)])
                 runtime, warnings = environments.prepare(
                     project, replace(runtime, root=shown.root, env_dir=env_dir(shown.root)),
                     identity.environment(shown.root), shown.root,
@@ -151,6 +186,47 @@ def probe(project: Path, command: Sequence[str], *, cluster_id: str) -> sandbox.
     if warning := uv_scrub_warning():
         notes.append(warning)
     return replace(outcome, notes=(*notes, *outcome.notes))
+
+
+def _at_commits(project: Path, notes: list[str]) -> dict[Commit, list[str]]:
+    """What the analysis declares at other commits, by commit: each input
+    declared there and each result read from there, as ``lc status
+    --files`` lists them, so that a probe reads what ``lc fetch`` brought.
+
+    Whatever its record says, as a file of the working tree is: a probe
+    shows what is here, and ``lc status`` says what stands. A result never
+    made at its commit has no file there, and is left out. A commit of
+    another repository is asked of lc's clone of it: one that clone does
+    not hold yet is left out, as a probe fetches nothing. An analysis that
+    cannot be read gives nothing, and the note says why.
+    """
+    if not (project / SPEC_FILENAME).is_file():
+        return {}
+    try:
+        analysis = plan.resolved(project)
+    except ProjectError as error:
+        notes.append(f"nothing at another commit is shown: {error}")
+        return {}
+    files = [file for _, file in plan.named_inputs(analysis).values()] + [
+        plan.SourceFile(result.places[0].file_path, result.commit) for result in analysis.results
+    ]
+    refs = list(dict.fromkeys(
+        (file.commit, file.path) for file in files if file.commit is not None
+    ))
+    trees: dict[Commit, list[str]] = {}
+    for repository in dict.fromkeys(commit.repository for commit, _ in refs):
+        home = dataset.clone_of(project, repository) if repository else project
+        if not (home / ".git").exists():
+            continue
+        asked = [(commit, path) for commit, path in refs if commit.repository == repository]
+        found = dataset._git(
+            ["cat-file", "--batch-check=%(objectname)"], cwd=home,
+            stdin="".join(f"{commit.id}:{path}\n" for commit, path in asked),
+        )
+        for (commit, path), line in zip(asked, found.splitlines(), strict=True):
+            if not line.endswith(" missing"):
+                trees.setdefault(commit, []).append(path)
+    return trees
 
 
 def _probe(
@@ -215,6 +291,17 @@ class View:
                 shutil.move(path, target)
 
 
+def _granted(linked: Sequence[str], places: Sequence[Path]) -> list[Path]:
+    """What the boundary grants for links to *linked*: one folder or file
+    of each place they lead into, so that a tree of any size is a few
+    grants (Landlock's policy travels as one argument)."""
+    return [
+        Path(os.path.commonpath(group))
+        for within in (os.path.join(each, "") for each in places)
+        if (group := [path for path in linked if path.startswith(within)])
+    ]
+
+
 @contextmanager
 def view(
     project: Path, held: Mapping[str, Path | None], places: Sequence[Path],
@@ -269,11 +356,7 @@ def view(
                 if name.startswith("results/"):
                     given.add(os.lstat(place).st_ino)
         os.makedirs(os.path.join(shown.root, "results"), exist_ok=True)
-        shown.read = [
-            Path(os.path.commonpath(group))
-            for within in (os.path.join(each, "") for each in places)
-            if (group := [path for path in linked if path.startswith(within)])
-        ]
+        shown.read = _granted(linked, places)
         shown.given = frozenset(given)
         yield shown
     except Exception as error:

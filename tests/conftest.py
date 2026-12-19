@@ -516,6 +516,55 @@ def since(root: Path, *, made: bool = True) -> str:
     return at
 
 
+#: Where GitHub holds the other repository an analysis reads.
+UPSTREAM = "https://github.com/alice/upstream"
+
+#: An analysis that copies `fit` of :data:`UPSTREAM`, at a commit given as
+#: `%s`.
+READS_UPSTREAM = f"""
+spec_version: "0.1.0"
+analyses:
+  upstream: {{url: "{UPSTREAM}", commit: "%s"}}
+outputs:
+  copy:
+    type: data
+    format: txt
+    inputs: [upstream.fit]
+    recipe:
+      command: cat {{inputs}} > {{output}}
+"""
+
+
+def upstream(
+    github: GitHub, analysis: Callable[..., Path], spec: str,
+    files: dict[str, str] | None = None, *, store: str = "",
+) -> tuple[Path, str]:
+    """Make *spec*'s results in a repository of its own, and put it on GitHub
+    at :data:`UPSTREAM`: with a plain ``git push``, its commits and
+    git-annex's branch, or published with its data in *store*.
+
+    Returns:
+        The repository, and :data:`READS_UPSTREAM` declaring it at the
+        commit its results were made at.
+    """
+    from lightcone.engine import materialize, publish
+
+    made = analysis(spec, files)
+    assert materialize.materialize(made, [], cluster_id=CLUSTER_ID).ok
+    at = dataset.head(made)
+    made = made.rename(made.parent / "upstream")
+    if store:
+        project.converge(made)
+        dataset.save(made, [made], "what lc init scaffolds")
+        assert publish.publish(made, UPSTREAM.removeprefix("https://"), visibility="private",
+                               data=store).ok
+    else:
+        github.new("alice/upstream")
+        dataset._git(["remote", "add", "origin", UPSTREAM], cwd=made)
+        dataset._git(["push", "-q", "origin", "HEAD", "git-annex"], cwd=made)
+    return made, READS_UPSTREAM % at
+
+
 def with_idna(root: Path) -> Path:
     """Have the project at *root* depend on idna, locked, synced and committed.
 

@@ -60,7 +60,7 @@ def _document(policy: Policy) -> dict[str, object]:
 class LandlockBackend:
     """Landlock, expressed as an argv rewrite.
 
-    The command becomes ``<python> -m lightcone._sandbox_exec --policy
+    The command becomes ``<python> -P -m lightcone._sandbox_exec --policy
     <json> -- <command>``: the shim restricts itself and then *becomes*
     the command, so the restriction is inherited by everything below it
     and can never be shed.
@@ -69,6 +69,10 @@ class LandlockBackend:
     live long enough to issue three syscalls before ``execvp``, and using
     ours means the shim is always the same lightcone-cli as the engine
     that wrote the policy.
+
+    ``-P`` keeps the folder the command runs in, its analysis's, off the
+    module path: there a ``json.py`` would be imported in place of the
+    stdlib's and run before the restriction.
     """
 
     capability: Capability = field(default_factory=capability)
@@ -91,6 +95,7 @@ class LandlockBackend:
         document = json.dumps(_document(policy), separators=(",", ":"), sort_keys=True)
         return [
             self.interpreter,
+            "-P",
             "-m",
             "lightcone._sandbox_exec",
             "--policy",

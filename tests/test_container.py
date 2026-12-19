@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import shutil
 import tarfile
 from pathlib import Path
@@ -562,8 +563,9 @@ def test_a_project_outside_the_machine_shares_is_a_refusal(
 ) -> None:
     """A bind mount from outside the VM's shared directories arrives
     *empty* — no error, just a project with nothing in it — so the
-    preflight names the exact `podman machine set`. The mutation check:
-    a share that covers the project passes."""
+    preflight names the exact `podman machine init --volume`, keeping the
+    machine's own shares. The mutation check: a share that covers the
+    project passes."""
     _darwin(monkeypatch)
 
     def machine(shares: list[str]) -> None:
@@ -577,16 +579,47 @@ def test_a_project_outside_the_machine_shares_is_a_refusal(
         )
 
     machine(["/Users"])
-    with pytest.raises(ProjectError, match="podman machine set"):
+    with pytest.raises(ProjectError, match="podman machine init --volume") as refused:
         container.runtime_name(root)
+    assert "--volume /Users:/Users" in str(refused.value)
+    assert f"--volume {shlex.quote(f'{root}:{root}')}" in str(refused.value)
+    assert "podman machine stop\n  podman machine rm\n" in str(refused.value)
+
+    # A path with a space stays one argument when the remedy is pasted.
+    with pytest.raises(ProjectError) as refused:
+        container._machine_preflight(Path("/Volumes/My Work/proj"))
+    assert "--volume '/Volumes/My Work/proj:/Volumes/My Work/proj'" in str(refused.value)
 
     # A machine sharing nothing at all is the same refusal, not a pass.
     machine([])
-    with pytest.raises(ProjectError, match="podman machine set"):
+    with pytest.raises(ProjectError, match="podman machine init --volume"):
         container.runtime_name(root)
 
     machine([str(root.parent)])
     assert container.runtime_name(root) == "podman"
+
+
+def test_a_machine_that_lists_no_mounts_is_not_a_refusal(
+    root: Path, fake: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """podman 6's `machine inspect` has no Mounts key at all. Absent is
+    "can't tell", not "nothing shared"; the state check still holds."""
+    _darwin(monkeypatch)
+
+    def machine(state: str) -> None:
+        inspect = json.dumps([{"State": state, "Rootful": False}])
+        monkeypatch.setattr(
+            project,
+            "_run",
+            lambda argv, *, cwd, **_: MagicMock(returncode=0, stdout=inspect, stderr=""),
+        )
+
+    machine("running")
+    assert container.runtime_name(root) == "podman"
+
+    machine("stopped")
+    with pytest.raises(ProjectError, match="podman machine start"):
+        container.runtime_name(root)
 
 
 def test_a_stopped_machine_is_a_refusal_naming_start(

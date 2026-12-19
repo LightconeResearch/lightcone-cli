@@ -302,7 +302,10 @@ def test_registered_input_is_read_in_place_in_the_image(
     preview = publish.publish(cproject, check=True)
     archive = image.archive_path(cproject, image.tag(cproject)).relative_to(cproject)
     assert preview.unsent[archive.as_posix()] == "image"
-    assert "data/renamed.fits" in preview.failed
+    # The registered exposure stays with its source, which only this machine reaches.
+    assert preview.ok and "data/renamed.fits" not in preview.unsent
+    (said,) = [w for w in preview.warnings if w.startswith("data/renamed.fits")]
+    assert str(raw) in said and "--ssh" in said
 
 
 def test_a_rerun_on_a_clone_fetches_the_archive_and_reproduces(

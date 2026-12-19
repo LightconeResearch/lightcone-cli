@@ -73,8 +73,8 @@ def test_landlock_wraps_through_the_shim(policy: Policy) -> None:
         capability=Capability(kind="landlock", landlock_abi=4), interpreter="/usr/bin/python3"
     )
     wrapped = backend.wrap(policy, ["echo", "hi"])
-    assert wrapped[:4] == ["/usr/bin/python3", "-m", "lightcone._sandbox_exec", "--policy"]
-    assert wrapped[5] == "--"
+    assert wrapped[:5] == ["/usr/bin/python3", "-P", "-m", "lightcone._sandbox_exec", "--policy"]
+    assert wrapped[6] == "--"
 
 
 def test_the_landlock_policy_travels_as_json_the_shim_understands(policy: Policy) -> None:
@@ -82,7 +82,7 @@ def test_the_landlock_policy_travels_as_json_the_shim_understands(policy: Policy
     Landlock FD cannot be reopened, and whether one survives `uv run`'s
     spawn chain is a question JSON never has to answer."""
     backend = LandlockBackend(capability=Capability(kind="landlock", landlock_abi=4))
-    document = json.loads(backend.wrap(policy, ["true"])[4])
+    document = json.loads(backend.wrap(policy, ["true"])[5])
 
     assert document["read"] == [str(p) for p in policy.read]
     assert document["write"] == [str(p) for p in policy.write]
@@ -111,7 +111,7 @@ def test_the_overlay_stays_out_of_the_landlock_document(policy: Policy) -> None:
     boundary: uv resolves its cache from XDG_CACHE_HOME and would be sent
     to a throwaway directory that `scope()` then deletes."""
     backend = LandlockBackend(capability=Capability(kind="landlock", landlock_abi=4))
-    assert "env" not in json.loads(backend.wrap(policy, ["true"])[4])
+    assert "env" not in json.loads(backend.wrap(policy, ["true"])[5])
 
 
 def test_the_write_tier_is_restated_after_the_read_only_guard() -> None:

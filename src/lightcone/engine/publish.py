@@ -1,8 +1,9 @@
 """Putting a project online: its commits on GitHub, its bytes in a store.
 
 ``lc publish`` converges one statement: the repository on GitHub holds the
-current branch, the output store holds its annexed results, and git-annex reports
-a read remote for each required external input. Readers verify the content on use.
+current branch, and the project's store holds every file of it git-annex
+keeps, but those registered from a source outside the project, which are
+read from there. Readers verify the content on use.
 
 GitHub holds git, not the bytes git-annex keeps, so those have a home of
 their own, the *store*: the repository's own Git LFS storage, or a
@@ -14,23 +15,25 @@ declaration is what makes it the project's store, under whatever name: one
 declared by hand, or by another tool, is published to like one lc declared.
 Nothing about a publication is kept in a file or a setting of lc's own.
 
-Two things are never decided here. Who may read the project: a repository
-is created private or public as asked, with no default, and made public
-only when asked to. And whether a store someone else declared is where
-this clone's bytes should go: git-annex sends nothing to a store a clone
-has not confirmed, and lc confirms one only where the user names it
-(``--confirm-data``).
+The publisher chooses whether a new repository is private or public.
+An existing repository is made public only when asked. When git-annex
+requires confirmation of an inherited store, the publisher must repeat
+its address with ``--confirm-data``.
 
 One publication sends, in this order, the bytes, git-annex's log of where
 they are, then the commits, so a commit never reaches a clone before the
 bytes it names can be fetched: where some bytes could not be sent,
 neither the log nor the commits go, and publishing again picks up from
 what the store already took. It sends what the commit names, the current
-versions, with the results the analysis reads at commits it declares in
-this repository. It sends no tag and no other branch, deletes nothing
-anywhere, and merges nothing: where GitHub's branch has commits this
-clone lacks, it refuses. GitHub shows that branch first, never
-git-annex's log, in a repository lc creates.
+versions, with the files the analysis reads at commits it declares in
+this repository and those its results were made from. A registered file
+is not sent: a clone reads it from its source, by SSH or HTTPS, and one
+that only this machine reaches, from a folder no SSH address names, is
+said. A file of another repository is that repository's to publish:
+nothing of it is sent, and nothing there is asked. It sends no tag and
+no other branch, deletes nothing anywhere, and merges nothing: where
+GitHub's branch has commits this clone lacks, it refuses. GitHub shows
+that branch first, never git-annex's log, in a repository lc creates.
 """
 
 from __future__ import annotations
@@ -58,11 +61,6 @@ from lightcone.engine.project import ProjectError
 if TYPE_CHECKING:
     from astra import api
 
-#: The first git-annex that sends nothing to a store a clone has not
-#: confirmed. With an older one, a clone would publish to wherever the
-#: repository's history says.
-_ANNEX = (10, 20261026)
-
 #: What GitHub's Git LFS takes in one file on its largest plan. A smaller
 #: plan's limit is GitHub's to say, in its own words.
 _LFS_LIMIT = 5 * 1024**3
@@ -79,17 +77,6 @@ _WHERE = """\
     --data /DIRECTORY              a new directory on your cluster, which collaborators
                                    reach by filesystem (or ssh://HOST/DIRECTORY, by ssh);
                                    never readable by the public"""
-
-
-@dataclass
-class InputCheck:
-    """The results that need a pin and the advertised routes checked for it."""
-
-    key: str
-    results: list[str]
-    #: Each reachable remote and the addresses git-annex has recorded for it.
-    reachable: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    errors: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -113,13 +100,13 @@ class PublishReport:
     declared: bool = False
     confirmed: bool = False
     #: Each file whose bytes this call sent to the store → what it is: a
-    #: ``result`` or container ``image``. A file at a commit the
-    #: analysis declares is named ``<commit>:<path>``.
+    #: ``result``, an ``input`` a result reads, a container ``image``, or
+    #: another ``file``. A file at another commit, one the analysis
+    #: declares or one a result was made at, is named ``<commit>:<path>``.
     sent: dict[str, str] = field(default_factory=dict)
     #: Check mode: each file whose bytes are in this clone and not in the
     #: store.
     unsent: dict[str, str] = field(default_factory=dict)
-    inputs: dict[str, InputCheck] = field(default_factory=dict)
     #: Each file that blocked the release → why.
     failed: dict[str, str] = field(default_factory=dict)
     #: Files the commit names whose bytes are neither in this clone nor in
@@ -195,7 +182,6 @@ def publish(
     """
     project.require_git()
     project.require_git_annex()
-    require_annex()
     if not dataset.is_annexed(root):
         raise ProjectError("git-annex is not set up in this clone — `lc init` sets it up.")
     report = PublishReport()
@@ -230,8 +216,6 @@ def publish(
         # Not online, there is no remote a store declaration could have come from.
         dataset.enable_store(root)
     files, kinds = _files(root, report)
-    checked_routes: dict[tuple[str, sources.Route], str] = {}
-    _check_inputs(root, report, checked_routes)
     if target is None or report.failed:
         report.unsent, report.nowhere = _lacking(root, _store(root), files, kinds)
         return report
@@ -290,6 +274,7 @@ def publish(
     if home is not None and home.kind == "github-lfs":
         _require_lfs_takes(unsent, files)
     if check:
+        dataset.confirm_readers(root, check=True)
         report.unsent, report.unpushed = unsent, _commits(root, theirs, report.commit)
         report.store = (_described(declared, target) if declared else
                         wanted.location if wanted else "")
@@ -328,7 +313,10 @@ def publish(
         unsent, report.nowhere = _lacking(root, declared, files, kinds)
 
     for path in report.nowhere:
-        report.failed[path] = "the output is absent from both this clone and its store"
+        report.failed[path] = (
+            "its bytes are in neither this clone nor the store: publishing from a clone "
+            "that holds them sends them"
+        )
     dataset.confirm_readers(root)
     refused = dataset.send(
         root,
@@ -344,9 +332,7 @@ def publish(
         # Neither the log nor the commits: a commit whose bytes are not in
         # the store would reach clones as results to make again.
         return report
-    _push(root, report, target, heads or {}, checked_routes)
-    if report.failed:
-        return report
+    _push(root, report, target, heads or {})
     report.commits = _commits(root, theirs, report.commit)
     if going_public and not creating:
         assert token is not None
@@ -534,8 +520,7 @@ def _commits(root: Path, theirs: str, commit: str) -> int:
 
 
 def _push(
-    root: Path, report: PublishReport, target: github.Repository, heads: dict[str, str],
-    checked_routes: dict[tuple[str, sources.Route], str],
+    root: Path, report: PublishReport, target: github.Repository, heads: dict[str, str]
 ) -> None:
     """Send git-annex's log, then the branch, to GitHub.
 
@@ -555,16 +540,6 @@ def _push(
     for attempt in range(2):
         dataset.record_copies(root)
         annex = dataset._git(["rev-parse", "refs/heads/git-annex"], cwd=root).strip()
-        # A concurrent publication may have changed an archive's address. Verify
-        # the log we actually send and pin both refspecs to the checked commits.
-        _check_inputs(root, report, checked_routes)
-        if report.failed:
-            return
-        current = dataset._git(["rev-parse", "HEAD", "git-annex"], cwd=root).splitlines()
-        if current != [commit, annex]:
-            raise ProjectError(
-                "the project moved while its inputs were being checked; publish again"
-            )
         if tracked and heads.get(branch) == commit and heads.get("git-annex") == annex:
             return
         pushed = project._run(
@@ -817,7 +792,20 @@ def _declare(root: Path, wanted: _Wanted, target: github.Repository) -> None:
 
 
 def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str, str]]:
-    """Check transitive rebuild inputs and select only generated content for the store."""
+    """Select what the store receives: the project's own files git-annex keeps.
+
+    Every such file of the commit, with those the analysis reads at
+    commits it declares and those its results were made from, followed
+    to the commit each result's record names. A result goes only where
+    its bytes are its record's. A file registered from a source outside
+    the project stays there, and one no SSH address reaches is said. A
+    file of another repository, a result or an input, is not followed.
+
+    Returns:
+        Each file → its key, and each file → ``result``, ``input``,
+        ``image`` or ``file``. A file of the commit is named from the
+        project root, one at another commit ``<commit>:<path>``.
+    """
     # Resolve the release, even when the researcher has staged a different pin or spec.
     with staging.take(root, report.commit) as snapshot:
         try:
@@ -845,6 +833,10 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                 if item.id in seen:
                     continue
                 seen.add(item.id)
+                if item.commit and item.commit.repository:
+                    # Its bytes, and what they were made from, are that
+                    # repository's publication's to send.
+                    continue
                 path = item.places[0].file_path
                 found = status.statuses[item.id]
                 if not revision or item.commit:
@@ -861,6 +853,8 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                         pending.append(source.result)
                         continue
                     file = inputs[source.input]
+                    if file.commit and file.commit.repository:
+                        continue
                     at = file.commit.id if file.commit else revision
                     name = f"{at}:{file.path}" if at else file.path
                     if at:
@@ -875,7 +869,6 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
 
     outputs = {r.id: r.places[0].file_path for r in analysis.results if not r.commit}
     walk(analysis, checked, {rid: {path} for rid, path in outputs.items()})
-    release_inputs = set(required)
     # Even an unchanged input can have moved from an archive into Git. The
     # recorded revision tells us where to look for what the saved result read.
     visited: dict[tuple[str, str], set[str]] = {}
@@ -953,11 +946,12 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
                                "makes them")
     current = dataset.annexed(root, report.commit)
     keys = current | dataset.keys(root, list(historical))
-    # Show the current and producing revisions together when they name the same pin.
-    for name in (required.keys() - release_inputs) & keys.keys():
+    # An input read then as the commit has it now is named once, at the commit.
+    for name in required.keys() & keys.keys():
         path = name.partition(":")[2]
-        if path in required and keys.get(path) == keys[name]:
-            required[path].update(required.pop(name))
+        if keys.get(path) == keys[name]:
+            required.setdefault(path, set()).update(required.pop(name))
+            del keys[name]
     kinds = {}
     # A key that gives no sized SHA-256 is checked against the bytes, found
     # in one question and hashed once while the object stays the same file.
@@ -997,7 +991,22 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
             report.warnings.append(f"{path} is published without sending its bytes: {why}.")
             continue
         kinds[path] = "result"
-    kinds.update((path, "image") for path in images if path in current)
+    others = sorted(keys.keys() - products.keys())
+    pins = sources.pins(root, (keys[name] for name in others))
+    for name in others:
+        pin = pins[keys[name]]
+        if not pin.registered:
+            kinds[name] = ("image" if name in images else "input" if name in required
+                           else "file")
+        elif not pin.routes:
+            # Registered from a folder of this machine, which no SSH address
+            # names: those who share its filesystem read it, nobody else.
+            where = ", ".join(map(str, pin.mounts)) or ", ".join(pin.origins)
+            report.warnings.append(
+                f"{name} comes from {where}, which no SSH address reaches: clones on other "
+                "machines cannot fetch it. Registering it again with `--ssh HOST:/PATH` "
+                "gives it one."
+            )
     blobs = {path: path if path in historical else f"{report.commit}:{path}"
              for path in required if path not in keys}
     if blobs:
@@ -1006,52 +1015,7 @@ def _files(root: Path, report: PublishReport) -> tuple[dict[str, str], dict[str,
         for path, kind in zip(blobs, objects.splitlines(), strict=True):
             if kind != "blob":
                 report.failed[path] = f"{', '.join(required[path])} needs a file absent from Git"
-    order = {output: at for at, output in enumerate(outputs.values())}
-    report.inputs = {
-        path: InputCheck(keys[path], sorted(needed & order.keys(), key=order.__getitem__))
-        for path, needed in required.items() if path in keys
-    }
     return {path: keys[path] for path in kinds}, kinds
-
-
-def _check_inputs(
-    root: Path, report: PublishReport, checked_routes: dict[tuple[str, sources.Route], str],
-) -> None:
-    """Ask git-annex about each read remote, including ones a concurrent push brings."""
-    external = sources.pins(root, (item.key for item in report.inputs.values()))
-    # One question per remote; only a key it does not answer for is asked
-    # again on its own, for the reason.
-    pending: dict[str, dict[str, sources.Route]] = {}
-    for key, pin in external.items():
-        for route in pin.routes:
-            if route.effective and (key, route) not in checked_routes:
-                pending.setdefault(route.remote, {})[key] = route
-    for remote, by_key in pending.items():
-        for key in dataset.held_by(root, remote, list(by_key)):
-            checked_routes[key, by_key[key]] = ""
-    for path, check in report.inputs.items():
-        pin = external[check.key]
-        check.reachable.clear()
-        check.errors.clear()
-        for route in pin.routes:
-            query = pin.key, route
-            if query not in checked_routes:
-                checked_routes[query] = route.check(root, pin.key)
-            if failure := checked_routes[query]:
-                check.errors[" or ".join(route.addresses)] = failure
-            else:
-                check.reachable[route.remote] = route.addresses
-        failures = ", ".join(f"{address}: {why}" for address, why in check.errors.items())
-        if not check.reachable:
-            report.failed[path] = (
-                f"{', '.join(check.results)} needs {pin.key}: "
-                f"{failures or 'no advertised read route'}. "
-                "Register a reachable SSH archive or a versioned HTTPS URL."
-            )
-        elif failures:
-            warning = f"{path} ({pin.key}): {failures}"
-            if warning not in report.warnings:
-                report.warnings.append(warning)
 
 
 def _lacking(
@@ -1099,21 +1063,3 @@ def _require_lfs_takes(unsent: dict[str, str], files: dict[str, str]) -> None:
 def _size(key: str) -> int:
     """The size git-annex's key gives for its bytes, or 0 where it gives none."""
     return content.key_fields(key)[1] or 0
-
-
-def require_annex() -> None:
-    """Refuse a git-annex that would send to a store nobody confirmed.
-
-    Raises:
-        ProjectError: If the git-annex on ``PATH`` is older than the first
-            that keeps that gate.
-    """
-    raw = project._run(["git", "annex", "version", "--raw"], cwd=Path.cwd()).stdout or ""
-    found = re.match(r"(\d+)\.(\d+)", raw.strip())
-    if found is None or (int(found[1]), int(found[2])) < _ANNEX:
-        raise ProjectError(
-            f"lc publishes with git-annex {_ANNEX[0]}.{_ANNEX[1]} or later, the first that "
-            f"sends nothing to a store a clone has not confirmed, and found {raw.strip() or 'none'}"
-            ". It installs with lc itself: `uv tool install --force lightcone-cli` repairs "
-            "the install."
-        )

@@ -19,13 +19,17 @@ asks anyone to run a git-annex command by hand.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -610,11 +614,8 @@ def enable_store(directory: Path) -> None:
     clone, and what it holds reads as held nowhere. In a clone already set
     up, git-annex enables it only when forced, since it cannot tell
     whether another of its processes is running (measured). Forced, the
-    store comes up exactly as in a fresh clone: read from freely, and
-    written to by nothing until this clone confirms it
-    (``annex-verified = automatic``, measured), which only ``lc publish``
-    does, and only when told to. A store the clone already has is left as
-    it stands, confirmed or not (measured).
+    store comes up exactly as in a fresh clone. A store the clone already
+    has is left as it stands (measured).
 
     Forced only where a declaration waits, under whatever name. A store
     marked dead stays declared and is enabled by nothing (measured), so
@@ -628,6 +629,9 @@ def enable_store(directory: Path) -> None:
     """
     if _waiting(directory, _configured(directory), _declared(directory)):
         project._run(["git", "annex", "init", "--autoenable", "--force"], cwd=directory)
+        # A pull can introduce an archive alias after this clone ran lc init.
+        for key, value in _reader_settings(directory).items():
+            _git(["config", key, value], cwd=directory)
 
 
 def _waiting(
@@ -759,21 +763,6 @@ def get(directory: Path, paths: Sequence[str], *, by_key: bool = False) -> dict[
     return {path: NO_REMOTE if now.get(path) == () else why for path, why in failed.items()}
 
 
-def held_by(directory: Path, remote: str, wanted: Sequence[str]) -> set[str]:
-    """Ask a remote, once, which of these keys it holds.
-
-    ``checkpresentkey --batch`` answers one ``1`` or ``0`` per key, and
-    ``0`` for every key of a remote it cannot reach (measured): only a
-    ``1`` says anything, and :func:`present` says why for the others.
-    """
-    if not wanted:
-        return set()
-    asked = _run([*reaching(directory), "annex", "checkpresentkey", "--batch", remote],
-                 cwd=directory, stdin="".join(f"{key}\n" for key in wanted))
-    return {key for key, answer in zip(wanted, asked.stdout.splitlines(), strict=False)
-            if answer.strip() == "1"}
-
-
 def present(directory: Path, key: str, remote: str) -> tuple[bool | None, str]:
     """Ask a remote whether it holds a key's bytes.
 
@@ -809,7 +798,8 @@ STORE = "origin-storage"
 STORE_SSH = "origin-storage-ssh"
 
 #: What git-annex records of a store it enabled that this clone has not
-#: confirmed: enabled by itself, or by name. It sends nothing to either.
+#: confirmed: enabled by itself, or by name. Releases without remote
+#: verification set neither value and require no confirmation.
 _UNCONFIRMED = ("automatic", "manual")
 
 #: The stores lc publishes a project's data to, by git-annex's type for
@@ -836,7 +826,7 @@ class Store:
     uuid: str
     #: Each remote that reaches it from this clone, the one it was
     #: declared as first → its address there, and whether this clone may
-    #: send to it: it declared the store, or confirmed it since.
+    #: send to it without further confirmation.
     remotes: dict[str, tuple[str, bool]]
 
     def remote(self, *, ssh: bool) -> str:
@@ -917,7 +907,7 @@ class Reader:
     uuid: str
     #: git-annex's type for it: ``directory``, ``rsync`` or ``git`` where lc declared it.
     type: str
-    #: Whether git-annex imports a tree from it.
+    #: Whether this is an imported archive or an alias of one.
     imported: bool
     #: Where the project declares it is: an rsync address or a repository's
     #: location. Empty for a folder, whose path no clone shares.
@@ -927,8 +917,9 @@ class Reader:
     active: str
     #: Whether git-annex enables it by itself in a clone.
     autoenable: bool
-    #: Whether this clone may use it as declared: it declared or confirmed it.
+    #: Whether git-annex allows use without further confirmation.
     verified: bool
+    exporttree: bool
 
     def settings(self) -> dict[str, str] | None:
         """What lc declares for it, setting for setting, which is all lc
@@ -936,7 +927,8 @@ class Reader:
         if self.imported and self.type == "directory":
             return {"type": "directory", "encryption": "none", "importtree": "yes"}
         if self.imported and self.type == "rsync":
-            return {"type": "rsync", "importtree": "yes", "rsyncurl": self.address,
+            tree = "exporttree" if self.exporttree else "importtree"
+            return {"type": "rsync", tree: "yes", "rsyncurl": self.address,
                     "encryption": "none", "autoenable": "true"}
         if not self.imported and self.type == "git":
             return {"type": "git", "location": self.address, "autoenable": "true"}
@@ -954,8 +946,10 @@ def readers(directory: Path) -> list[Reader]:
     here = _configured(directory)
     groups = _annex_log(directory, "group.log")
     found = []
-    for name, settings in sorted(_declared(directory, automatic=False).items()):
-        imported = settings.get("importtree") == "yes"
+    declared = _declared(directory, automatic=False)
+    archives = {r["uuid"] for r in declared.values() if r.get("importtree") == "yes"}
+    for name, settings in sorted(declared.items()):
+        imported = settings["uuid"] in archives
         if not imported and "source" not in groups.get(settings["uuid"], []):
             continue
         local = here.get(name, {})
@@ -970,16 +964,18 @@ def readers(directory: Path) -> list[Reader]:
                       ""),
             settings.get("autoenable") == "true",
             local.get("annex-verified") not in _UNCONFIRMED,
+            settings.get("exporttree") == "yes",
         ))
     return found
 
 
-def confirm_readers(directory: Path) -> None:
+def confirm_readers(directory: Path, *, check: bool = False) -> None:
     """Let git publish the log of an inherited source while keeping that source read-only.
 
     git-annex's pre-push hook requires verification even for a remote used only for
     reads. Keep that hook and verify only the exact import or producer declaration.
-    A changed address still needs the clone's explicit acceptance.
+    A changed address still needs the clone's explicit acceptance. With *check*, refuse
+    as a publication would, and confirm nothing.
     """
     for reader in readers(directory):
         expected = reader.settings()
@@ -991,35 +987,35 @@ def confirm_readers(directory: Path) -> None:
             raise project.ProjectError(
                 f"the advertised read address for {reader.name} has changed"
             )
-        _git(["config", f"remote.{reader.name}.annex-readonly", "true"], cwd=directory)
-        confirm(directory, reader.name, expected)
+        if not check:
+            confirm(directory, reader.name, expected)
+
+
+def _reader_settings(directory: Path) -> dict[str, str]:
+    return {
+        f"remote.{r.name}.annex-readonly": "true"
+        for r in readers(directory) if r.autoenable and r.settings() is not None
+    }
 
 
 def unsettled(directory: Path) -> dict[str, str]:
-    """Name what this clone has yet to note of where the project is published.
+    """Name local settings for read sources and publication.
 
-    Two settings a clone keeps, for an ``origin`` that is a repository on
-    GitHub. GitHub holds no bytes for git-annex, so ``origin`` is marked
-    as a remote git-annex leaves alone, as DataLad marks a sibling on
-    GitHub: git-annex otherwise finds that out by asking GitHub. And
-    DataLad sends bytes to the store before it pushes there, as ``lc
-    publish`` does, through ``datalad-publish-depends``. Neither travels
-    with the repository, so each clone writes its own.
+    Archive aliases must only read the tree populated by directory imports.
+    For a GitHub origin, DataLad sends bytes to the store before pushing
+    commits and git-annex leaves the GitHub repository alone.
 
     Args:
         directory: The repository root.
-
-    Returns:
-        Each setting this clone lacks → the value it takes; empty where
-        ``origin`` is not on GitHub.
     """
-    published_to = target(directory)
-    if published_to is None:
-        return {}
-    wanted = {"remote.origin.annex-ignore": "true"}
-    declared = stores(directory)
-    if len(declared) == 1:
-        wanted["remote.origin.datalad-publish-depends"] = declared[0].remote(ssh=published_to.ssh)
+    wanted = _reader_settings(directory)
+    if published_to := target(directory):
+        wanted["remote.origin.annex-ignore"] = "true"
+        declared = stores(directory)
+        if len(declared) == 1:
+            wanted["remote.origin.datalad-publish-depends"] = declared[0].remote(
+                ssh=published_to.ssh
+            )
     return {
         key: value
         for key, value in wanted.items()
@@ -1038,15 +1034,10 @@ def settle(directory: Path) -> None:
 
 
 def confirm(directory: Path, remote: str, declared: dict[str, str]) -> None:
-    """Record that this clone may send to a store someone else declared.
+    """Confirm a remote when git-annex requests verification.
 
-    A store's declaration is data from whoever can push to the
-    repository, and git-annex sends nothing to one this clone has not
-    confirmed. It shows the declaration and takes the code it gives with
-    it as the confirmation, so what is confirmed is what was shown. lc
-    confirms only a declaration that is, setting for setting, the one it
-    would write for the place the user named: anything more is not lc's
-    to vouch for.
+    Only accept the exact settings lc would declare for this address.
+    Returning the code git-annex shows binds confirmation to those settings.
 
     Args:
         directory: The repository root.
@@ -1064,10 +1055,17 @@ def confirm(directory: Path, remote: str, declared: dict[str, str]) -> None:
         # declaration this clone has not confirmed.
         return
     settings = next((line.strip() for line in shown.splitlines() if line.startswith("\t")), "")
-    # verifyremote prints values literally, including spaces in an archive path.
-    # Split only at a new setting and reject extra or repeated fields.
-    fields = [pair.partition("=") for pair in re.split(r" (?=[^\s=]+=)", settings)]
-    if len(fields) != len(declared) or {k: v for k, _, v in fields} != declared:
+    # verifyremote prints paths literally. Match each expected value in full
+    # because even " label=value" can be part of an archive path.
+    pending = declared.copy()
+    rest = settings + " "
+    while rest:
+        key, _, tail = rest.partition("=")
+        expected = pending.pop(key, None)
+        if expected is None or not tail.startswith(expected + " "):
+            break
+        rest = tail[len(expected) + 1:]
+    if rest or pending:
         raise project.ProjectError(
             f"what the project declares for `{remote}` is not what lc declares for that "
             f"place, so lc does not confirm it:\n  {settings}\nNothing was sent."
@@ -1410,8 +1408,14 @@ def _annex_log(directory: Path, log: str) -> dict[str, list[str]]:
 
 #: How long a git command waits for another to let go of the index. A
 #: plain ``git add`` of a file of a few gigabytes holds it for ten
-#: seconds and more while the annex filter hashes it (measured).
+#: seconds and more while the annex filter hashes it (measured). The same
+#: wait is for ``shallow.lock``, which a fetch one commit deep holds: two
+#: runs may fetch into lc's clone of another repository at once, and one
+#: whose ``shallow`` the other changed under it is refused too (measured).
 _PATIENCE = 60.0
+
+#: What git says of a hold another git command has, which is waited out.
+_HELD = ("index.lock", "shallow.lock", "shallow file has changed since we read it")
 
 
 def _run(
@@ -1429,7 +1433,7 @@ def _run(
         proc = project._run(["git", *argv], cwd=cwd, stdin=stdin)
         if (
             proc.returncode == 0
-            or "index.lock" not in (proc.stderr or "")
+            or not any(held in (proc.stderr or "") for held in _HELD)
             or time.monotonic() > deadline
         ):
             return proc
@@ -1500,25 +1504,27 @@ PLAIN = [
 ]  # fmt: skip
 
 
-def plain_env(ambient: Mapping[str, str]) -> dict[str, str]:
-    """Give :data:`PLAIN` as environment, for every git a command runs by itself.
+def plain_env(ambient: Mapping[str, str], options: Sequence[str] = PLAIN) -> dict[str, str]:
+    """Give git options as environment, for every git a command runs by itself.
 
     Numbered after whatever configuration *ambient* already gives git that
     way: a CI's ``safe.directory``, or the address its credentials are for.
 
     Args:
         ambient: The environment the command would otherwise run in.
+        options: The options, as git takes them between ``git`` and its
+            command: :data:`PLAIN` unless given, or :func:`reaching`'s.
 
     Returns:
         The variables to add to it.
     """
     given = ambient.get("GIT_CONFIG_COUNT", "")
     first = int(given) if given.isdigit() else 0
-    options = [option.split("=", 1) for option in PLAIN[1::2]]
+    pairs = [option.split("=", 1) for option in options[1::2]]
     return {
-        "GIT_CONFIG_COUNT": str(first + len(options)),
-        **{f"GIT_CONFIG_KEY_{first + n}": key for n, (key, _) in enumerate(options)},
-        **{f"GIT_CONFIG_VALUE_{first + n}": value for n, (_, value) in enumerate(options)},
+        "GIT_CONFIG_COUNT": str(first + len(pairs)),
+        **{f"GIT_CONFIG_KEY_{first + n}": key for n, (key, _) in enumerate(pairs)},
+        **{f"GIT_CONFIG_VALUE_{first + n}": value for n, (_, value) in enumerate(pairs)},
     }
 
 
@@ -1575,3 +1581,103 @@ def locations(directory: Path, keys: Sequence[str]) -> dict[str, Path]:
         for key, name in zip(keys, asked.stdout.splitlines(), strict=True)
         if name and (path := directory / name).is_file()
     }
+
+
+# =============================================================================
+# Another repository
+# =============================================================================
+
+#: Where lc keeps its clone of each other repository an analysis reads, in
+#: the project's ignored ``.lightcone/``: nothing of them enters the
+#: project's repository. A cache: deleted, the next run that reads one
+#: makes it again. git-annex leaves its objects read-only: ``chmod -R u+w``
+#: first.
+CLONES = ".lightcone/clones"
+
+
+def clone_of(directory: Path, url: str) -> Path:
+    """Name where lc keeps its clone of the repository at *url*.
+
+    Args:
+        directory: The project root.
+        url: The other repository's address.
+
+    Returns:
+        The clone's folder, which may not be there yet.
+    """
+    return directory / CLONES / hashlib.sha256(url.encode()).hexdigest()[:12]
+
+
+def hold(directory: Path, url: str, commit: str, paths: Sequence[str]) -> bool:
+    """Have lc's clone of the repository at *url* hold *commit*, ready to give *paths*.
+
+    One clone per repository (:func:`clone_of`), whichever of its commits
+    are read, with nothing checked out. A commit is fetched there whole,
+    one commit deep, and kept by a ref of its own: ``git gc`` removes a
+    commit no ref names. git-annex is set up there as in any clone of that
+    repository, so a file at that commit is looked up, fetched and given
+    as one at a commit of the project's own history is, with this clone in
+    the project's place. That repository's ``git-annex`` branch is fetched
+    again only while the clone lacks the bytes of one of *paths*: a store
+    declared since is enabled then, as a pull brings one to a clone.
+
+    The clone is set up in a folder of its own, then moved into place:
+    two runs setting it up at once would otherwise each find the other's
+    half done. The second to finish keeps the first's.
+
+    Args:
+        directory: The project root.
+        url: The other repository's address.
+        commit: The commit read there.
+        paths: The files read at that commit, from the top of its tree.
+
+    Returns:
+        Whether the commit had to be fetched.
+
+    Raises:
+        ProjectError: If the clone lacks the commit and git cannot fetch it.
+    """
+    clone = clone_of(directory, url)
+    # Asked of its own folder: git would take a folder with none for the project's.
+    held = _git_ok(
+        [f"--git-dir={clone / '.git'}", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=directory
+    )
+    if held:
+        named = set(keys(clone, [f"{commit}:{path}" for path in paths]).values())
+        if not named - locations(clone, sorted(named)).keys():
+            return False
+    # A repository git-annex was never set up in has no such branch.
+    branch = ["fetch", "-q", "--no-tags", "--depth=1", "origin",
+              "+refs/heads/git-annex:refs/remotes/origin/git-annex"]
+    if (clone / ".git").is_dir():
+        _ask([*reaching(clone), *branch], cwd=clone)
+        enable_store(clone)
+    else:
+        clone.parent.mkdir(parents=True, exist_ok=True)
+        made = Path(tempfile.mkdtemp(prefix=".tmp-", dir=clone.parent))
+        try:
+            _git(["init", "-q"], cwd=made)
+            # git-annex commits its log there, which goes nowhere: under a name
+            # of lc's own.
+            for key, value in (("remote.origin.url", url), ("user.name", "lc"),
+                               ("user.email", "lc@localhost")):
+                _git(["config", key, value], cwd=made)
+            _ask([*reaching(made), *branch], cwd=made)
+            # What a clone keeps of where its origin is, as convergence writes it.
+            settle(made)
+            # It enables each store that repository declares, which may reach it.
+            started = _run([*reaching(made), "annex", "init", "-q"], cwd=made)
+            if started.returncode != 0:
+                raise project.ProjectError(
+                    f"git-annex could not be set up for it: {started.stderr.strip()}")
+            # Another run's, there first, is the clone.
+            with suppress(OSError):
+                made.rename(clone)
+        finally:
+            shutil.rmtree(made, ignore_errors=True)
+    if not held:
+        fetched = _run([*reaching(clone), "fetch", "-q", "--no-tags", "--depth=1", "origin",
+                        f"{commit}:refs/commits/{commit}"], cwd=clone)
+        if fetched.returncode != 0:
+            raise project.ProjectError(f"git could not fetch it: {fetched.stderr.strip()}")
+    return not held
