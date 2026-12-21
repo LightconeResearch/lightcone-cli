@@ -785,6 +785,21 @@ def test_ambient_virtualenv_is_not_passed_to_tools(
     assert env["LC_TEST_CANARY"] == "kept", "the rest of the environment is untouched"
 
 
+def test_ambient_bash_env_is_not_passed_to_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recipe runs through `bash -c`, which would first source the file
+    `BASH_ENV` names: a site's login init, never part of the project."""
+    from lightcone.engine.project import child_env
+
+    monkeypatch.setenv("BASH_ENV", "/usr/share/Modules/init/bash")
+    monkeypatch.setenv("LC_TEST_CANARY", "kept")
+
+    env = child_env()
+    assert "BASH_ENV" not in env
+    assert env["LC_TEST_CANARY"] == "kept", "the rest of the environment is untouched"
+
+
 def test_ambient_uv_install_settings_are_scrubbed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
