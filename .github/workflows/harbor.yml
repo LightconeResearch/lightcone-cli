@@ -39,7 +39,6 @@ jobs:
     with:
       stack_ref: ${{ github.event.pull_request.head.sha || github.sha }}
       tasks_ref: kamo/lcr-298
-      # The big test runs on each PR after the small tests pass. Open
-      # question for Francois: on each PR (true), or only in lightcone-evals'
-      # weekly run (false).
+      # The big test runs on each PR, only after the small tests pass. It
+      # takes about 5 minutes.
       big: true
