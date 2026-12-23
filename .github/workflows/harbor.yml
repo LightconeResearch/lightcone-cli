@@ -42,3 +42,12 @@ jobs:
       # The big test runs on each PR, only after the small tests pass. It
       # takes about 5 minutes.
       big: true
+
+  # The results as one PR comment, updated on each run. Only this job may
+  # write to the PR.
+  comment:
+    needs: harbor
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.harbor.result != 'skipped' }}
+    permissions:
+      pull-requests: write
+    uses: LightconeResearch/lightcone-evals/.github/workflows/pr-comment.yml@kamo/lcr-298
