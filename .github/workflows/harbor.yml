@@ -1,0 +1,53 @@
+name: Harbor
+
+# The agent tests, run by lightcone-evals' one Harbor workflow (LCR-298):
+# first the small hook and skill checks of agent-skills main, then, only if
+# they pass, the big test (lightcone-cli/snae-build) with this commit of
+# lightcone-cli installed in the task image. The agent installs the real
+# agent-skills plugin the way a user does. See that workflow's header and
+# lightcone-evals' README. It runs beside eval.yml for one week (LCR-300).
+#
+# Only the model keys are passed: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN
+# for Claude Code, OPENAI_API_KEY for Codex. A missing key fails the leg.
+
+on:
+  pull_request:
+    # `ready_for_review` beside the defaults, so flipping a draft to ready
+    # starts the run that the draft guard below skips.
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harbor-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  harbor:
+    # Drafts skip the model runs; ready_for_review starts them.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # TODO(LCR-298): point both lightcone-evals refs at main once PR 8 merges.
+    uses: LightconeResearch/lightcone-evals/.github/workflows/harbor.yml@kamo/lcr-298
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    with:
+      stack_ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      tasks_ref: kamo/lcr-298
+      # The big test runs on each PR, only after the small tests pass. It
+      # takes about 5 minutes.
+      big: true
+
+  # The results as one PR comment, updated on each run. Only this job may
+  # write to the PR.
+  comment:
+    needs: harbor
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.harbor.result != 'skipped' }}
+    permissions:
+      pull-requests: write
+    uses: LightconeResearch/lightcone-evals/.github/workflows/pr-comment.yml@kamo/lcr-298
