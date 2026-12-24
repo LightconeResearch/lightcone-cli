@@ -151,10 +151,24 @@ def test_ledger_path_and_change_detection(tmp_path: Path) -> None:
     assert set(data) == {"src/run.py", "src/helper.py"}
     assert code.changed(tmp_path, ledger) == ()
 
-    _write(tmp_path, "src/helper.py", "x = 2\n")
+    _write(tmp_path, "src/helper.py", "x = 22\n")
     assert code.changed(tmp_path, ledger) == ("src/helper.py",)
 
     (tmp_path / "src/helper.py").unlink()
     assert code.changed(tmp_path, ledger) == ("src/helper.py",)
 
     assert code.changed(tmp_path, tmp_path / ".lightcone-code/missing.json") == ()
+
+
+def test_a_path_outside_the_project_is_never_looked_at(tmp_path: Path) -> None:
+    """A script may name a folder this user cannot enter: it is not project code, so lc leaves it alone."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "run.py").write_text(f'DATA = "{locked}/inputs/map.fits"\n')
+    locked.chmod(0)
+    try:
+        assert code.recipe_code(root, "python ./run.py", ()) == [root / "run.py"]
+    finally:
+        locked.chmod(0o755)

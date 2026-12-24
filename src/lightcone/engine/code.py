@@ -210,7 +210,7 @@ def _paths_in(root: Path, text: str, bases: tuple[Path, ...]) -> set[Path]:
     for token in _PATH.findall(text):
         for base in (Path("/"),) if token.startswith("/") else bases:
             path = Path(os.path.normpath(base / token))
-            if path.is_file() and _is_code(root, path):
+            if _is_code(root, path) and path.is_file():
                 hits.add(path)
                 break
     return hits
