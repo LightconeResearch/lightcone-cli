@@ -163,6 +163,27 @@ def test_a_module_run_with_dash_m_from_a_sub_analysis(tmp_path: Path) -> None:
     }
 
 
+def test_a_uv_project_named_from_the_root_by_a_sub_analysis(tmp_path: Path) -> None:
+    _write(tmp_path, "envs/fit/pyproject.toml", "[project]\nname = 'fit'\nversion = '0'\n")
+    _write(tmp_path, "envs/fit/uv.lock", "version = 1\n")
+    _write(tmp_path, "scripts/fit.py")
+    (tmp_path / "analyses/one").mkdir(parents=True)
+    code.forget()
+
+    found = code.recipe_code(
+        tmp_path,
+        "cd ../.. && uv run --project envs/fit python scripts/fit.py",
+        (),
+        tmp_path / "analyses/one",
+    )
+
+    assert {p.relative_to(tmp_path).as_posix() for p in found} == {
+        "envs/fit/pyproject.toml",
+        "envs/fit/uv.lock",
+        "scripts/fit.py",
+    }
+
+
 def test_ledger_path_and_change_detection(tmp_path: Path) -> None:
     assert code.ledger_path(".astra/records/u/out.json.json") == ".lightcone-code/u/out.json.json"
     assert (

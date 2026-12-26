@@ -125,11 +125,12 @@ def recipe_code(
     words = set(re.findall(r"(?<![\w./$-])[A-Za-z_]\w*(?![\w/])", recipe))
     for script in [p for p in named if p.suffix == ".py"]:
         named |= {f for f in script.parent.iterdir() if f.stem in words and f.is_file()}
-    # A uv project the command runs in: its environment files.
+    # A uv project the command runs in: its environment files. The command may
+    # change to the root before it names the project.
     for token in re.findall(r'--project[= ]+"?([^\s";]+)', recipe):
-        project = here / token
-        if (project / "pyproject.toml").is_file():
-            named |= {project / f for f in ("pyproject.toml", "uv.lock", ".python-version")}
+        for project in (here / token, root / token):
+            if (project / "pyproject.toml").is_file():
+                named |= {project / f for f in ("pyproject.toml", "uv.lock", ".python-version")}
     pending = [p for p in named if p.is_file() and _is_code(root, p)]
     while pending:
         path = pending.pop()
