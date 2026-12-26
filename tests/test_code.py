@@ -134,6 +134,35 @@ def test_a_file_named_behind_a_directory_variable(tmp_path: Path) -> None:
     assert _found(tmp_path, "python run/a.py") == {"run/a.py", "run/b.sh", "run/c.py"}
 
 
+def test_a_module_run_with_dash_m_from_a_sub_analysis(tmp_path: Path) -> None:
+    _write(tmp_path, "src/pkg/__init__.py")
+    _write(tmp_path, "src/pkg/fit.py", "from . import base\n")
+    _write(tmp_path, "src/pkg/base.py")
+    _write(tmp_path, "src/pkg/tool/__init__.py")
+    _write(tmp_path, "src/pkg/tool/__main__.py")
+    _write(tmp_path, "src/pkg/unused.py")
+    _write(tmp_path, "papers/one/config/model.yaml", "a: 1\n")
+    _write(tmp_path, "papers/one/nz/run.py")
+    code.forget()
+
+    found = code.recipe_code(
+        tmp_path,
+        "python -m pkg.fit config/model.yaml && python -m pkg.tool && python nz/run.py -mean",
+        (tmp_path / "src",),
+        tmp_path / "papers/one",
+    )
+
+    assert {p.relative_to(tmp_path).as_posix() for p in found} == {
+        "src/pkg/__init__.py",
+        "src/pkg/fit.py",
+        "src/pkg/base.py",
+        "src/pkg/tool/__init__.py",
+        "src/pkg/tool/__main__.py",
+        "papers/one/config/model.yaml",
+        "papers/one/nz/run.py",
+    }
+
+
 def test_ledger_path_and_change_detection(tmp_path: Path) -> None:
     assert code.ledger_path(".astra/records/u/out.json.json") == ".lightcone-code/u/out.json.json"
     assert (

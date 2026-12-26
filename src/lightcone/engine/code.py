@@ -22,9 +22,10 @@ a shell helper's lines without comments), never through what it remarks:
   with every package ``__init__`` on the way and the non-Python files a
   package directory holds (package data: the YAML or JSON a library reads
   from beside itself);
-- in the command itself, a word naming a file beside the script it runs (a
-  dispatcher's argument), and the environment files of a uv project it
-  runs in (``--project``) with those of its path dependencies.
+- in the command itself, every path as its working directory, the folder of
+  the output's analysis, gives it; the module ``python -m`` runs; a word
+  naming a file beside the script it runs (a dispatcher's argument), and the
+  environment files of a uv project it runs in (``--project``) with those of its path dependencies.
 
 An ASTRA record names only the inputs its output declares, so the code a
 recipe ran is kept beside the record, in its code ledger
@@ -91,20 +92,33 @@ def python_path(root: Path) -> tuple[Path, ...]:
     return tuple(root / p for p in table.get("python-path", []))
 
 
-def recipe_code(root: Path, recipe: str, roots: tuple[Path, ...]) -> list[Path]:
+#: The module a command runs (``python -m pkg.mod``).
+_RUN_MODULE = re.compile(r"(?<!\S)-m[ =]+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)")
+
+
+def recipe_code(
+    root: Path, recipe: str, roots: tuple[Path, ...], workdir: Path | None = None
+) -> list[Path]:
     """Every project file the rendered *recipe* runs, sorted.
 
     Args:
         root: The project root.
         recipe: The rendered command.
         roots: The import roots, from :func:`python_path`.
+        workdir: The folder the command runs in; the project root by default.
 
     Returns:
         Project paths, normalized but not resolved, so a symlinked
         directory keeps the name the project gives it.
     """
     found: set[Path] = set()
-    named = _paths_in(root, recipe, (root,))
+    here = workdir or root
+    named = _paths_in(root, recipe, (here, root))
+    for name in _RUN_MODULE.findall(recipe):
+        parts = tuple(name.split("."))
+        for module in (parts, (*parts, "__main__")):
+            for path in _resolve(module, (here, *roots)):
+                named |= {path, *_package_data(path.parent)}
     # A word of the command naming a file beside the script it runs: a
     # dispatcher's argument (`python figures/plot.py spectra ...`, `--model
     # production` reading production.yaml).
@@ -113,7 +127,7 @@ def recipe_code(root: Path, recipe: str, roots: tuple[Path, ...]) -> list[Path]:
         named |= {f for f in script.parent.iterdir() if f.stem in words and f.is_file()}
     # A uv project the command runs in: its environment files.
     for token in re.findall(r'--project[= ]+"?([^\s";]+)', recipe):
-        project = root / token
+        project = here / token
         if (project / "pyproject.toml").is_file():
             named |= {project / f for f in ("pyproject.toml", "uv.lock", ".python-version")}
     pending = [p for p in named if p.is_file() and _is_code(root, p)]
@@ -366,15 +380,16 @@ def _digest(path: Path) -> str:
     return "sha256:" + h.hexdigest()
 
 
-def write_ledger(root: Path, recipe: str, ledger: Path) -> None:
+def write_ledger(root: Path, recipe: str, ledger: Path, workdir: Path | None = None) -> None:
     """Record the code the rendered *recipe* ran in *root*, at *ledger*.
 
     Args:
         root: The project root the recipe ran in.
         recipe: The rendered command.
         ledger: The ledger's file.
+        workdir: The folder it ran in; the project root by default.
     """
-    files = recipe_code(root, recipe, python_path(root))
+    files = recipe_code(root, recipe, python_path(root), workdir)
     entries = {path.relative_to(root).as_posix(): _digest(path) for path in files}
     ledger.parent.mkdir(parents=True, exist_ok=True)
     ledger.write_text(json.dumps({"code": entries}, indent=1, sort_keys=True) + "\n")

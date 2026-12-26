@@ -509,7 +509,7 @@ def execute(
         # ASTRA writes a record with a fixed mode, whatever the mask.
         task.record_path.chmod(0o666 & ~context.umask)
         # The code the recipe ran, which the record cannot name (`code`).
-        code.write_ledger(root, task.command, task.code_path)
+        code.write_ledger(root, task.command, task.code_path, task.workdir)
         task.code_path.chmod(0o666 & ~context.umask)
     except (OSError, ValueError, ProjectError) as e:
         return TaskOutcome(
