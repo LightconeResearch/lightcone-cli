@@ -211,7 +211,7 @@ def test_ledger_path_and_change_detection(tmp_path: Path) -> None:
 
 
 def test_a_path_outside_the_project_is_never_looked_at(tmp_path: Path) -> None:
-    """A script may name a folder this user cannot enter: not project code, so lc leaves it alone."""
+    """A script may name a folder this user cannot enter: it is not code of the project."""
     locked = tmp_path / "locked"
     locked.mkdir()
     root = tmp_path / "project"
