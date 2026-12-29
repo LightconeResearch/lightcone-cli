@@ -16,11 +16,13 @@ from .model import (
     ComputeError,
     Identity,
     LaunchPlan,
+    NoMatchingOfferError,
     Offer,
     Provider,
     Request,
     Snapshot,
     UnavailableOfferError,
+    gib_from_bytes,
     validate_name,
 )
 
@@ -110,46 +112,56 @@ class Compute:
         """Select the first eligible fixed shape; a failed launch never retries elsewhere."""
         if name is not None:
             validate_name(name)
-        unavailable: list[str] = []
+        rejections: dict[str, str] = {}
         for offer in self.catalog.offers:
             try:
-                plan = self._plan_offer(offer, request, name)
-                if plan is not None:
-                    return plan
+                return self._plan_offer(offer, request, name)
             except UnavailableOfferError as exc:
-                unavailable.append(f"{offer.name}: {exc}")
-        raise ComputeError(
-            "no configured offer matches this resource request; see lc compute resources"
-            + ("; " + "; ".join(unavailable) if unavailable else "")
+                rejections[offer.name] = str(exc)
+        raise NoMatchingOfferError(
+            "no configured offer matches this resource request; see lc compute resources",
+            rejections,
         )
 
     def _plan_offer(
         self, offer: Offer, request: Request, name: str | None,
-    ) -> LaunchPlan | None:
+    ) -> LaunchPlan:
         """Match one shape and validate its provider without allocating anything."""
         if request.num_nodes > offer.max_nodes:
-            return None
+            raise UnavailableOfferError(f"max nodes {offer.max_nodes} (asked {request.num_nodes})")
         if request.startup is not None and request.startup != offer.startup.class_:
-            return None
+            raise UnavailableOfferError(
+                f"startup is {offer.startup.class_} (asked {request.startup})"
+            )
         limit = offer.time.max_seconds
         if request.seconds is not None and limit is not None and request.seconds > limit:
-            return None
-        if (
-            offer.resources.cpus < request.cpus
-            if request.min_cpus else offer.resources.cpus != request.cpus
-        ):
-            return None
-        if (
-            offer.resources.memory_bytes < request.memory_bytes
-            if request.min_memory else offer.resources.memory_bytes != request.memory_bytes
-        ):
-            return None
-        if request.accelerators is None:
-            matches = offer.resources.accelerators is None
-        else:
-            matches = request.accelerators.matches(offer.resources.accelerators)
+            raise UnavailableOfferError(f"max time {limit}s (asked {request.seconds}s)")
+        cpus = offer.resources.cpus
+        if request.min_cpus:
+            if cpus < request.cpus:
+                raise UnavailableOfferError(
+                    f"{cpus} cpus available (asked for at least {request.cpus})"
+                )
+        elif cpus != request.cpus:
+            raise UnavailableOfferError(f"cpus must be exactly {cpus} (asked {request.cpus})")
+        memory = offer.resources.memory_gib
+        asked = gib_from_bytes(request.memory_bytes)
+        if request.min_memory:
+            if memory < asked:
+                raise UnavailableOfferError(
+                    f"{memory:f} GiB available (asked for at least {asked:f} GiB)"
+                )
+        elif memory != asked:
+            raise UnavailableOfferError(
+                f"memory must be exactly {memory:f} GiB (asked {asked:f} GiB)"
+            )
+        wanted = request.accelerators
+        available = offer.resources.accelerators
+        matches = available is None if wanted is None else wanted.matches(available)
         if not matches:
-            return None
+            have = f"{available.name}:{available.count}" if available else "none"
+            need = f"{wanted.name}:{wanted.count}" if wanted else "none"
+            raise UnavailableOfferError(f"accelerators: {have} (asked {need})")
         return self.provider(offer.provider).plan(offer, request).replace(name=name)
 
     def plan_local(
@@ -165,7 +177,7 @@ class Compute:
             raise ComputeError(reason)
         name = "local" if name is None else name
         validate_name(name)
-        unavailable: list[str] = []
+        rejections: dict[str, str] = {}
         for offer in self.catalog.offers:
             if offer.provider != "local":
                 continue
@@ -178,15 +190,13 @@ class Compute:
             if gpus is None:
                 request = request.replace(accelerators=offer.resources.accelerators)
             try:
-                plan = self._plan_offer(offer, request, name)
-                if plan is not None:
-                    return plan
+                return self._plan_offer(offer, request, name)
             except UnavailableOfferError as exc:
-                unavailable.append(f"{offer.name}: {exc}")
-        raise ComputeError(
+                rejections[offer.name] = str(exc)
+        raise NoMatchingOfferError(
             "no local offer matches this request; see lc compute resources for local shapes "
-            "and time limits, or supply --cpus and --memory for a remote allocation"
-            + ("; " + "; ".join(unavailable) if unavailable else "")
+            "and time limits, or supply --cpus and --memory for a remote allocation",
+            rejections,
         )
 
     def launch(self, plan: LaunchPlan) -> Identity:

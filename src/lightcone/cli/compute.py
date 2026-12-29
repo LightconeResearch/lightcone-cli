@@ -13,7 +13,7 @@ import click
 
 @contextmanager
 def _errors(as_json: bool) -> Iterator[None]:
-    from lightcone.engine.compute.model import ComputeError
+    from lightcone.engine.compute.model import ComputeError, NoMatchingOfferError
 
     try:
         yield
@@ -27,15 +27,14 @@ def _errors(as_json: bool) -> Iterator[None]:
                     f"\nSubmission token: {exc.submission_token}; inspect status before retrying"
                 )
             raise click.ClickException(detail) from exc
-        click.echo(
-            json.dumps(
-                {
-                    "error": str(exc),
-                    "id": exc.cluster_id,
-                    "submission_token": exc.submission_token,
-                }
-            )
-        )
+        payload: dict[str, Any] = {
+            "error": str(exc),
+            "id": exc.cluster_id,
+            "submission_token": exc.submission_token,
+        }
+        if isinstance(exc, NoMatchingOfferError):
+            payload["rejections"] = exc.rejections
+        click.echo(json.dumps(payload))
         raise click.exceptions.Exit(1) from exc
 
 
