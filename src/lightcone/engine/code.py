@@ -35,7 +35,7 @@ stale, the reason naming the file (:func:`changed`). An import runs its
 package's ``__init__``, so a package that imports its modules eagerly brings
 them all. What it cannot see is a name assembled at run time from pieces.
 Third-party packages are the environment's (``env_version``), and files
-under ``data/``, a ``results/`` folder, ASTRA's ``.astra/``, lc's
+under an analysis's ``data/``, a ``results/`` folder, ASTRA's ``.astra/``, lc's
 ``.lightcone/`` and the ledgers are inputs, outputs and records, never code.
 """
 
@@ -339,7 +339,11 @@ def _data_files(directory: Path) -> set[Path]:
 
 
 def _is_code(root: Path, path: Path) -> bool:
-    """Whether *path* is a project file lc treats as code."""
+    """Whether *path* is a project file lc treats as code.
+
+    The ``data/`` beside an ``astra.yaml``, the project's or a sub-analysis's, holds inputs;
+    a folder named ``data`` anywhere else may be a package of the project's code.
+    """
     try:
         rel = path.relative_to(root)
     except ValueError:
@@ -349,6 +353,10 @@ def _is_code(root: Path, path: Path) -> bool:
         and rel.parts[0] not in _NOT_CODE
         and not _NOT_CODE_ANYWHERE.intersection(rel.parts)
         and path.suffix not in _NOT_CODE_SUFFIXES
+        and not any(
+            part == "data" and root.joinpath(*rel.parts[:i], "astra.yaml").is_file()
+            for i, part in enumerate(rel.parts[:-1])
+        )
     )
 
 
@@ -404,7 +412,8 @@ def _current(path: Path, stamp: tuple[int, int]) -> str:
 def changed(root: Path, ledger: Path) -> tuple[str, ...]:
     """The files of a result's code ledger that are not as it ran them: changed or gone.
 
-    A result with no ledger has no code to compare.
+    A result with no ledger has no code to compare. A file the ledger names that
+    is not code, such as an input under an analysis's ``data/``, is not compared.
 
     Args:
         root: The project root.
@@ -418,6 +427,8 @@ def changed(root: Path, ledger: Path) -> tuple[str, ...]:
     out = []
     for name, want in sorted(json.loads(ledger.read_text())["code"].items()):
         path = root / name
+        if not _is_code(root, path):
+            continue
         try:
             st = path.stat()
         except OSError:

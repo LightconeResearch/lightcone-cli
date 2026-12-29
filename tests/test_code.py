@@ -222,3 +222,21 @@ def test_a_path_outside_the_project_is_never_looked_at(tmp_path: Path) -> None:
         assert code.recipe_code(root, "python ./run.py", ()) == [root / "run.py"]
     finally:
         locked.chmod(0o755)
+
+
+def test_the_data_of_a_sub_analysis_is_not_code(tmp_path: Path) -> None:
+    """An archive under a sub-analysis's data/ is an input, even where this clone lacks it."""
+    _write(tmp_path, "pyproject.toml", '[tool.lightcone]\npython-path = ["."]\n')
+    _write(tmp_path, "papers/a/astra.yaml", "outputs: {}\n")
+    archive = _write(tmp_path, "papers/a/data/release/maps.tar.gz", "bytes")
+    _write(tmp_path, "pkg/__init__.py")
+    _write(tmp_path, "pkg/data/__init__.py")
+    _write(tmp_path, "pkg/fit.py", "from .data import x\n")
+    recipe = "python -m pkg.fit --maps papers/a/data/release/maps.tar.gz"
+    assert _found(tmp_path, recipe) == {"pkg/__init__.py", "pkg/fit.py", "pkg/data/__init__.py"}
+
+    ledger = tmp_path / "papers/a/.lightcone-code/maps.json"
+    _write(tmp_path, "papers/a/.lightcone-code/maps.json",
+           json.dumps({"code": {"papers/a/data/release/maps.tar.gz": "sha256:0"}}))
+    archive.unlink()
+    assert code.changed(tmp_path, ledger) == ()
