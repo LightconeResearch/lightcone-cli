@@ -41,6 +41,16 @@ class ComputeError(ProjectError):
         self.submission_token = submission_token
 
 
+class NoMatchingOfferError(ComputeError):
+    """The first rejection for each offer considered, in catalog order."""
+
+    def __init__(self, summary: str, rejections: dict[str, str]) -> None:
+        self.rejections = rejections
+        super().__init__(summary + "".join(
+            f"\n  {name}: {reason}" for name, reason in rejections.items()
+        ))
+
+
 class UnavailableOfferError(ComputeError):
     """A valid offer that cannot supply resources in this execution context."""
 

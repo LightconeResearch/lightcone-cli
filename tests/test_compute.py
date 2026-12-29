@@ -501,8 +501,9 @@ def test_local_shortcut_takes_the_offer_whole_unless_cpu_only_is_asked(
     cpu = service.plan_local(gpus="0")
     assert cpu.resources.gpus == 0
     assert cpu.details["cuda_visible_devices"] == ""
-    with pytest.raises(ComputeError, match="no local offer"):
+    with pytest.raises(ComputeError, match="no local offer") as raised:
         service.plan_local(gpus="GPU:1")
+    assert "local: accelerators: GPU:2 (asked GPU:1)" in str(raised.value)
     result = CliRunner().invoke(main, ["compute", "launch", "--dry-run", "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["plan"]["resources"]["accelerators"] == {"GPU": 2}
@@ -883,6 +884,58 @@ def test_exact_minimum_selection_and_limits(catalog: Path, provider: MagicMock) 
         with pytest.raises(ComputeError, match="no configured offer"):
             service.plan(request)
     provider.launch.assert_not_called()
+
+
+def test_launch_explains_each_rejected_offer_in_order(catalog: Path, provider: MagicMock) -> None:
+    args = ["compute", "launch", "--cpus", "3", "--memory", "8", "--dry-run"]
+    runner = CliRunner()
+    text = runner.invoke(main, args)
+    assert text.exit_code == 1
+    assert text.output.splitlines()[-2:] == [
+        "  quick: cpus must be exactly 4 (asked 3)",
+        "  large: cpus must be exactly 16 (asked 3)",
+    ]
+    result = runner.invoke(main, [*args, "--json"])
+    assert result.exit_code == 1
+    data = json.loads(result.stdout)
+    assert data["error"].startswith("no configured offer")
+    assert data["id"] is None and data["submission_token"] is None
+    assert data["rejections"] == {
+        "quick": "cpus must be exactly 4 (asked 3)",
+        "large": "cpus must be exactly 16 (asked 3)",
+    }
+    provider.plan.assert_not_called()
+    provider.launch.assert_not_called()
+
+
+@pytest.mark.parametrize(("request_args", "offer", "reason"), [
+    (Request.parse("3", "8", num_nodes=2), "quick", "max nodes 1 (asked 2)"),
+    (Request.parse("3", "8", startup="fast"), "large", "startup is batch (asked fast)"),
+    (Request.parse("3", "8", time="3h"), "quick", "max time 7200s (asked 10800s)"),
+    (Request.parse("17+", "8"), "large", "16 cpus available (asked for at least 17)"),
+    (Request.parse("4", "512MB"), "quick", "memory must be exactly 8 GiB (asked 0.5 GiB)"),
+    (Request.parse("4", "9+"), "quick", "8 GiB available (asked for at least 9 GiB)"),
+    (Request.parse("4", "8", gpus="H100:2"), "quick", "accelerators: none (asked H100:2)"),
+])
+def test_first_mismatch_per_offer(
+    catalog: Path, provider: MagicMock, request_args: Request, offer: str, reason: str,
+) -> None:
+    with pytest.raises(ComputeError) as raised:
+        compute.Compute().plan(request_args)
+    assert f"  {offer}: {reason}" in str(raised.value).splitlines()
+    provider.plan.assert_not_called()
+
+
+def test_unavailable_provider_and_shape_mismatch_are_both_reported(
+    catalog: Path, provider: MagicMock,
+) -> None:
+    provider.plan.side_effect = UnavailableOfferError("login host")
+    with pytest.raises(ComputeError) as raised:
+        compute.Compute().plan(Request.parse("4", "8"))
+    assert str(raised.value).splitlines()[1:] == [
+        "  quick: login host", "  large: cpus must be exactly 16 (asked 4)",
+    ]
+    provider.plan.assert_called_once()
 
 
 def test_submit_failure_is_not_retried(catalog: Path, provider: MagicMock) -> None:
