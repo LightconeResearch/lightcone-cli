@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -30,6 +31,9 @@ UNSTOPPED = (
     "lc did not stop the allocation; tasks that did not report may still be "
     "running, and any files they wrote remain"
 )
+
+#: Seconds between the no-op tasks of a connected caller, well under any idle timeout.
+KEEP_ALIVE = 60.0
 
 
 def validate_id(value: str) -> None:
@@ -296,7 +300,30 @@ def connect(cluster_id: str, *, timeout: float = 10) -> Iterator[Any]:
                 "cluster does not have its expected workers; inspect lc compute status",
                 cluster_id=identity.encode(),
             )
-        # A caller prepares (fetch, build, sync) before its first task, and Dask's
-        # idle test counts only tasks: a no-op task restarts the countdown for it.
-        client.submit(int, pure=False)
-        yield client
+        with _never_idle(client):
+            yield client
+
+
+@contextmanager
+def _never_idle(client: Any) -> Iterator[None]:
+    """Keep the cluster from idling out while a caller is connected.
+
+    Dask's idle test counts only tasks, and a caller may prepare (fetch, build,
+    sync, verify registered files) for longer than any idle timeout before its
+    first one: a no-op task every so often restarts the countdown.
+    """
+    done = threading.Event()
+
+    def touch() -> None:
+        with suppress(Exception):  # a lost scheduler is the caller's to report
+            while not done.wait(KEEP_ALIVE):
+                client.submit(int, pure=False)
+
+    client.submit(int, pure=False)
+    thread = threading.Thread(target=touch, name="lc-never-idle", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()

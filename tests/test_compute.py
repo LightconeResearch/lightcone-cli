@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from decimal import Decimal, localcontext
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -998,6 +1000,22 @@ def test_borrowed_client_only_detaches(catalog: Path, provider: MagicMock) -> No
     client.submit.assert_called_once_with(int, pure=False)
     compute.Compute().status(IDENTITY.encode())
     client.submit.assert_called_once()
+
+
+def test_a_connected_caller_keeps_the_cluster_from_idling_out(
+    catalog: Path, provider: MagicMock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = provider.connect.return_value.__enter__.return_value
+    touched = threading.Event()
+    client.submit.side_effect = lambda *args, **kwargs: (
+        touched.set() if client.submit.call_count >= 3 else None
+    )
+    monkeypatch.setattr(compute, "KEEP_ALIVE", 0.01)
+    with compute.connect(IDENTITY.encode()):
+        assert touched.wait(10)
+    count = client.submit.call_count
+    time.sleep(0.05)
+    assert client.submit.call_count == count
 
 
 @pytest.mark.parametrize("mutation", [
